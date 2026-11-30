@@ -4976,7 +4976,7 @@ size_t Model::kda_snapshot_bytes() const {
 }
 
 void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
-                              const std::vector<std::pair<int64_t, uint64_t>>& pics, bool include_mla) const {
+                              const std::vector<std::pair<int64_t, uint64_t>>& pics) const {
     const Config& c = c_;
     const size_t st_elems = (size_t) c.n_head * (size_t) c.kda_head * (size_t) c.kda_head;
     const size_t cs_elems = (size_t) 3 * (size_t) c.d_inner() * (size_t) (c.d_conv - 1);
@@ -5001,7 +5001,7 @@ void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
             CK(cudaMemcpyAsync(cv.data(), l.conv_state, cs_elems * sizeof(float), cudaMemcpyDeviceToHost, gp.s));
             snap.states.push_back(std::move(sv));
             snap.convs.push_back(std::move(cv));
-        } else if (include_mla && n_tok > 0) {
+        } else if (n_tok > 0) {
             std::vector<uint8_t> lv(n_tok * lat_row_b);
             std::vector<uint16_t> kv(n_tok * (size_t) c.n_rot);
             CK(cudaMemcpyAsync(lv.data(), l.lat, lv.size(), cudaMemcpyDeviceToHost, gp.s));
@@ -5020,8 +5020,9 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
     const Config& c = c_;
     const size_t st_elems = (size_t) c.n_head * (size_t) c.kda_head * (size_t) c.kda_head;
     const size_t cs_elems = (size_t) 3 * (size_t) c.d_inner() * (size_t) (c.d_conv - 1);
-    const size_t max_lat_bytes = (size_t) o_.ctx * (size_t) restore_expect_.mla_lat_row_bytes;
-    const size_t max_kpe_elems = (size_t) o_.ctx * (size_t) c.n_rot;
+    std::string reason;
+    if (!sys::validate_snapshot_against_expect(snap, restore_expect_, reason))
+        throw std::runtime_error("restore_kda_snapshot: " + reason);
     if (snap.kv_q8 != o_.kv_q8 || snap.states.size() != restore_expect_.n_kda_layers ||
         snap.convs.size() != restore_expect_.n_kda_layers) {
         throw std::runtime_error("restore_kda_snapshot: layer or KV format mismatch");
@@ -5029,14 +5030,6 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
     for (size_t i = 0; i < snap.states.size(); ++i) {
         if (snap.states[i].size() != st_elems || snap.convs[i].size() != cs_elems)
             throw std::runtime_error("restore_kda_snapshot: KDA buffer size mismatch");
-    }
-    if (!snap.mla_lat.empty()) {
-        if (snap.mla_lat.size() != restore_expect_.n_mla_layers || snap.mla_kpe.size() != restore_expect_.n_mla_layers)
-            throw std::runtime_error("restore_kda_snapshot: MLA layer count mismatch");
-        for (size_t i = 0; i < snap.mla_lat.size(); ++i) {
-            if (snap.mla_lat[i].size() > max_lat_bytes || snap.mla_kpe[i].size() > max_kpe_elems)
-                throw std::runtime_error("restore_kda_snapshot: MLA buffer exceeds GPU KV allocation");
-        }
     }
     size_t ki = 0, mi = 0;
     for (int il = 0; il < c.n_layers; ++il) {
@@ -5047,7 +5040,7 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
             CK(cudaMemcpyAsync(l.state, snap.states[ki].data(), st_elems * sizeof(float), cudaMemcpyHostToDevice, gp.s));
             CK(cudaMemcpyAsync(l.conv_state, snap.convs[ki].data(), cs_elems * sizeof(float), cudaMemcpyHostToDevice, gp.s));
             ++ki;
-        } else if (mi < snap.mla_lat.size() && !snap.mla_lat[mi].empty()) {
+        } else {
             CK(cudaMemcpyAsync(l.lat, snap.mla_lat[mi].data(), snap.mla_lat[mi].size(), cudaMemcpyHostToDevice, gp.s));
             CK(cudaMemcpyAsync(l.k_pe, snap.mla_kpe[mi].data(), snap.mla_kpe[mi].size() * sizeof(uint16_t),
                                cudaMemcpyHostToDevice, gp.s));

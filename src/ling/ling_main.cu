@@ -975,7 +975,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             if (s.tokens.size() == toks.size() && s.tokens == toks && s.pics == pics) return;
         }
         ling::Model::KdaSnapshot sp;
-        model.save_kda_snapshot(sp, toks, pics, persist_disk || !rdir.empty());
+        model.save_kda_snapshot(sp, toks, pics);
         if (persist_disk && !rdir.empty()) {
             std::string serr;
             if (!model.save_restore_disk(sp, rdir, serr) && !serr.empty()) {
@@ -1078,9 +1078,11 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             size_t best_len = 0;
             for (int si = 0; si < (int) snaps.size(); ++si) {
                 const auto& sp = snaps[(size_t) si];
+                std::string reason;
                 if (sp.tokens.size() < r.ids.size() && sp.tokens.size() > best_len &&
                     std::equal(sp.tokens.begin(), sp.tokens.end(), r.ids.begin()) &&
-                    pics_match_prefix(sp.pics, req_pic_sig, sp.tokens.size())) {
+                    pics_match_prefix(sp.pics, req_pic_sig, sp.tokens.size()) &&
+                    ling::sys::validate_snapshot_against_expect(sp, model.restore_expect(), reason)) {
                     best_len = sp.tokens.size();
                     best_snap = si;
                 }

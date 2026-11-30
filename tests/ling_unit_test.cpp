@@ -126,6 +126,30 @@ static ling::sys::RestoreSnapshotData make_test_snap(const ling::sys::RestoreExp
     return sp;
 }
 
+static void test_ram_snapshot_restore_decision() {
+    for (uint32_t q8 : {0u, 1u}) {
+        const auto ex = make_test_expect(8192, q8);
+        auto sp = make_test_snap(ex, {10, 20, 30, 40, 50, 60, 70, 80});
+        std::string reason;
+        auto usable = [&] { return ling::sys::validate_snapshot_against_expect(sp, ex, reason); };
+        EXPECT(usable(), "complete RAM snapshot can be restored (q8=%u)", q8);
+        auto complete = sp;
+        sp.mla_lat.clear();
+        sp.mla_kpe.clear();
+        EXPECT(!usable(), "KDA-only snapshot must fall back to prefill (q8=%u)", q8);
+        sp = complete;
+        sp.mla_lat[0].pop_back();
+        EXPECT(!usable(), "short latent rows must fall back to prefill (q8=%u)", q8);
+        sp = complete;
+        sp.mla_kpe[1].pop_back();
+        EXPECT(!usable(), "short position rows must fall back to prefill (q8=%u)", q8);
+        sp = complete;
+        sp.mla_kpe.pop_back();
+        EXPECT(!usable(), "missing MLA layer must fall back to prefill (q8=%u)", q8);
+    }
+    std::printf("PASS test_ram_snapshot_restore_decision\n");
+}
+
 static void test_restore_validation_and_model_keys() {
     namespace fs = std::filesystem;
     const fs::path td = fs::temp_directory_path() / ("ling_rp_test_" + std::to_string(::getpid()));
@@ -828,6 +852,7 @@ static void test_drafting_values() {
 
 int main() {
     test_expert_slot_order_regression();
+    test_ram_snapshot_restore_decision();
     test_restore_validation_and_model_keys();
     test_restore_dir_cap_eviction();
     test_split_gguf_fingerprint();

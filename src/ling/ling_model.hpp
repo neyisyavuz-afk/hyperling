@@ -192,7 +192,7 @@ public:
     using KdaSnapshot = sys::RestoreSnapshotData;
     const sys::RestoreExpect& restore_expect() const { return restore_expect_; }
     void save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
-                           const std::vector<std::pair<int64_t, uint64_t>>& pics, bool include_mla = true) const;
+                           const std::vector<std::pair<int64_t, uint64_t>>& pics) const;
     void restore_kda_snapshot(const KdaSnapshot& snap);
     bool save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const;
     bool load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& out,
