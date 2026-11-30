@@ -134,9 +134,18 @@ size_t mla_dec_wmma_part_bytes(int n_head, int max_T = 1);
 void mla_dec_wmma_init();
 /// Tests / A-B: true runs the one-block-for-all-heads kernel (the same context bits as the default head-group one).
 void mla_dec_wmma_one_block(bool on);
+/// Tests / bench: the LING_MLA_DEC* options (ling_mla_plan.hpp) - kernel 1|2, splits 0 (default) / -1 (auto) / N,
+/// tile 0 (as available) / 16 / 32 (kernel 1).  Call mla_dec_wmma_init() after a change, outside graph capture.
+void mla_dec_wmma_set_opts(int kernel, int splits, int tile);
+void mla_dec_wmma_get_opts(int* kernel, int* splits, int* tile);
+/// The launch mla_dec_wmma makes for T rows under the current options: kernel (0 = refused, 1, 2), tile, splits per
+/// row (s_max) and blocks of the main kernel; false where it would refuse.
+bool mla_dec_wmma_plan(int T, int lat_q8, int* kernel, int* tile, int* s_max, int* blocks);
+/// k_start (optional, >= 0): the rows attend to cache entries k_start .. their own length - 1 only (a window over
+/// the cache's tail, e.g. the draft layer's); 0 = the whole cache.
 bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off, const void* lat, int lat_q8,
                   const uint16_t* k_pe, int n_sel_cap, const int* n_sel_dev, int T, int n_head, int kv_lora,
-                  int qk_rope, float scale, float* part, float* ctx, cudaStream_t s);
+                  int qk_rope, float scale, float* part, float* ctx, cudaStream_t s, int k_start = 0);
 
 
 /// Windowed KDA prep (W <= 4): snapshots conv_state into conv_bak (if non-null) and processes W sequential tokens.

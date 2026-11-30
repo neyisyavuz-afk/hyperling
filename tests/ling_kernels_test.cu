@@ -1,6 +1,7 @@
 // tests/ling_kernels_test.cu - unit tests for maya-ling CUDA kernels (KDA window + rollback, 3D M-RoPE,
 // WMMA MLA decode FP16/INT8 + causal window, grouped router, argmax / top1_prob) against double-precision CPU refs.
 #include "ling_kernels.cuh"
+#include "ling_mla_ref.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -363,6 +364,80 @@ static void test_mla_dec_head_groups_same_bits() {
 #endif
 }
 
+// Test 3d: the decode options (LING_MLA_DEC_SPLITS=auto, LING_MLA_DEC_TILE=16, LING_MLA_DEC=2) against the double
+// reference: no larger error than the default kernel's (they only cut the exact sums elsewhere), FP16 and INT8 caches,
+// short and long caches, one row and windows, and a window start (k_start)
+static void test_mla_dec_options_vs_reference() {
+#if defined(MAYA_USE_HIP)
+    std::printf("PASS test_mla_dec_options_vs_reference (HIP: not offered)\n");
+    return;
+#else
+    namespace R = ling_mla_ref;
+    constexpr int H = 32, KL = 512, RP = 64, QH = 192, QN = 128, TMAX = 4, NMAX = 4099;
+    const float scale = 1.0f / std::sqrt((float) QH);
+    R::Inputs in;
+    R::make_inputs(in, NMAX, TMAX, 0x5eedull, 2.0f);
+    float *d_qabs, *d_qm, *d_part, *d_ctx;
+    void *d_lat16, *d_lat8;
+    __half* d_kpe;
+    int* d_nkv;
+    CHECK_CUDA(cudaMalloc(&d_qabs, in.q_abs.size() * 4));
+    CHECK_CUDA(cudaMalloc(&d_qm, in.q.size() * 4));
+    CHECK_CUDA(cudaMalloc(&d_lat16, in.lat16.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_lat8, in.lat8.size()));
+    CHECK_CUDA(cudaMalloc(&d_kpe, in.kpe.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_part, ling::k::mla_dec_wmma_part_bytes(H, TMAX)));
+    CHECK_CUDA(cudaMalloc(&d_ctx, TMAX * H * KL * 4));
+    CHECK_CUDA(cudaMalloc(&d_nkv, 4));
+    CHECK_CUDA(cudaMemcpy(d_qabs, in.q_abs.data(), in.q_abs.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_qm, in.q.data(), in.q.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_lat16, in.lat16.data(), in.lat16.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_lat8, in.lat8.data(), in.lat8.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_kpe, in.kpe.data(), in.kpe.size() * 2, cudaMemcpyHostToDevice));
+    struct Opt { int kernel, splits, tile; const char* name; };
+    const Opt opts[] = {{1, 0, 0, "default"}, {1, -1, 0, "auto"}, {1, 0, 16, "tile16"}, {1, -1, 16, "auto+tile16"},
+                        {2, 0, 0, "kernel2"}, {2, 7, 0, "kernel2/7 splits"}};
+    int cases = 0;
+    double worst_ratio = 0.0;
+    for (int q8 = 0; q8 < 2; ++q8)
+        for (int n : {7, 33, 1000, NMAX})
+            for (int T : {1, 3, TMAX})
+                for (int k_start : {0, 5}) {
+                    if (k_start >= n - TMAX) continue;
+                    std::vector<double> ref;
+                    R::mla_dec(in.q_abs.data(), in.q.data(), QH, QN, q8 != 0 ? (const void*) in.lat8.data()
+                                                                             : (const void*) in.lat16.data(),
+                               q8, in.kpe.data(), n, T, k_start, scale, ref);
+                    CHECK_CUDA(cudaMemcpy(d_nkv, &n, 4, cudaMemcpyHostToDevice));
+                    double e_def = 0.0;
+                    for (const Opt& o : opts) {
+                        ling::k::mla_dec_wmma_set_opts(o.kernel, o.splits, o.tile);
+                        ling::k::mla_dec_wmma_init();
+                        std::vector<float> got((size_t) T * H * KL);
+                        const bool ok = ling::k::mla_dec_wmma(d_qabs, d_qm, QH, QN, q8 != 0 ? d_lat8 : d_lat16, q8,
+                                                              (const uint16_t*) d_kpe, NMAX, d_nkv, T, H, KL, RP,
+                                                              scale, d_part, d_ctx, 0, k_start);
+                        CHECK_CUDA(cudaDeviceSynchronize());
+                        CHECK_CUDA(cudaMemcpy(got.data(), d_ctx, got.size() * 4, cudaMemcpyDeviceToHost));
+                        EXPECT(ok, "%s refused (q8=%d n=%d T=%d)", o.name, q8, n, T);
+                        const double e = R::max_rel(got.data(), ref);
+                        if (o.kernel == 1 && o.splits == 0 && o.tile == 0) e_def = e;
+                        const double lim = std::max(1.5 * e_def, 2e-4);
+                        EXPECT(e <= lim, "%s vs double %.3g > %.3g (q8=%d n=%d T=%d k_start=%d)", o.name, e, lim, q8,
+                               n, T, k_start);
+                        worst_ratio = std::max(worst_ratio, e / std::max(e_def, 1e-9));
+                        ++cases;
+                    }
+                }
+    ling::k::mla_dec_wmma_set_opts(1, 0, 0);
+    ling::k::mla_dec_wmma_init();
+    cudaFree(d_qabs); cudaFree(d_qm); cudaFree(d_lat16); cudaFree(d_lat8); cudaFree(d_kpe); cudaFree(d_part);
+    cudaFree(d_ctx); cudaFree(d_nkv);
+    std::printf("PASS test_mla_dec_options_vs_reference (%d cases, worst error / default's %.2f)\n", cases,
+                worst_ratio);
+#endif
+}
+
 // Test 3c: the prompt's online softmax reading each score row once gives the same bits as reading it twice
 static void test_mla_softmax_one_read_same_bits() {
     constexpr int H = 4, T = 8, VH = 128;
@@ -557,6 +632,7 @@ int main() {
     test_mrope_3d();
     test_mla_dec_wmma();
     test_mla_dec_head_groups_same_bits();
+    test_mla_dec_options_vs_reference();
     test_mla_softmax_one_read_same_bits();
     test_router_and_argmax();
     test_router_nan_guard_and_fused_selfcheck();

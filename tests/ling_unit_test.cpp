@@ -12,6 +12,7 @@
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
 #include "ling_kv_reuse.hpp"
+#include "ling_mla_plan.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_prefill_mem.hpp"
 #include "ling_promo.hpp"
@@ -31,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1401,6 +1403,139 @@ static void test_promote_async_switch() {
     }
 }
 
+// The MLA decode attention's split / tile / online-softmax / LSE-combine scheme (ling_kernels.cu mla_dec_wmma: both
+// kernels cut a row's cache into splits of whole tiles, run an online softmax over the tiles of a split and combine
+// the splits by their maxima and sums), emulated in double against a direct softmax; and the launch plan's splits
+// (ling_mla_plan.hpp: SMs/4 by default, whole waves with auto).
+static void mla_emulate_row(const std::vector<double>& sc, const std::vector<double>& v, int dv, int n, int tile,
+                            int s_max, std::vector<double>& out) {
+    const int S = ling::mla::num_splits(n, tile, s_max);
+    const int n_tiles = (n + tile - 1) / tile;
+    std::vector<double> pm(S), pl(S), po((size_t) S * dv, 0.0);
+    for (int b = 0; b < S; ++b) {
+        const int t0 = (int) (((int64_t) b * n_tiles) / S), t1 = (int) (((int64_t) (b + 1) * n_tiles) / S);
+        double m = -INFINITY, l = 0.0;
+        double* o = &po[(size_t) b * dv];
+        for (int t = t0; t < t1; ++t) {
+            double mt = -INFINITY;
+            for (int c = 0; c < tile; ++c)
+                if (t * tile + c < n) mt = std::max(mt, sc[t * tile + c]);
+            const double mn = std::max(m, mt);
+            const double al = m == -INFINITY ? 0.0 : std::exp(m - mn);
+            for (int d = 0; d < dv; ++d) o[d] *= al;
+            double lt = 0.0;
+            for (int c = 0; c < tile; ++c) {
+                const int k = t * tile + c;
+                if (k >= n) continue;
+                const double p = std::exp(sc[k] - mn);
+                lt += p;
+                for (int d = 0; d < dv; ++d) o[d] += p * v[(size_t) k * dv + d];
+            }
+            m = mn;
+            l = l * al + lt;
+        }
+        pm[b] = m;
+        pl[b] = l;
+    }
+    double M = -INFINITY;
+    for (int b = 0; b < S; ++b) M = std::max(M, pm[b]);
+    double L = 0.0;
+    std::vector<double> w(S);
+    for (int b = 0; b < S; ++b) {
+        w[b] = pm[b] == -INFINITY ? 0.0 : std::exp(pm[b] - M);
+        L += w[b] * pl[b];
+    }
+    out.assign(dv, 0.0);
+    for (int d = 0; d < dv; ++d) {
+        double acc = 0.0;
+        for (int b = 0; b < S; ++b) acc += w[b] * po[(size_t) b * dv + d];
+        out[d] = L > 0.0 ? acc / L : 0.0;
+    }
+}
+
+static void test_mla_dec_split_plan() {
+    namespace m = ling::mla;
+    // the splits a row gets: never more than half its tiles, at least 1
+    EXPECT(m::num_splits(0, 32, 20) == 0, "n=0: no splits");
+    EXPECT(m::num_splits(1, 32, 20) == 1, "n=1: one split");
+    EXPECT(m::num_splits(64, 32, 20) == 1, "2 tiles: one split");
+    EXPECT(m::num_splits(96, 32, 20) == 2, "3 tiles: two splits");
+    EXPECT(m::num_splits(150000, 32, 27) == 27, "long row: s_max");
+    // default plan: SMs/4 (82 SMs: 20), whatever T
+    const m::Opts def = m::parse_opts(nullptr, nullptr, nullptr);
+    EXPECT(def.kernel == 1 && def.splits == 0 && def.tile == 0, "unset options: kernel 1, default splits and tile");
+    for (int T = 1; T <= 4; ++T) EXPECT(m::plan_splits(def, T, 2, 82, 82, false) == 20, "default splits T=%d", T);
+    // auto: whole waves (82 SMs; kernel 1 two head groups a split, 1 or 2 blocks an SM; kernel 2 one block a row)
+    const m::Opts au = m::parse_opts("1", "auto", "16");
+    EXPECT(au.splits == -1 && au.tile == 16, "auto/16 parsed");
+    EXPECT(m::plan_splits(au, 3, 2, 82, 82, false) == 27, "W=3, 1 block/SM: 27 splits (162 of 164 slots)");
+    EXPECT(m::plan_splits(au, 3, 2, 164, 82, false) == 27, "W=3, 2 blocks/SM: 27 splits (one wave)");
+    EXPECT(m::plan_splits(au, 1, 2, 82, 82, false) == 41, "one row: 41 splits");
+    EXPECT(m::plan_splits(def, 3, 1, 82, 82, true) == 27, "kernel 2, W=3: 27 splits");
+    EXPECT(m::plan_splits(def, 1, 1, 82, 82, true) == 81, "kernel 2, one row: 81 splits (81 of 82 SMs)");
+    EXPECT(m::plan_splits(def, 4, 1, 82, 82, true) == 41, "kernel 2, W=4: 41 splits (two waves)");
+    EXPECT(m::plan_splits(m::parse_opts("2", "12", nullptr), 3, 1, 82, 82, true) == 12, "explicit N");
+    EXPECT(m::plan_splits(m::parse_opts("2", "999", nullptr), 3, 1, 82, 82, true) == 64, "N capped at 64 for T>1");
+    EXPECT(m::parse_opts("3", "x", "8").kernel == 1 && m::parse_opts("3", "x", "8").splits == 0 &&
+               m::parse_opts("3", "x", "8").tile == 0, "unknown values: defaults");
+    for (int T = 1; T <= 4; ++T)
+        for (int g = 1; g <= 4; g *= 2)
+            for (int slots : {28, 46, 82, 108, 132, 164, 170}) {
+                const int cap = m::split_cap(T);
+                const int s = m::auto_splits(T, g, slots, cap);
+                const long b = (long) s * T * g;
+                EXPECT(s >= 1 && s <= cap, "auto in range T=%d g=%d slots=%d: %d", T, g, slots, s);
+                EXPECT((double) b >= 0.95 * (double) std::min<long>(slots, (long) cap * T * g), "auto fills a wave T=%d g=%d slots=%d", T, g,
+                       slots);
+                EXPECT(s * T <= std::max(m::kMaxSplits1, T * m::kMaxSplitsM), "auto fits the part buffer");
+            }
+
+    // the scheme itself: double emulation against a direct softmax, every tile/split choice the plans make
+    std::mt19937 rng(2911);
+    std::normal_distribution<double> nd(0.0, 3.0);
+    constexpr int dv = 8;
+    double worst = 0.0;
+    for (int n : {1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 97, 1000, 4097, 20011}) {
+        std::vector<double> sc(n), v((size_t) n * dv);
+        for (auto& x : sc) x = nd(rng);
+        for (auto& x : v) x = nd(rng);
+        double mx = -INFINITY;
+        for (double x : sc) mx = std::max(mx, x);
+        double sum = 0.0;
+        for (double x : sc) sum += std::exp(x - mx);
+        std::vector<double> ref(dv, 0.0);
+        for (int k = 0; k < n; ++k)
+            for (int d = 0; d < dv; ++d) ref[d] += std::exp(sc[k] - mx) / sum * v[(size_t) k * dv + d];
+        for (int tile : {16, 32})
+            for (int s_max : {1, 2, 20, 27, 41, 64, 82, 128}) {
+                std::vector<double> out;
+                mla_emulate_row(sc, v, dv, n, tile, s_max, out);
+                for (int d = 0; d < dv; ++d) worst = std::max(worst, std::fabs(out[d] - ref[d]) / (1.0 + std::fabs(ref[d])));
+            }
+        // a window's rows (n - (T-1-t) entries) and a start offset (k_start: the last n - k_start entries) take the
+        // same scheme on the shorter row
+        for (int k_start : {0, 3, n / 2})
+            for (int t = 0; t < 4; ++t) {
+                const int nr = n - (3 - t) - k_start;
+                if (nr <= 0) continue;
+                std::vector<double> s2(sc.begin() + k_start, sc.begin() + k_start + nr);
+                std::vector<double> v2(v.begin() + (size_t) k_start * dv, v.begin() + (size_t) (k_start + nr) * dv);
+                double m2 = -INFINITY;
+                for (double x : s2) m2 = std::max(m2, x);
+                double z = 0.0;
+                for (double x : s2) z += std::exp(x - m2);
+                std::vector<double> out;
+                mla_emulate_row(s2, v2, dv, nr, 32, 27, out);
+                for (int d = 0; d < dv; ++d) {
+                    double r = 0.0;
+                    for (int k = 0; k < nr; ++k) r += std::exp(s2[k] - m2) / z * v2[(size_t) k * dv + d];
+                    worst = std::max(worst, std::fabs(out[d] - r) / (1.0 + std::fabs(r)));
+                }
+            }
+    }
+    EXPECT(worst < 1e-12, "split/online-softmax/combine emulation vs direct softmax: %.3g", worst);
+    std::printf("PASS test_mla_dec_split_plan (default/auto splits, emulation err %.2e)\n", worst);
+}
 
 int main() {
     test_expert_slot_order_regression();
@@ -1418,6 +1553,7 @@ int main() {
     test_kv_reuse_plan();
     test_prefill_host_memory();
     test_mtp_pair_coverage_over_a_request();
+    test_mla_dec_split_plan();
     test_numa_helpers();
     test_direct_reader();
     test_os_layer();
