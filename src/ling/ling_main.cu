@@ -1859,6 +1859,7 @@ static void print_usage(FILE* f) {
                  "          [--kv-reuse-gib F] [--pf-prestream [--pf-prestream-gib F] [--pf-prestream-min N]]\n"
                  "          [--pf-hybrid [--pf-hybrid-max N] [--pf-hybrid-gain F] [--pf-hybrid-rates P,D,L,ROW_US[,CALL_US]]]\n"
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm] [--promote-async N] [--mtp-ram] [--thp]\n"
+                 "          [--vram-ledger] [--pf-scratch-borrow] [--decode-slack-mib N]\n"
                  "          [--warm-min-tokens N] [--warm-blend F] [--promo-hyst F] [--promo-margin F] [--promo-decay F]\n"
                  "          [--promo-budget N] [--profile-out PATH [--profile-save-every N]]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop] [--sampling host|gpu]\n"
@@ -1914,6 +1915,18 @@ int main(int argc, char** argv) {
         else if (a == "--expert-vram-gib") opt.expert_vram_gib = std::atof(val("--expert-vram-gib").c_str());
         else if (a == "--pin-ram-gib") opt.pin_ram_gib = std::atof(val("--pin-ram-gib").c_str());
         else if (a == "--mtp-ram") opt.mtp_ram = true;
+        else if (a == "--vram-ledger") opt.vram_ledger = true;
+        else if (a == "--pf-scratch-borrow") opt.pf_scratch_borrow = true;
+        else if (a == "--decode-slack-mib") {
+            const std::string value = val("--decode-slack-mib");
+            char* end = nullptr;
+            const long parsed = std::strtol(value.c_str(), &end, 10);
+            if (end == value.c_str() || *end != '\0' || parsed < 0 || parsed > (1L << 20)) {
+                std::fprintf(stderr, "--decode-slack-mib requires a whole number of MiB >= 0\n");
+                return 1;
+            }
+            opt.decode_slack_mib = (int) parsed;
+        }
         else if (a == "--thp") opt.thp = true;
         else if (a == "--gpus" || a == "--device") opt.gpus = parse_ints(val(a.c_str()));
         else if (a == "--offload") {

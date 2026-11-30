@@ -99,6 +99,27 @@ Two flags are off by default and change only where the model's bytes sit:
   answer quality - a draft is verified before it is accepted - and it needs room in the RAM tier (1.7 GB for
   Maya-L). `ling mtp: --mtp-ram: ...` and `ling mtp: experts in host RAM ...` say how much of the headroom the
   plan kept and what the block's dense side really took.
+- `--vram-ledger`: one table a GPU at the end of the start (`ling vram-ledger: GPU0 | ...`): every device
+  allocation by group with its lifetime (always / decode / prefill), the loans of the expert pool's tail (the prompt's
+  scratch, the macro block's buffers, a picture's room), what a prompt still takes from the free rest (the drafter's
+  catch-up without a loan, the M-RoPE table, the K/V tile store and the prestream pool), the free bytes after the
+  last pool plan and as measured, and what `--mtp-ram` would hand the trunk. Only a log.
+- `--pf-scratch-borrow`: the prompt's large buffers (activations, FP16 copies, attention/MoE scratch, the two
+  staging buffers, and on the last GPU the drafter's catch-up tiles) are not kept in VRAM: each prompt lends them
+  from the very end of the expert pool, above the macro block's own borrow, and the layers reaching into it are
+  restored after the prompt (after the drafter's catch-up) exactly like the macro block's - a promotion, with the
+  warm of `--cache-warm`. The pool gets those bytes as slots for the decode. Only while the pool cannot hold all of
+  its GPU's experts and is at least 4x the loan, else the buffers stay ordinary allocations. With `--host-sparse`
+  the tail kept in RAM grows by the loan. Every prompt of two or more tokens pays the restore of the borrowed layers
+  (the slots the loan overwrote, over PCIe). Not bit-identical: in the prompt the borrowed layers take their VRAM
+  experts through the staging sets like non-resident ones, so the summation order of those layers can differ from a
+  run without the loan - compare against the FP64 reference / KLD with a tolerance, not token for token.
+- `--decode-slack-mib N`: what the last pool planner leaves free (without it: 1.25 GiB after the trunk's pool, 0.75
+  GiB after the draft block's own pool, `--mtp-ram` 0.25 GiB above its dense side). With a draft block in VRAM the
+  trunk's reserve shrinks by the same amount, so the block's pool keeps its size and the rest becomes trunk slots
+  (a block whose dense side + KV exceeds 0.5 GiB: the trunk keeps that plus N).
+  What is allocated after the plan (tables, lane graph, vision tower, cuBLAS) still comes off it - `--vram-ledger`
+  shows both numbers. Without `--pf-scratch-borrow` the prompt's own allocations take from the same rest.
 
 Without either flag a plan is what it was, `--mtp` loaded or not: the trunk's KV and its VRAM slots stay
 independent of the draft block (`tools/ling_fit.py`'s invariant).

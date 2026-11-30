@@ -12,6 +12,7 @@
 #include "ling_parity.hpp"
 #include "ling_prefill_mem.hpp"
 #include "ling_sys.hpp"
+#include "ling_vram_plan.hpp"
 #include "ds4_iq.cuh"
 #include "hy4_kernels.cuh"
 #include "maya/kernels/glm_batch.hpp"
@@ -392,6 +393,10 @@ void* Model::dev_alloc(Gpu& g, size_t bytes) {
     void* p = nullptr;
     CK(cudaMalloc(&p, std::max<size_t>(bytes, 16)));
     g.dev_allocs.push_back(p);
+    if (o_.vram_ledger) {   // (by group, in the order the groups come)
+        if (g.ledger.empty() || g.ledger.back().first != ledger_tag_) g.ledger.push_back({ledger_tag_, 0});
+        g.ledger.back().second += std::max<size_t>(bytes, 16);
+    }
     return p;
 }
 
@@ -963,9 +968,14 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
          (size_t) H * (size_t) c.v_head * (size_t) KL, (size_t) DI * (size_t) E});
     // Always allocate Wcap = kMaxWin (~18 MiB) so prompt lookup works without MTP and trunk VRAM plan is MTP-invariant!
     const int Wcap = kMaxWin;
+    // (--pf-scratch-borrow: the large prompt buffers are only sized here - pf_lend_sz, in pf_scratch_point's order -
+    //  and lent from the pool's tail for each prompt; the drafter's catch-up buffers join the loan on the last GPU)
+    const bool will_mtp = o_.load_mtp && c.n_nextn >= 1 && !mtp_want.empty();
+    const bool lend_scratch = o_.pf_scratch_borrow && !o_.repeatable && !o_.lane_parity;
     for (int gi = 0; gi < ngpu; ++gi) {
         Gpu& gp = gpus_[(size_t) gi];
         set_dev(gp.dev);
+        ledger_tag_ = "Decode-/Fensterpuffer, Fetch-Stage, Tabellen";
         gp.x = (float*) dev_alloc(gp, (size_t) Wcap * E * 4);
         gp.cur = (float*) dev_alloc(gp, (size_t) Wcap * E * 4);
         gp.out = (float*) dev_alloc(gp, (size_t) Wcap * E * 4);
@@ -1059,7 +1069,9 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         CK(cudaMemsetAsync(gp.fxs.stats, 0, 8 * sizeof(unsigned long long), gp.s));
         if (o_.promote_async > 0) {   // (before the expert pool is sized: the pool takes what is left)
             const int nb = o_.promote_async;
+            ledger_tag_ = "Promote-Puffer (--promote-async)";
             gp.pa_buf = (uint8_t*) dev_alloc(gp, (size_t) nb * max_blob_);
+            ledger_tag_ = "Decode-/Fensterpuffer, Fetch-Stage, Tabellen";
             gp.h_pa_vals = (int*) host_alloc(gp, (size_t) nb * 2 * sizeof(int));
             gp.pa_done.assign((size_t) nb, nullptr);
             gp.pa_free.assign((size_t) nb, nullptr);
@@ -1085,15 +1097,28 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         if (ngpu > 1) gp.h_xfer = (float*) host_alloc(gp, (size_t) P * (size_t) E * 4);
 
         if (P > 1) {
+            ledger_tag_ = "Prefill-Scratch (klein)";
+            // (a large prompt buffer: an allocation, or with --pf-scratch-borrow only its size, for the loan)
+            auto pf_big = [&](size_t bytes) -> void* {
+                if (lend_scratch) {
+                    gp.pf_lend_sz.push_back(bytes);
+                    return nullptr;
+                }
+                ledger_tag_ = "Prefill-Scratch (gross)";
+                void* r = dev_alloc(gp, bytes);
+                ledger_tag_ = "Prefill-Scratch (klein)";
+                return r;
+            };
             gp.pf_cap = P;
             gp.pf_tok_ids = (int*) dev_alloc(gp, (size_t) P * sizeof(int));
-            gp.pf_x = (float*) dev_alloc(gp, (size_t) P * E * 4);
-            if (ngpu >= 2) gp.pf_pipe_x = (float*) dev_alloc(gp, (size_t) P * E * 4);
-            gp.pf_cur = (float*) dev_alloc(gp, (size_t) P * E * 4);
-            gp.pf_out = (float*) dev_alloc(gp, (size_t) P * E * 4);
-            gp.pf_moe = (float*) dev_alloc(gp, (size_t) P * E * 4);
-            gp.pf_x16 = (uint16_t*) dev_alloc(gp, (size_t) P * std::max({DI, c.n_ff, H * c.v_head}) * sizeof(uint16_t));
-            gp.pf_w16 = (uint16_t*) dev_alloc(gp, max_w16_elems * sizeof(uint16_t));
+            gp.pf_x = (float*) pf_big((size_t) P * E * 4);
+            if (ngpu >= 2) gp.pf_pipe_x = (float*) pf_big((size_t) P * E * 4);
+            else if (lend_scratch) gp.pf_lend_sz.push_back(0);
+            gp.pf_cur = (float*) pf_big((size_t) P * E * 4);
+            gp.pf_out = (float*) pf_big((size_t) P * E * 4);
+            gp.pf_moe = (float*) pf_big((size_t) P * E * 4);
+            gp.pf_x16 = (uint16_t*) pf_big((size_t) P * std::max({DI, c.n_ff, H * c.v_head}) * sizeof(uint16_t));
+            gp.pf_w16 = (uint16_t*) pf_big(max_w16_elems * sizeof(uint16_t));
             const size_t kda_b = (size_t) P * ((size_t) 8 * DI + (size_t) H) * 4 + 4096;
             const size_t mla_b_old = (size_t) P * ((size_t) H * c.qk_head * 6 + (size_t) (KL + R) * 4 +
                                                    (size_t) H * KL * 10 + (size_t) H * c.v_head * 4 + (size_t) H * 4) +
@@ -1112,7 +1137,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                                                (size_t) c.n_used * E * 4) +
                                  4096;
             gp.pf_tmp_bytes = std::max({kda_b, mla_b, ffn_b, moe_b});
-            gp.pf_tmp = (float*) dev_alloc(gp, gp.pf_tmp_bytes);
+            gp.pf_tmp = (float*) pf_big(gp.pf_tmp_bytes);
             gp.pf_ids = (int*) dev_alloc(gp, (size_t) P * c.n_used * sizeof(int));
             gp.pf_w = (float*) dev_alloc(gp, (size_t) P * c.n_used * sizeof(float));
             gp.pf_bounds = (int*) dev_alloc(gp, (size_t) (c.n_expert + 1) * sizeof(int));
@@ -1122,11 +1147,28 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             gp.h_max_rows = (int*) host_alloc(gp, sizeof(int));
             for (int b = 0; b < 2; ++b) {
                 gp.pf_pmap[b] = (int*) dev_alloc(gp, (size_t) c.n_expert * sizeof(int));
-                gp.pf_stage[b] = (uint8_t*) dev_alloc(gp, (size_t) kPfBatch * max_blob_);
+                gp.pf_stage[b] = (uint8_t*) pf_big((size_t) kPfBatch * max_blob_);
                 gp.h_pf_stage[b] = (uint8_t*) host_alloc(gp, (size_t) kPfBatch * max_blob_);
             }
             for (int r = 0; r < kPfPmapRing; ++r) {
                 gp.h_pf_pmap[r] = (int*) host_alloc(gp, (size_t) c.n_expert * sizeof(int));
+            }
+            if (lend_scratch) {
+                // (the drafter's catch-up on the last GPU: the device stage of mtp_stage_alloc, or the host mirror's
+                //  four tiles of mtp_prefill_prompt - one prompt uses one of them, so the larger is lent)
+                size_t mtp_part = 0;
+                if (will_mtp && gi == ngpu - 1) {
+                    const size_t pd = (size_t) P, e = (size_t) E;
+                    const size_t host_tiles =
+                        vram_plan::carve({pd * 2 * e * 4, pd * 2 * e * 2, pd * e * 4, pd * e * 4}).total;
+                    const size_t dev_stage =   // (mtp_stage_alloc's pieces, in its order, each 256-aligned)
+                        vram_plan::carve({pd * e * 4, pd * e * 4, pd * e * 4, pd * e * 4, pd * 2 * e * 4, pd * 2 * e * 2,
+                                          pd * e * 2, pd * ((size_t) KL + (size_t) R) * 4}).total;
+                    mtp_part = std::max(dev_stage, host_tiles);
+                }
+                gp.pf_lend_sz.push_back(mtp_part);
+                gp.pf_lend_mtp_bytes = mtp_part;
+                gp.pf_lend_bytes = vram_plan::carve(gp.pf_lend_sz).total;
             }
         }
         CK(cudaStreamSynchronize(gp.s));
@@ -1141,18 +1183,26 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     // (--mtp-ram: what the draft block still loads into VRAM - every tensor of its block except the three expert
     //  tensors, plus its one MLA layer of KV - and a 0.25 GiB margin. Its expert tier gets no VRAM then, and the
     //  difference to the 1.25 GiB headroom is handed to the trunk below.)
+    // (--decode-slack-mib N: the last planner leaves N MiB instead - ling_vram_plan.hpp's headroom; -1: as before)
     double mtp_ram_headroom = 1.25 * (double) (1ULL << 30);
-    if (o_.mtp_ram && mtp_experts) {
+    uint64_t mtp_dense = 0;
+    if (mtp_experts) {
         const std::string ge = mtp_prefix + "ffn_gate_exps.weight";
         const std::string ue = mtp_prefix + "ffn_up_exps.weight";
         const std::string de = mtp_prefix + "ffn_down_exps.weight";
-        uint64_t mtp_dense = 0;
         for (const auto& tv : mtp_want) {
             if (tv.first == ge || tv.first == ue || tv.first == de) continue;
             mtp_dense += tensor_bytes(*tv.second);
         }
         mtp_dense += kv_per_mla;   // (this block's one MLA layer: lat + k_pe, as load_layer_weights allocates them)
-        mtp_ram_headroom = (double) mtp_dense + 0.25 * (double) (1ULL << 30);
+    }
+    const vram_plan::Headroom plan_hr =
+        vram_plan::headroom(mtp_experts, o_.mtp_ram, (double) mtp_dense, o_.decode_slack_mib);
+    if (mtp_experts && !o_.mtp_ram)   // (--vram-ledger: what --mtp-ram would hand the trunk instead)
+        ledger_mtp_ram_gain_ =
+            plan_hr.trunk - vram_plan::headroom(true, true, (double) mtp_dense, o_.decode_slack_mib).trunk;
+    if (o_.mtp_ram && mtp_experts) {
+        mtp_ram_headroom = plan_hr.trunk;
         std::fprintf(stderr,
                      "ling mtp: --mtp-ram: experts (%.2f GiB) out of VRAM, %.2f GiB of the 1.25 GiB headroom stays "
                      "for the trunk (dense+KV %.2f GiB, margin 0.25 GiB)\n",
@@ -1168,6 +1218,37 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         set_dev(gp.dev);
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
+        // (--pf-scratch-borrow: the prompt scratch is lent from this pool's tail only when the pool cannot hold all of
+        //  this GPU's experts and is at least 4x the loan - else it is allocated here, before the pool, as before)
+        if (gp.pf_lend_bytes > 0) {
+            size_t moe_all = 0;
+            for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il)
+                moe_all += layers_[(size_t) il].blob * (size_t) c.n_expert;
+            const size_t eff0 = free_b > reserve_b ? free_b - reserve_b : 0u;
+            const double budget0 = o_.expert_vram_gib >= 0.0 ? o_.expert_vram_gib * (double) (1ULL << 30)
+                                                             : std::max(0.0, (double) eff0 - plan_hr.trunk);
+            if (!vram_plan::lend_ok(budget0, moe_all, gp.pf_lend_bytes)) {
+                const size_t mtp_al = gp.pf_lend_mtp_bytes > 0 ? vram_plan::align256(gp.pf_lend_mtp_bytes) : 0;
+                ledger_tag_ = "Prefill-Scratch (gross)";
+                uint8_t* base = (uint8_t*) dev_alloc(gp, gp.pf_lend_bytes - mtp_al);
+                pf_scratch_point(gp, base);
+                gp.pf_lend_mtp = nullptr;
+                std::fprintf(stderr,
+                             "ling vram: --pf-scratch-borrow: GPU%d keeps its prompt scratch (%.2f GiB) in VRAM - the "
+                             "pool would hold every expert or be smaller than 4x the loan\n",
+                             gp.dev, (double) (gp.pf_lend_bytes - mtp_al) / (double) (1ULL << 30));
+                gp.pf_lend_bytes = 0;
+                gp.pf_lend_mtp_bytes = 0;
+                CK(cudaMemGetInfo(&free_b, &total_b));
+            } else {
+                std::fprintf(stderr,
+                             "ling vram: --pf-scratch-borrow: GPU%d lends %.2f GiB of prompt scratch (the drafter's "
+                             "catch-up %.2f GiB of it) from the pool's tail for each prompt; the pool holds it as slots "
+                             "meanwhile\n",
+                             gp.dev, (double) gp.pf_lend_bytes / (double) (1ULL << 30),
+                             (double) gp.pf_lend_mtp_bytes / (double) (1ULL << 30));
+            }
+        }
         const size_t eff_free_b = free_b > reserve_b ? free_b - reserve_b : 0u;
         size_t gpu_kv_b = 0;
         for (int il = gp.l0; il < gp.l1; ++il) gpu_kv_b += c.kda[il] ? kda_per_layer : kv_per_mla;
@@ -1186,7 +1267,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         //  sizes bound from above, the conversions to Q8_0 only shrink them - plus a small margin. The headroom
         //  that would have held its expert pool becomes trunk slots on this GPU; an explicit choice, not the
         //  default, so a plan without the flag stays what it always was.)
-        const double headroom = (o_.mtp_ram && mtp_experts) ? mtp_ram_headroom : 1.25 * (double) (1ULL << 30);
+        const double headroom = plan_hr.trunk;   // (as before without --decode-slack-mib: 1.25 GiB, --mtp-ram above)
         double budget = o_.expert_vram_gib >= 0.0 ? o_.expert_vram_gib * (double) (1ULL << 30)
                                                   : std::max(0.0, (double) eff_free_b - headroom);
         size_t gpu_moe_bytes = 0;
@@ -1206,6 +1287,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         }
         gp.vram_pool_bytes = gpu_vram_used[(size_t) gi];
         if (gp.vram_pool_bytes > 0) {
+            ledger_tag_ = "Expertenpool (Trunk)";
             gp.vram_pool = (uint8_t*) dev_alloc(gp, gp.vram_pool_bytes);
         }
     }
@@ -1223,6 +1305,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     if (o_.load_mtp && c.n_nextn >= 1 && !mtp_want.empty()) {
         Gpu& glast = gpus_.back();
         set_dev(glast.dev);
+        ledger_tag_ = "MTP-Block dicht + KV";
         size_t mtp_free0 = 0, mtp_total0 = 0;   // (--mtp-ram: what the block's dense side really costs, against the plan)
         if (o_.mtp_ram) CK(cudaMemGetInfo(&mtp_free0, &mtp_total0));
         auto at = [&](const std::string& n) -> const maya::TensorInfo& { return *mtp_want.at(n); };
@@ -1275,17 +1358,25 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             size_t fb = 0, tb = 0;
             CK(cudaMemGetInfo(&fb, &tb));
             const size_t eff_fb = fb > reserve_b ? fb - reserve_b : 0u;
-            const double mtp_headroom = 0.75 * (double) (1ULL << 30);
+            const double mtp_headroom = plan_hr.last;   // (0.75 GiB as before; --decode-slack-mib: N MiB)
             const double mtp_budget = std::max(0.0, (double) eff_fb - mtp_headroom);
             int mnr = std::min(c.n_expert, (int) std::floor(mtp_budget / (double) mtp_.layer.blob));
             mtp_.layer.n_res = std::max(0, mnr);
             if (mtp_.layer.n_res > 0) {
+                ledger_tag_ = "MTP-Expertenpool";
                 mtp_.layer.fl.vram = (uint8_t*) dev_alloc(glast, (size_t) mtp_.layer.n_res * mtp_.layer.blob);
                 mtp_.layer.vram_pool_off = 0;
             }
         }
         CK(cudaStreamSynchronize(glast.s));
         mtp_loaded_ = true;
+    }
+    ledger_tag_ = "Slot-Tabellen, Zeiger, Lane (nach dem Plan)";
+    for (auto& gp : gpus_) {   // (--vram-ledger: what the last planner left)
+        if (!o_.vram_ledger) break;
+        set_dev(gp.dev);
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) gp.ledger_plan_free = fb;
     }
 
     // ---- Derive prefill macro-block size from GPUs' VRAM pool, host RAM, and GGUF expert count ----
@@ -1416,7 +1507,10 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 
     // --host-sparse: a layer whose VRAM experts lie outside the pool's tail (the part the prompt's macro-block and a
     // picture may borrow, restored from RAM) keeps only its other experts in RAM, plus one spare slot for an eviction.
-    const size_t sparse_tail_keep = (size_t) 1280 << 20;
+    // (--pf-scratch-borrow: the prompt's scratch loan sits at the very end of that tail - kept in RAM on top)
+    auto sparse_tail_keep_of = [&](const Gpu& g) {
+        return vram_plan::sparse_tail_keep((size_t) 1280 << 20, g.pf_lend_bytes);
+    };
     size_t arena_bytes = 0;   // (the host arena as a whole, for the huge-page report after the pinning below)
     const sys::ArenaPages arena_pages = o_.thp ? sys::ArenaPages::kHuge : sys::ArenaPages::kSmall;
     for (size_t idx : file_order) {
@@ -1424,6 +1518,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         if (l.n_res == c.n_expert) continue;
         {
             const Gpu& lg = gpus_[(size_t) l.dev_idx];
+            const size_t sparse_tail_keep = sparse_tail_keep_of(lg);
             l.sparse = o_.host_sparse && !o_.repeatable && !o_.lane_parity && tasks[idx].il < c.n_layers &&
                        (!l.mixed_gu() || l.cex.mixed_gu()) && l.n_res > 0 && lg.vram_pool_bytes > sparse_tail_keep &&
                        l.vram_pool_off + (size_t) l.n_res * l.blob <= lg.vram_pool_bytes - sparse_tail_keep;
@@ -1895,6 +1990,108 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         std::fprintf(stderr, "ling mtp: --mtp-ram without a draft block in the file: ignored\n");
     }
 
+    if (o_.vram_ledger) {
+        // --vram-ledger: every device allocation by group with its lifetime, the loans of the pool's tail, and what
+        // stays free - one table a GPU (ling_vram_plan.hpp).  (Waits for the warm-up: its cuBLAS state counts too.)
+        wait_warmup();
+        using vram_plan::Life;
+        size_t pool_bytes_all = 0, pool_slots_all = 0;
+        for (const auto& l : layers_)
+            if (l.n_res > 0 && &l != &mtp_.layer) {
+                pool_bytes_all += (size_t) l.n_res * l.blob;
+                pool_slots_all += (size_t) l.n_res;
+            }
+        const size_t avg_blob = pool_slots_all > 0 ? pool_bytes_all / pool_slots_all : max_blob_;
+        for (int gi = 0; gi < ngpu; ++gi) {
+            Gpu& gp = gpus_[(size_t) gi];
+            set_dev(gp.dev);
+            size_t fb = 0, tb = 0;
+            CK(cudaMemGetInfo(&fb, &tb));
+            std::vector<vram_plan::Row> rows;
+            size_t tagged = 0;
+            for (const auto& kv : gp.ledger) {
+                tagged += kv.second;
+                if (kv.first == "Expertenpool (Trunk)") continue;
+                Life life = Life::permanent;
+                if (kv.first.rfind("Decode", 0) == 0 || kv.first.rfind("Promote", 0) == 0) life = Life::decode;
+                else if (kv.first.rfind("Prefill", 0) == 0) life = Life::prefill;
+                bool merged = false;
+                for (auto& r : rows)
+                    if (r.name == kv.first) {
+                        r.bytes += kv.second;
+                        merged = true;
+                    }
+                if (!merged) rows.push_back({kv.first, kv.second, life});
+            }
+            const size_t used = tb - fb;
+            rows.push_back({"ohne dev_alloc (CUDA-Kontext, cuBLAS, Vision-Turm, Graphen; gemessen)",
+                            used > tagged ? used - tagged : 0, Life::permanent});
+            if (gp.pf_lend_bytes > 0)
+                rows.push_back({"Prefill-Scratch gross + MTP-Nachlauf (--pf-scratch-borrow)", gp.pf_lend_bytes,
+                                Life::prefill_loan});
+            if (prefill_block_ > gp.pf_cap) {
+                const size_t B = (size_t) prefill_block_;
+                const size_t macro = vram_plan::align256(B * (size_t) E * 4) * ((ngpu >= 2 && !o_.ep_prefill) ? 4u : 3u) +
+                                     vram_plan::align256(B * (size_t) c.n_used * 4) * 3 +
+                                     vram_plan::align256(B * (size_t) c.n_used * 4) + 2048;
+                rows.push_back({"Makroblock-Puffer (bis zu, je Prompt nach Platz)", macro, Life::prefill_loan});
+            }
+            if (gi == 0 && vision_ && vision_->loaded())
+                rows.push_back({"Bildraum (encode_image)", vision_->max_room_bytes(), Life::vision_loan});
+            if (mtp_loaded_ && gi == ngpu - 1 && gp.pf_lend_mtp_bytes == 0)
+                rows.push_back({"MTP-Nachlauf (Stufe)", pfmem::stage_bytes(gp.pf_cap, E, c.kv_lora, c.n_rot),
+                                Life::dynamic});
+            rows.push_back({"M-RoPE-Tabelle (nur mit Bild, bei voller Laenge)", (size_t) 3 * (size_t) o_.ctx * 4,
+                            Life::dynamic});
+            rows.push_back({"K/V-Kachelspeicher (O/ZB), P-Pool (--pf-prestream): nehmen den Rest", 0, Life::dynamic});
+            const size_t cap = tb > reserve_b ? tb - reserve_b : 0u;
+            for (const std::string& line : vram_plan::table(rows, cap, gp.vram_pool_bytes, fb))
+                std::fprintf(stderr, "ling vram-ledger: GPU%d | %s\n", gp.dev, line.c_str());
+            std::fprintf(stderr,
+                         "ling vram-ledger: GPU%d | frei nach dem letzten Pool-Plan %.1f MiB (Planreserve %s), "
+                         "Pool %zu MiB = %zu Slots zu je ~%.2f MiB\n",
+                         gp.dev, (double) gp.ledger_plan_free / vram_plan::kMiB,
+                         o_.decode_slack_mib < 0 ? "wie bisher" : (std::to_string(o_.decode_slack_mib) + " MiB").c_str(),
+                         gp.vram_pool_bytes >> 20, vram_plan::slots_for((double) gp.vram_pool_bytes, avg_blob),
+                         (double) avg_blob / vram_plan::kMiB);
+            if (gp.pf_lend_bytes > 0)
+                std::fprintf(stderr, "ling vram-ledger: GPU%d | --pf-scratch-borrow: ~%zu Slots aus der Leihe\n",
+                             gp.dev, vram_plan::slots_for((double) gp.pf_lend_bytes, avg_blob));
+            if (gi == ngpu - 1 && ledger_mtp_ram_gain_ > 0.0)
+                std::fprintf(stderr,
+                             "ling vram-ledger: GPU%d | Variante --mtp-ram: +%.2f GiB fuer den Trunk, ~%zu Slots mehr "
+                             "(die eigenen Slots des MTP-Blocks entfallen)\n",
+                             gp.dev, ledger_mtp_ram_gain_ / vram_plan::kGiB,
+                             vram_plan::slots_for(ledger_mtp_ram_gain_, avg_blob));
+        }
+    }
+    if (o_.decode_slack_mib >= 0) {
+        // (a small planner reserve: the warning whether or not --vram-ledger is on)
+        for (auto& gp : gpus_) {
+            set_dev(gp.dev);
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) {
+                cudaGetLastError();
+                continue;
+            }
+            if (fb < reserve_b + ((size_t) 64 << 20))
+                std::fprintf(stderr,
+                             "ling vram: WARNING GPU%d: --decode-slack-mib %d leaves only %.1f MiB above the reserve "
+                             "after the start - a prompt's allocations from the free rest may fail (raise it)\n",
+                             gp.dev, o_.decode_slack_mib,
+                             (double) (fb > reserve_b ? fb - reserve_b : 0) / vram_plan::kMiB);
+        }
+        // (the drafter's catch-up takes from the free rest without a loan on the last GPU - no --pf-scratch-borrow,
+        //  or the loan was declined there)
+        if (mtp_loaded_ && gpus_.back().pf_lend_mtp_bytes == 0)
+            std::fprintf(stderr,
+                         "ling vram: WARNING --decode-slack-mib %d without a scratch loan on the last GPU (%s): the "
+                         "drafter's prompt catch-up still allocates from the free rest (its host-mirror path stops "
+                         "on a failed cudaMalloc)\n",
+                         o_.decode_slack_mib, o_.pf_scratch_borrow ? "--pf-scratch-borrow declined it" :
+                                                                       "no --pf-scratch-borrow");
+    }
+
     char buf[512];
     std::snprintf(buf, sizeof buf,
                   "maya-ling: %dL (%d KDA + %d MLA), E=%d H=%d, %d GPU, offload=%s graph=%s pf=%d/%d, "
@@ -2064,6 +2261,19 @@ void Model::start_warmup_async() {
                     (void) cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 16, 64, &alpha, gp.pf_w16, CUDA_R_16F,
                                         64, gp.pf_x16, CUDA_R_16F, 64, &beta, gp.pf_out, CUDA_R_32F, 64,
                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                } else if (gp.pf_lend_bytes > 0) {   // (--pf-scratch-borrow: the same warm-up on three small buffers)
+                    void *w = nullptr, *x = nullptr, *o = nullptr;
+                    if (cudaMalloc(&w, 64 * 64 * 2) == cudaSuccess && cudaMalloc(&x, 64 * 16 * 2) == cudaSuccess &&
+                        cudaMalloc(&o, 64 * 16 * 4) == cudaSuccess) {
+                        (void) cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 16, 64, &alpha, w, CUDA_R_16F, 64,
+                                            x, CUDA_R_16F, 64, &beta, o, CUDA_R_32F, 64, CUBLAS_COMPUTE_32F,
+                                            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    }
+                    cudaGetLastError();
+                    CK(cudaStreamSynchronize(gp.s));
+                    if (w) cudaFree(w);
+                    if (x) cudaFree(x);
+                    if (o) cudaFree(o);
                 }
                 CK(cudaStreamSynchronize(gp.s));
             }
@@ -5122,6 +5332,69 @@ void Model::warm_vram_cache() {
     last_warm_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+// --pf-scratch-borrow: the large prompt buffers into base, in the order the constructor sized them (pf_lend_sz:
+// pf_x, pf_pipe_x, pf_cur, pf_out, pf_moe, pf_x16, pf_w16, pf_tmp, pf_stage[0], pf_stage[1], the drafter's catch-up);
+// base nullptr: none of them is anywhere (between prompts)
+void Model::pf_scratch_point(Gpu& gp, uint8_t* base) {
+    const vram_plan::Carve cv = vram_plan::carve(gp.pf_lend_sz);
+    auto at = [&](size_t i) -> void* {
+        if (base == nullptr || i >= cv.off.size() || cv.off[i] == vram_plan::npos) return nullptr;
+        return base + cv.off[i];
+    };
+    gp.pf_x = (float*) at(0);
+    gp.pf_pipe_x = (float*) at(1);
+    gp.pf_cur = (float*) at(2);
+    gp.pf_out = (float*) at(3);
+    gp.pf_moe = (float*) at(4);
+    gp.pf_x16 = (uint16_t*) at(5);
+    gp.pf_w16 = (uint16_t*) at(6);
+    gp.pf_tmp = (float*) at(7);
+    gp.pf_stage[0] = (uint8_t*) at(8);
+    gp.pf_stage[1] = (uint8_t*) at(9);
+    gp.pf_lend_mtp = (uint8_t*) at(10);
+}
+
+// A prompt that ends before its restore (an exception): the borrowed layers' residents back exactly as they were -
+// the prompt never changes a borrowed layer's owners (its sets take none of its VRAM experts, nothing promotes)
+void Model::restore_borrowed_plain(const std::vector<bool>& borrowed) {
+    for (int il = c_.n_dense_lead; il < c_.n_layers && il < (int) borrowed.size(); ++il) {
+        if (!borrowed[(size_t) il]) continue;
+        Layer& l = layers_[(size_t) il];
+        if (l.n_res <= 0 || (l.host_blobs == nullptr && !l.ssd_backed) || l.sparse) continue;
+        Gpu& gp = gpus_[(size_t) l.dev_idx];
+        set_dev(gp.dev);
+        cudaDeviceSynchronize();
+        cudaGetLastError();
+        std::vector<int> owners((size_t) l.n_res, -1);   // (the card's owners, as vlend reads them)
+        if (cudaMemcpy(owners.data(), l.fl.owner, (size_t) l.n_res * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            cudaGetLastError();
+            continue;
+        }
+        // (the host tables from the card's: a restore that threw half-way may have re-planned them on the host only)
+        std::vector<int> slots((size_t) c_.n_expert, -1);
+        if (cudaMemcpy(slots.data(), l.fl.slot, (size_t) c_.n_expert * sizeof(int), cudaMemcpyDeviceToHost) ==
+            cudaSuccess) {
+            l.h_slot = slots;
+            l.h_owner = owners;
+        } else {
+            cudaGetLastError();
+        }
+        std::vector<uint8_t> tmp;
+        for (int sl = 0; sl < l.n_res; ++sl) {
+            const int e = owners[(size_t) sl];
+            if (e < 0 || e >= c_.n_expert) continue;
+            if (l.host_blobs != nullptr) {
+                cudaMemcpy(l.fl.vram + (size_t) sl * l.blob, l.host_blobs + (size_t) e * l.blob, l.blob,
+                           cudaMemcpyHostToDevice);
+            } else {
+                tmp.resize(l.blob);
+                if (read_expert_blob(l, e, tmp.data()))
+                    cudaMemcpy(l.fl.vram + (size_t) sl * l.blob, tmp.data(), l.blob, cudaMemcpyHostToDevice);
+            }
+        }
+    }
+}
+
 void Model::kv_reuse_release() {
     for (auto& l : layers_) {
         l.kvr_slot = -1;
@@ -5169,7 +5442,7 @@ void Model::kv_reuse_begin(int pos0, int n, bool mtp_device_stage) {
         // (its catch-up's device scratch, one tile of pf_cap tokens - or, where the hidden states are mirrored on the
         // host instead, the drafter's own per-tile buffers)
         size_t keep = reserve_b + (size_t) 3 * (size_t) n * sizeof(int);
-        if (mtp_loaded_ && gi == (int) gpus_.size() - 1) {
+        if (mtp_loaded_ && gi == (int) gpus_.size() - 1 && gp.pf_lend_mtp == nullptr) {   // (lent: in the loan)
             keep += mtp_device_stage ? pfmem::stage_bytes(gp.pf_cap, E, c.kv_lora, c.n_rot)
                                      : (size_t) gp.pf_cap * (size_t) E * (2 * 4 + 2 * 2 + 4 + 4);
         }
@@ -5221,7 +5494,7 @@ void Model::pf_pool_begin(int n) {
             continue;
         }
         size_t keep = reserve_b + (size_t) 3 * (size_t) n * sizeof(int);
-        if (mtp_loaded_ && gi == (int) gpus_.size() - 1)
+        if (mtp_loaded_ && gi == (int) gpus_.size() - 1 && gp.pf_lend_mtp == nullptr)   // (lent: in the loan)
             keep += pfmem::stage_bytes(gp.pf_cap, E, c.kv_lora, c.n_rot);
         const size_t want = (size_t) (o_.pf_prestream_gib * (double) (1ULL << 30));
         const int slots = pfstream::pool_slots(fb, keep, tb, want, max_blob_);
@@ -5452,11 +5725,13 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
             bool fits = true;
             for (int gi = 0; gi < ngpu; ++gi) {
                 const Gpu& gp = gpus_[(size_t) gi];
-                if (gp.vram_pool == nullptr || need * 4 > gp.vram_pool_bytes) {
+                // (--pf-scratch-borrow: the scratch loan sits above the macro block's buffers - pf_lend_bytes, else 0)
+                if (gp.vram_pool == nullptr || need * 4 > gp.vram_pool_bytes ||
+                    need + gp.pf_lend_bytes > gp.vram_pool_bytes) {
                     fits = false;
                     break;
                 }
-                const size_t cut = gp.vram_pool_bytes - need;
+                const size_t cut = gp.vram_pool_bytes - need - gp.pf_lend_bytes;
                 for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
                     const Layer& l = layers_[(size_t) il];
                     if (l.n_res > 0 && l.vram_pool_off + (size_t) l.n_res * l.blob > cut &&
@@ -5476,16 +5751,70 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         }
     }
 
+    // --pf-scratch-borrow: the prompt's large buffers lent from the pool's very end (below them the macro block's, if
+    // it borrows too); the layers whose residents reach into either are borrowed for the prompt and come back with
+    // the macro block's restore below - after the drafter's catch-up, which still uses the loan
+    bool lend_any = false;
+    for (const auto& gp : gpus_)
+        if (gp.pf_lend_bytes > 0) lend_any = true;
+    if (lend_any && vlent_) {   // (a picture's loan of the same tail first goes back: one loan at a time)
+        std::string verr;
+        std::fprintf(stderr, "ling vram: --pf-scratch-borrow: VRECLAIM before the prompt (the picture's loan was open)\n");
+        if (!vreclaim(verr)) throw std::runtime_error("prefill: vreclaim before the scratch loan failed: " + verr);
+    }
+    std::vector<size_t> tail_cut((size_t) ngpu, 0);
+    // (an exception between the first borrowed byte and the restore - the macro block's borrow as well as the scratch
+    //  loan: the borrowed layers' residents back as they were and the loan closed; without it the tail's slots would
+    //  keep the prompt's bytes under their experts' names and the decode would compute with them)
+    struct PfLendEnd {
+        Model* m;
+        const std::vector<bool>* borrowed;
+        bool armed;
+        ~PfLendEnd() noexcept {
+            if (!armed) return;
+            try {   // (runs while an exception unwinds: nothing may leave it)
+                m->mtp_stage_release();
+                m->restore_borrowed_plain(*borrowed);
+            } catch (...) {
+                std::fprintf(stderr, "ling prefill: the borrowed layers' restore after an exception failed too\n");
+            }
+            for (auto& gp : m->gpus_) {
+                if (!gp.pf_lent) continue;
+                m->pf_scratch_point(gp, nullptr);
+                gp.pf_lent = false;
+            }
+        }
+    } pf_lend_end{this, &layer_borrowed, vram_plan::loan_open(borrow_bytes, lend_any)};
+    if (borrow_bytes > 0 || lend_any) {
+        for (int gi = 0; gi < ngpu; ++gi) {
+            Gpu& gp = gpus_[(size_t) gi];
+            if (borrow_bytes == 0 && gp.pf_lend_bytes == 0) continue;
+            const vram_plan::Tail t = vram_plan::tail(gp.vram_pool_bytes, borrow_bytes, gp.pf_lend_bytes);
+            if (!t.ok || gp.vram_pool == nullptr) throw std::logic_error("prefill: the pool's tail cannot hold the loan");
+            tail_cut[(size_t) gi] = t.cut;
+            for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
+                const Layer& l = layers_[(size_t) il];
+                if (l.n_res > 0 && l.vram_pool_off + (size_t) l.n_res * l.blob > t.cut) {
+                    layer_borrowed[(size_t) il] = true;
+                    if (gp.pf_lend_bytes > 0 && ((l.host_blobs == nullptr && !l.ssd_backed) || l.sparse))
+                        throw std::logic_error("prefill: --pf-scratch-borrow reaches layer " + std::to_string(il) +
+                                               ", whose VRAM experts have no copy to come back from");
+                }
+            }
+            if (gp.pf_lend_bytes > 0) {
+                set_dev(gp.dev);
+                CK(cudaDeviceSynchronize());   // (no decode copy or kernel may still touch the tail's slots)
+                pf_scratch_point(gp, gp.vram_pool + t.lend_off);
+                gp.pf_lent = true;
+            }
+        }
+    }
+
     std::vector<MacroBufs> mbufs((size_t) ngpu);
     if (borrow_bytes > 0) {
         for (int gi = 0; gi < ngpu; ++gi) {
             Gpu& gp = gpus_[(size_t) gi];
-            const size_t cut = gp.vram_pool_bytes - borrow_bytes;
-            for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
-                const Layer& l = layers_[(size_t) il];
-                if (l.n_res > 0 && l.vram_pool_off + (size_t) l.n_res * l.blob > cut)
-                    layer_borrowed[(size_t) il] = true;
-            }
+            const size_t cut = tail_cut[(size_t) gi];
             uint8_t* p = gp.vram_pool + cut;
             auto take = [&](size_t bytes) -> uint8_t* {
                 uint8_t* r = p;
@@ -5927,15 +6256,44 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
     kv_reuse_release();
     pf_pool_release();
 
+    // --pf-scratch-borrow: the drafter's host-mirror catch-up still runs in the loan (pf_x / pf_cur / pf_x16 / pf_tmp
+    // and its own tiles) - so it comes first here, and the loan's layers are restored after it
+    bool mtp_caught_up = false, stopped_early = false;
+    if (lend_any) {
+        stopped_early = stop_flag != nullptr && stop_flag->load(std::memory_order_relaxed);
+        if (!stopped_early && mtp_loaded_) {
+            if ((int) mtp_tokens_.size() < pos0 + n) mtp_tokens_.resize((size_t) (pos0 + n), 0);
+            for (int i = 0; i < n; ++i) mtp_tokens_[(size_t) (pos0 + i)] = tokens[i];
+            if (mtp_inline) mtp_done_ = pos0 + n - 1;
+            else mtp_prefill_prompt(tokens, n, pos0);
+            mtp_caught_up = true;
+        }
+        mtp_stage_release();   // (its lent stage: forgotten, the tail goes back to the experts)
+        for (auto& gp : gpus_) {
+            set_dev(gp.dev);
+            CK(cudaDeviceSynchronize());
+        }
+    }
+
     // Restore the 1-2 borrowed tail layers (warming them directly from pf_counts if cache_warm is enabled)
-    if (borrow_bytes > 0) {
+    if (borrow_bytes > 0 || lend_any) {
         const auto t_r0 = std::chrono::steady_clock::now();
+        std::vector<std::vector<uint8_t>> ssd_keep;   // (SSD-tier blobs on their way to the card)
         for (int il = c.n_dense_lead; il < c.n_layers; ++il) {
             if (!layer_borrowed[(size_t) il]) continue;
             Layer& l = layers_[(size_t) il];
             if (l.n_res <= 0 || (l.host_blobs == nullptr && !l.ssd_backed)) continue;
             Gpu& gp = gpus_[(size_t) l.dev_idx];
             set_dev(gp.dev);
+            // (the slot tables as the card holds them: a GPU-fetch layer's decode promotes on the device - fl.slot and
+            //  fl.owner can be ahead of h_slot / h_owner, as warm_vram_cache reads them back too)
+            if ((int) l.h_slot.size() != NE) l.h_slot.assign((size_t) NE, -1);
+            if ((int) l.h_owner.size() != l.n_res) l.h_owner.assign((size_t) l.n_res, -1);
+            CK(cudaMemcpyAsync(l.h_slot.data(), l.fl.slot, (size_t) NE * sizeof(int), cudaMemcpyDeviceToHost,
+                               gp.s_copy));
+            CK(cudaMemcpyAsync(l.h_owner.data(), l.fl.owner, (size_t) l.n_res * sizeof(int), cudaMemcpyDeviceToHost,
+                               gp.s_copy));
+            CK(cudaStreamSynchronize(gp.s_copy));
 
             uint32_t max_c = 0;
             for (uint32_t v : l.pf_counts) max_c = std::max(max_c, v);
@@ -5958,27 +6316,30 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                 cpol::warm_order(l.pf_counts.data(), l.h_slot.data(), blend < 1.0f ? l.h_score.data() : nullptr, NE,
                                  blend, order);
                 for (int i = 0; i < l.n_res; ++i) pick.push_back(order[(size_t) i]);
-            } else {
-                for (int e = 0; e < NE && (int) pick.size() < l.n_res; ++e)
-                    if (l.h_slot[(size_t) e] >= 0) pick.push_back(e);
-                for (int e = 0; e < NE && (int) pick.size() < l.n_res; ++e)
-                    if (l.h_slot[(size_t) e] < 0) pick.push_back(e);
+                l.h_slot.assign((size_t) NE, -1);
+                l.h_owner.assign((size_t) l.n_res, -1);
+                for (int sl = 0; sl < l.n_res; ++sl) {
+                    const int e = pick[(size_t) sl];
+                    l.h_slot[(size_t) e] = sl;
+                    l.h_owner[(size_t) sl] = e;
+                }
             }
-            l.h_slot.assign((size_t) NE, -1);
-            l.h_owner.assign((size_t) l.n_res, -1);
-            for (int sl = 0; sl < l.n_res; ++sl) {
-                const int e = pick[(size_t) sl];
-                l.h_slot[(size_t) e] = sl;
-                l.h_owner[(size_t) sl] = e;
+            // (no warm: the residents and their slots stay as they were - only the slots the loan overwrote, from the
+            //  cut on, get their owners' bytes back, as vreclaim does; a warm re-plans the layer, so all of it)
+            const int sl_first =
+                warm_now ? 0 : (int) vram_plan::first_lent_slot(l.vram_pool_off, l.blob, tail_cut[(size_t) l.dev_idx]);
+            for (int sl = sl_first; sl < l.n_res; ++sl) {
+                const int e = l.h_owner[(size_t) sl];
+                if (e < 0 || e >= NE) continue;
                 if (l.host_blobs != nullptr) {
                     CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, l.host_blobs + (size_t) e * l.blob, l.blob,
                                        cudaMemcpyHostToDevice, gp.s_copy));
                 } else {
-                    std::vector<uint8_t> tmp(l.blob);
-                    if (read_expert_blob(l, e, tmp.data())) {
-                        CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, tmp.data(), l.blob,
+                    // (SSD tier: read into a buffer kept until the copies' sync below - no sync per slot)
+                    ssd_keep.emplace_back(l.blob);
+                    if (read_expert_blob(l, e, ssd_keep.back().data())) {
+                        CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, ssd_keep.back().data(), l.blob,
                                            cudaMemcpyHostToDevice, gp.s_copy));
-                        CK(cudaStreamSynchronize(gp.s_copy));
                     }
                 }
             }
@@ -6013,13 +6374,21 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         }
         last_warm_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_r0).count();
     }
-    if (stop_flag != nullptr && stop_flag->load(std::memory_order_relaxed)) {
+    if (lend_any) {   // (the loan is closed: no prompt buffer points anywhere until the next prompt)
+        for (auto& gp : gpus_) {
+            if (!gp.pf_lent) continue;
+            pf_scratch_point(gp, nullptr);
+            gp.pf_lent = false;
+        }
+    }
+    pf_lend_end.armed = false;   // (restored: the macro block's borrow and the scratch loan alike)
+    if (lend_any ? stopped_early : (stop_flag != nullptr && stop_flag->load(std::memory_order_relaxed))) {
         return nullptr;
     }
     check_route_and_fault("prefill");
     if (cut_caps != nullptr)
         for (auto& cc : *cut_caps) cc.taken = cc.want && !cc.states.empty();
-    if (mtp_loaded_) {
+    if (mtp_loaded_ && !mtp_caught_up) {
         if ((int) mtp_tokens_.size() < pos0 + n) mtp_tokens_.resize((size_t) (pos0 + n), 0);
         for (int i = 0; i < n; ++i) mtp_tokens_[(size_t) (pos0 + i)] = tokens[i];
         if (mtp_inline) mtp_done_ = pos0 + n - 1;   // (every pair of the segment went to the drafter's cache)
@@ -6634,10 +7003,23 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
     float *tmp_eh = nullptr, *tmp_h = nullptr, *tmp_emb = nullptr;
     uint16_t* tmp_eh16 = nullptr;
     set_dev(gl.dev);
-    CK(cudaMalloc(&tmp_eh, (size_t) P * (size_t) (2 * E) * sizeof(float)));
-    CK(cudaMalloc(&tmp_eh16, (size_t) P * (size_t) (2 * E) * sizeof(uint16_t)));
-    CK(cudaMalloc(&tmp_h, (size_t) P * (size_t) E * sizeof(float)));
-    CK(cudaMalloc(&tmp_emb, (size_t) P * (size_t) E * sizeof(float)));
+    // (--pf-scratch-borrow: the four tiles from the prompt's loan - its catch-up part was sized for them)
+    const vram_plan::Carve tiles = vram_plan::carve({(size_t) P * (size_t) (2 * E) * sizeof(float),
+                                                     (size_t) P * (size_t) (2 * E) * sizeof(uint16_t),
+                                                     (size_t) P * (size_t) E * sizeof(float),
+                                                     (size_t) P * (size_t) E * sizeof(float)});
+    const bool tiles_lent = gl.pf_lent && gl.pf_lend_mtp != nullptr && tiles.total <= gl.pf_lend_mtp_bytes;
+    if (tiles_lent) {
+        tmp_eh = (float*) (gl.pf_lend_mtp + tiles.off[0]);
+        tmp_eh16 = (uint16_t*) (gl.pf_lend_mtp + tiles.off[1]);
+        tmp_h = (float*) (gl.pf_lend_mtp + tiles.off[2]);
+        tmp_emb = (float*) (gl.pf_lend_mtp + tiles.off[3]);
+    } else {
+        CK(cudaMalloc(&tmp_eh, (size_t) P * (size_t) (2 * E) * sizeof(float)));
+        CK(cudaMalloc(&tmp_eh16, (size_t) P * (size_t) (2 * E) * sizeof(uint16_t)));
+        CK(cudaMalloc(&tmp_h, (size_t) P * (size_t) E * sizeof(float)));
+        CK(cudaMalloc(&tmp_emb, (size_t) P * (size_t) E * sizeof(float)));
+    }
 
     for (int off = 0; off < pairs; off += P) {
         const int T = std::min(P, pairs - off);
@@ -6663,10 +7045,12 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
                           mtp_.layer.lat, o_.kv_q8, mtp_.layer.k_pe, gl.s);
     }
     CK(cudaStreamSynchronize(gl.s));
-    cudaFree(tmp_eh);
-    cudaFree(tmp_eh16);
-    cudaFree(tmp_h);
-    cudaFree(tmp_emb);
+    if (!tiles_lent) {
+        cudaFree(tmp_eh);
+        cudaFree(tmp_eh16);
+        cudaFree(tmp_h);
+        cudaFree(tmp_emb);
+    }
     mtp_pf_h_host_.clear();
     mtp_pf_h_host_.shrink_to_fit();
     mtp_done_ = pos0 + pairs;
@@ -6684,7 +7068,18 @@ void Model::mtp_stage_alloc(Gpu& gl, int P) {
     if (bytes == 0) return;
     set_dev(gl.dev);
     void* p = nullptr;
-    if (cudaMalloc(&p, bytes) != cudaSuccess) {   // (the caller mirrors the hidden states on the host instead)
+    // (the pieces below, each 256-aligned: stage_bytes counts them unpadded, so a P whose pieces are not multiples of
+    //  256 bytes would carve past an allocation of stage_bytes - allocate the carved total)
+    const size_t pd = (size_t) std::max(1, P), e = (size_t) c.n_embd;
+    const size_t carved = std::max(bytes, vram_plan::carve({pd * e * 4, pd * e * 4, pd * e * 4, pd * e * 4,
+                                                            pd * 2 * e * 4, pd * 2 * e * 2, pd * e * 2,
+                                                            pd * ((size_t) c.kv_lora + (size_t) c.n_rot) * 4})
+                                                  .total);
+    if (gl.pf_lent && gl.pf_lend_mtp != nullptr && carved <= gl.pf_lend_mtp_bytes) {
+        p = gl.pf_lend_mtp;   // (--pf-scratch-borrow: carved from the prompt's loan)
+        mtp_stage_lent_ = true;
+    }
+    if (p == nullptr && cudaMalloc(&p, carved) != cudaSuccess) {   // (the caller mirrors the hidden states on the host instead)
         cudaGetLastError();
         return;
     }
@@ -6694,7 +7089,6 @@ void Model::mtp_stage_alloc(Gpu& gl, int P) {
         cur += (n + 255u) & ~(size_t) 255u;
         return r;
     };
-    const size_t pd = (size_t) std::max(1, P), e = (size_t) c.n_embd;
     mtp_stage_.buf = p;
     mtp_stage_.hn = (float*) take(pd * e * sizeof(float));
     mtp_stage_.emb = (float*) take(pd * e * sizeof(float));
@@ -6710,7 +7104,8 @@ void Model::mtp_stage_release() {
     if (mtp_stage_.buf == nullptr) return;
     Gpu& gl = gpus_.back();
     set_dev(gl.dev);
-    if (cudaFree(mtp_stage_.buf) != cudaSuccess) cudaGetLastError();
+    if (mtp_stage_lent_) mtp_stage_lent_ = false;   // (part of the prompt's loan: nothing to free)
+    else if (cudaFree(mtp_stage_.buf) != cudaSuccess) cudaGetLastError();
     mtp_stage_ = MtpStage{};
 }
 

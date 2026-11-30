@@ -127,6 +127,13 @@ struct Options {
     bool mtp_catchup_kv = false;
     bool load_mtp = false;           // also load blk.<n_layers> MTP block
     bool mtp_ram = false;            // --mtp-ram: the MTP block's experts in host RAM, their VRAM for the trunk slots
+    // part W (ling_vram_plan.hpp): --vram-ledger prints the device allocations with their lifetime once at the start;
+    // --pf-scratch-borrow lends the prompt's large scratch (and the drafter's catch-up buffers) from the expert pool's
+    // tail for each prompt instead of keeping it in VRAM (the pool gets those bytes as slots); --decode-slack-mib N
+    // sets what the last pool planner leaves free (-1: today's 1.25 / 0.75 GiB).  Defaults: as before.
+    bool vram_ledger = false;
+    bool pf_scratch_borrow = false;
+    int decode_slack_mib = -1;
     bool thp = false;                // --thp: the host expert arena in transparent huge pages (MADV_HUGEPAGE)
     bool repeatable = false;         // --repeatable only: same answers for 1 or N GPUs and any VRAM/CPU expert split (Q8_K lane parity, no fused cross-layer norm); a normal run can differ in the last digit between 1 and N GPUs
     bool lane_parity = false;        // CPU = GPU Q8_K per-256 rounding & exact warp-lane reduction
@@ -546,6 +553,16 @@ private:
         int* d_max_rows = nullptr;
         int* h_max_rows = nullptr;
         uint8_t* h_pf_stage[2] = {nullptr, nullptr};
+        // --pf-scratch-borrow: the large prompt buffers' sizes in their carve order (pf_scratch_point), the loan's
+        // total (0: no loan, the buffers are ordinary allocations) and the drafter's catch-up part at its end
+        std::vector<size_t> pf_lend_sz;
+        size_t pf_lend_bytes = 0;
+        size_t pf_lend_mtp_bytes = 0;
+        uint8_t* pf_lend_mtp = nullptr;   // (while lent: the drafter's catch-up buffers, else nullptr)
+        bool pf_lent = false;
+        // --vram-ledger: device bytes by allocation group, in order (dev_alloc), and the free bytes after the plan
+        std::vector<std::pair<std::string, size_t>> ledger;
+        size_t ledger_plan_free = 0;
         // --pf-prestream: the next layer's experts streamed ahead (a prompt's, freed with it) and what it holds
         uint8_t* pre_pool = nullptr;
         size_t pre_bytes = 0;
@@ -746,6 +763,13 @@ private:
     void pf_tr_flush(int B);
 
     void* dev_alloc(Gpu& g, size_t bytes);
+    const char* ledger_tag_ = "dichte Gewichte, Embedding, KV/Zustand";   // (--vram-ledger: dev_alloc's group)
+    // --pf-scratch-borrow: point the large prompt buffers into base (the pool's tail) or, with nullptr, nowhere
+    void pf_scratch_point(Gpu& gp, uint8_t* base);
+    // the borrowed layers' residents back as they were (h_owner unchanged by the prompt) - a prompt that ends early
+    void restore_borrowed_plain(const std::vector<bool>& borrowed);
+    bool mtp_stage_lent_ = false;   // (mtp_stage_ carved from the loan: no cudaFree)
+    double ledger_mtp_ram_gain_ = 0.0;   // (--vram-ledger: what --mtp-ram would hand the trunk, bytes)
     void kv_reuse_begin(int pos0, int n, bool mtp_device_stage);   // a prompt's kept K/V tiles: sized from free VRAM (or none)
     void kv_reuse_release();
     // --pf-prestream: a prompt's pool per GPU (from free VRAM, before the K/V tile store; freed with the prompt), and
