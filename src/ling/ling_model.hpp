@@ -117,6 +117,9 @@ struct Options {
     bool thp = false;                // --thp: the host expert arena in transparent huge pages (MADV_HUGEPAGE)
     bool repeatable = false;         // --repeatable only: same answers for 1 or N GPUs and any VRAM/CPU expert split (Q8_K lane parity, no fused cross-layer norm); a normal run can differ in the last digit between 1 and N GPUs
     bool lane_parity = false;        // CPU = GPU Q8_K per-256 rounding & exact warp-lane reduction
+    bool lane_mixed = false;         // --lane-mixed: a layer whose gate and up experts are of different types (Maya-L's
+                                     // layers 8-11: gate IQ3_XXS, up IQ3_S) runs its experts outside VRAM on the CPU lane,
+                                     // each matrix with its own rows; off: the GPU fetch from pinned RAM, as before
     int lookahead = -1;              // -1: auto (measure & keep if faster), 0: off, 1: on
     bool direct_io = false;          // buffered SSD reads by default (wins on NVMe under cgroup caps); --direct opts in
     bool recalibrate = false;        // ignore cached per-PC calibration and re-measure
@@ -311,7 +314,8 @@ private:
         int router_type = 0;
         const float* rb_dev = nullptr;
         int etg = 0, etu = 0, etd = 0;
-        // gate and up experts of different types: the kernels' two passes (Args / SetArgs::tu), never the CPU lane
+        // gate and up experts of different types: the kernels' two passes (Args / SetArgs::tu), and with --lane-mixed
+        // the CPU lane too (its CpuExperts has a format for each matrix)
         bool mixed_gu() const { return etu != etg; }
         int tu_arg() const { return mixed_gu() ? etu : 0; }
         size_t eg_ld = 0, eu_ld = 0, ed_ld = 0;
@@ -568,6 +572,9 @@ private:
     bool promo_async_layer(const Layer& l) const;
     bool promo_async_issue(Gpu& gp, Layer& l, int e, int v, int sl);
     void promo_async_switch(bool wait);   // between tokens: switch in the finished copies (wait: all of them)
+    // (a layer's experts that are not in VRAM run on the CPU lane: one format for gate and up, or --lane-mixed with one
+    //  for each; the parity path compares one type with the GPU's rows, so a mixed layer stays on the GPU fetch there)
+    bool lane_ok(const Layer& l) const { return !l.mixed_gu() || (l.cex.mixed_gu() && !o_.lane_parity); }
     void run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries, const float* x, int T, float* out);
     void peer_setup_verified();
     void start_warmup_async();

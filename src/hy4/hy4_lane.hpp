@@ -103,16 +103,26 @@ struct Q4xSet {
 
 struct CpuExperts {
     maya::ds4::gguf::IqCpu f;
+    // (a layer whose up is another type than the gate's - Maya-M / Maya-L give a few layers a larger up: the up's own
+    //  format and row bytes, --lane-mixed.  mixed: the lane has both, and its gate / up pass runs each matrix with its
+    //  own rows; false: no up format here, the callers keep such a layer on the GPU fetch)
+    maya::ds4::gguf::IqCpu fu;
+    bool mixed = false;
     const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr;
     size_t g_stride = 0, d_stride = 0;   // bytes an expert in the gate / up tensors, in the down tensor
-    // (0: g_stride / d_stride) the step from one expert's matrix to the next's - the GPU fetch's RAM store, where an
+    size_t u_stride = 0;                 // (mixed: bytes an expert in the up tensor - it is another type's rows)
+    // (0: g_stride / u_stride) the step from one expert's matrix to the next's - the GPU fetch's RAM store, where an
     // expert's three matrices lie side by side in one blob (gate, up, down at its offsets): the blob's bytes
     size_t step = 0;
     // (HY4_PSTREAM: an expert's blob in pinned RAM, gate / up / down at these offsets - null: the matrices above)
     const uint8_t* const* blobp = nullptr;
     size_t off_g = 0, off_u = 0, off_d = 0;
+    /// whether the lane computes this layer's up with its own type (false: gate and up are one type, or no up format)
+    bool mixed_gu() const { return mixed; }
+    /// bytes an expert's up matrix: u_stride, or g_stride when the up is the gate's type
+    size_t u_bytes() const { return u_stride != 0 ? u_stride : g_stride; }
     const uint8_t* G(size_t e) const { return blobp && blobp[e] ? blobp[e] + off_g : gate + e * (step ? step : g_stride); }
-    const uint8_t* U(size_t e) const { return blobp && blobp[e] ? blobp[e] + off_u : up + e * (step ? step : g_stride); }
+    const uint8_t* U(size_t e) const { return blobp && blobp[e] ? blobp[e] + off_u : up + e * (step ? step : u_bytes()); }
     const uint8_t* D(size_t e) const { return blobp && blobp[e] ? blobp[e] + off_d : down + e * (step ? step : d_stride); }
     float limit = 0.0f;
     std::shared_ptr<Q4xSet> q4x;         // (null: no copies for this layer)
@@ -124,6 +134,9 @@ struct CpuExperts {
     // (on a host of several NUMA nodes expert e's work goes to node e % nodes' threads, where place_experts moves its
     //  pages: a token's experts read by every socket, each from its own memory)
     bool init(int tg, int td, int n_embd, int n_ff, std::string& err);
+    /// The same for a layer whose up is another type (tu 0 or tg: one type for both, as above); sets mixed / u_stride.
+    /// False (err) when this build has no rows for one of the two, or they quantize their activation differently.
+    bool init(int tg, int tu, int td, int n_embd, int n_ff, std::string& err);
 };
 
 /// One routed expert of one token: out[t] += w down(swiglu(gate x[t], up x[t]))

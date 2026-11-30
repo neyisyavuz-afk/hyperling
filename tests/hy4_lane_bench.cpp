@@ -1,12 +1,15 @@
-// tests/hy4_lane_bench.cpp - maya-hy4's CPU lane (hy4::cpu_experts) on synthetic experts of Hy4-flash's shape (1536 x
-// 1536, no GPU, no model): a call's time and GB/s by format and tokens, and a hash of every call's outputs - two runs
-// that print the same hashes gave the same bits (e.g. DS4_IQ_OWN=0, the native lane's rows = ggml-cpu's dot, against
-// the default choice).  The experts: random blocks (each block's F16 scales small normal values), more of them than
-// the caches hold, a call's 16 experts a token drawn at random, the activations random.
+// tests/hy4_lane_bench.cpp - maya-hy4's CPU lane (hy4::cpu_experts) on synthetic experts (Hy4-flash's shape 1536 x
+// 1536, no GPU, no model - --shape 2560x768 and --k 8 for Ling 3.2 air's experts): a call's time and GB/s by format and
+// tokens, and a hash of every call's outputs - two runs that print the same hashes gave the same bits (e.g.
+// DS4_IQ_OWN=0, the native lane's rows = ggml-cpu's dot, against the default choice).  The experts: random blocks (each
+// block's F16 scales small normal values), more of them than the caches hold, a call's k experts a token drawn at
+// random, the activations random.  --uformat gives the up another type than the gate's (Maya-L's layers 8-11: gate
+// IQ3_XXS, up IQ3_S - CpuExperts::init(tg, tu, td), the lane's --lane-mixed), --dformat the down's.
 //
-//   hy4_lane_bench [--format iq2_xxs|iq2_s|iq3_xxs|iq4_xs|q4_k] [--tokens 1] [--calls 400] [--experts 96]
-//                  [--threads -1] [--dump FILE] (one hash a call) [--q4x 1] (iq2_xxs: every expert's 4-bit copy, the
-//                  rows the lane then takes)
+//   hy4_lane_bench [--format iq2_xxs|iq2_s|iq3_xxs|iq3_s|iq4_xs|q4_k] [--uformat TYPE] [--dformat TYPE]
+//                  [--tokens 1] [--calls 400] [--experts 96] [--k 16] [--shape 2560x768] [--threads -1]
+//                  [--dump FILE] (one hash a call) [--q4x 1] (iq2_xxs: every expert's 4-bit copy, the rows the lane
+//                  then takes)
 #include "../src/hy4/hy4_lane.hpp"
 
 #include "ggml.h"
@@ -56,14 +59,18 @@ void fill(std::vector<uint8_t>& w, int type, std::mt19937_64& rng) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string fmt = "iq2_xxs", dump;
-    int tokens = 1, calls = 400, n_exp = 96, threads = -1, q4x = 0;
+    std::string fmt = "iq2_xxs", dump, ufmt, dfmt, shape = "1536x1536";
+    int tokens = 1, calls = 400, n_exp = 96, threads = -1, q4x = 0, K = 16;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i];
         if (a == "--format") fmt = argv[i + 1];
+        else if (a == "--uformat") ufmt = argv[i + 1];
+        else if (a == "--dformat") dfmt = argv[i + 1];
         else if (a == "--tokens") tokens = std::atoi(argv[i + 1]);
         else if (a == "--calls") calls = std::atoi(argv[i + 1]);
         else if (a == "--experts") n_exp = std::atoi(argv[i + 1]);
+        else if (a == "--k") K = std::atoi(argv[i + 1]);
+        else if (a == "--shape") shape = argv[i + 1];
         else if (a == "--threads") threads = std::atoi(argv[i + 1]);
         else if (a == "--dump") dump = argv[i + 1];
         else if (a == "--q4x") q4x = std::atoi(argv[i + 1]);
@@ -73,18 +80,29 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "unknown format %s\n", fmt.c_str());
         return 2;
     }
-    const int E = 1536, F = 1536, K = 16;
+    const int utype = ufmt.empty() ? type : type_of(ufmt), dtype = dfmt.empty() ? type : type_of(dfmt);
+    if (utype < 0 || dtype < 0) {
+        std::fprintf(stderr, "unknown up / down format %s / %s\n", ufmt.c_str(), dfmt.c_str());
+        return 2;
+    }
+    int E = 1536, F = 1536;
+    if (std::sscanf(shape.c_str(), "%dx%d", &E, &F) != 2 || E <= 0 || F <= 0) {
+        std::fprintf(stderr, "unknown shape %s (ExF)\n", shape.c_str());
+        return 2;
+    }
     hy4::CpuExperts ex;
     std::string err;
-    if (!ex.init(type, type, E, F, err)) {
-        std::fprintf(stderr, "format %s: %s\n", fmt.c_str(), err.c_str());
+    if (!ex.init(type, utype, dtype, E, F, err)) {
+        std::fprintf(stderr, "format %s / up %s / down %s: %s\n", fmt.c_str(), ufmt.empty() ? "-" : ufmt.c_str(),
+                     dfmt.empty() ? "-" : dfmt.c_str(), err.c_str());
         return 2;
     }
     std::mt19937_64 rng(12345);
-    std::vector<uint8_t> gate(ex.g_stride * (size_t) n_exp), up(gate.size()), down(ex.d_stride * (size_t) n_exp);
+    std::vector<uint8_t> gate(ex.g_stride * (size_t) n_exp), up(ex.u_bytes() * (size_t) n_exp),
+        down(ex.d_stride * (size_t) n_exp);
     fill(gate, type, rng);
-    fill(up, type, rng);
-    fill(down, type, rng);
+    fill(up, utype, rng);
+    fill(down, dtype, rng);
     ex.gate = gate.data();
     ex.up = up.data();
     ex.down = down.data();
@@ -137,11 +155,11 @@ int main(int argc, char** argv) {
         for (const auto& e : ent[0]) d.push_back(e.e);
         std::sort(d.begin(), d.end());
         bytes = (double) (std::unique(d.begin(), d.end()) - d.begin()) *
-                (double) (q4x ? 2 * ex.q4x_gu + ex.q4x_d : 2 * ex.g_stride + ex.d_stride);
+                (double) (q4x ? 2 * ex.q4x_gu + ex.q4x_d : ex.g_stride + ex.u_bytes() + ex.d_stride);
     }
     const double mean = sum / calls;
-    std::printf("%s%s tokens %d threads %d: mean %.3f ms (best %.3f), %.1f GB/s mean, hash %016llx\n", fmt.c_str(),
-                q4x ? " q4x" : "", tokens,
+    std::printf("%s%s%s tokens %d k %d %dx%d threads %d: mean %.3f ms (best %.3f), %.1f GB/s mean, hash %016llx\n", fmt.c_str(),
+                ufmt.empty() ? "" : (std::string("/") + ufmt).c_str(), q4x ? " q4x" : "", tokens, K, E, F,
                 lane.threads() + 1, 1e3 * mean, 1e3 * best, bytes / mean / 1e9, (unsigned long long) h);
     return 0;
 }

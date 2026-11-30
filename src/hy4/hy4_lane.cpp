@@ -478,8 +478,21 @@ void Lane::parallel_for(int n, const std::function<void(int)>& f, const std::vec
 }
 
 // ---------------------------------------------------------------- the experts
-bool CpuExperts::init(int tg, int td, int n_embd, int n_ff, std::string& err) {
+bool CpuExperts::init(int tg, int td, int n_embd, int n_ff, std::string& err) { return init(tg, 0, td, n_embd, n_ff, err); }
+
+bool CpuExperts::init(int tg, int tu, int td, int n_embd, int n_ff, std::string& err) {
     if (!iqc::iq_cpu_fmt(tg, td, n_embd, n_ff, f, err)) return false;
+    mixed = false;
+    u_stride = 0;
+    if (tu != 0 && tu != tg) {
+        if (!iqc::iq_cpu_fmt(tu, td, n_embd, n_ff, fu, err)) return false;
+        if (fu.gu_act != f.gu_act) {   // (one x serves both passes, as the device's two passes read one)
+            err = "cpu lane: the gate's type and the up's quantize their activation differently";
+            return false;
+        }
+        u_stride = fu.gu_row * (size_t) n_ff;
+        mixed = true;
+    }
     iqc::iq_cpu_row_hint(n_embd);   // (the row forms timed on this length)
     g_stride = f.gu_row * (size_t) n_ff;
     d_stride = f.d_row * (size_t) n_embd;
@@ -487,7 +500,7 @@ bool CpuExperts::init(int tg, int td, int n_embd, int n_ff, std::string& err) {
 }
 
 bool CpuExperts::q4x_can() {
-    if (!iqc::iq_cpu_q4x_ok(f.tg) || !iqc::iq_cpu_q4x_ok(f.td) || f.n_embd % 256 || f.n_ff % 256) return false;
+    if (mixed || !iqc::iq_cpu_q4x_ok(f.tg) || !iqc::iq_cpu_q4x_ok(f.td) || f.n_embd % 256 || f.n_ff % 256) return false;
     q4x_gu = iqc::iq_cpu_q4x_row_bytes(f.n_embd) * (size_t) f.n_ff;
     q4x_d = iqc::iq_cpu_q4x_row_bytes(f.n_ff) * (size_t) f.n_embd;
     return true;
@@ -553,10 +566,11 @@ void place_experts(const CpuExperts& ex, const std::vector<int>& experts, int no
         const uint8_t* d = ex.D((size_t) e);
         if (Lane::node_of_page(g) == want && Lane::node_of_page(d) == want) continue;   // (there already)
         volatile uint8_t sink = 0;   // (mapped into this process first: move_pages takes mapped pages)
-        for (size_t b = 0; b < ex.g_stride; b += 4096) sink ^= g[b] ^ u[b];
+        for (size_t b = 0; b < ex.g_stride; b += 4096) sink ^= g[b];
+        for (size_t b = 0; b < ex.u_bytes(); b += 4096) sink ^= u[b];
         for (size_t b = 0; b < ex.d_stride; b += 4096) sink ^= d[b];
         Lane::move_to_node(g, ex.g_stride, want);
-        Lane::move_to_node(u, ex.g_stride, want);
+        Lane::move_to_node(u, ex.u_bytes(), want);
         Lane::move_to_node(d, ex.d_stride, want);
     }
 }
@@ -568,7 +582,8 @@ void warm_experts(const CpuExperts& ex, const std::vector<int>& experts, const s
         const uint8_t* g = ex.G((size_t) e);
         const uint8_t* u = ex.U((size_t) e);
         const uint8_t* d = ex.D((size_t) e);
-        for (size_t b = 0; b < ex.g_stride; b += 4096) sink = sink ^ g[b] ^ u[b];
+        for (size_t b = 0; b < ex.g_stride; b += 4096) sink = sink ^ g[b];
+        for (size_t b = 0; b < ex.u_bytes(); b += 4096) sink = sink ^ u[b];
         for (size_t b = 0; b < ex.d_stride; b += 4096) sink = sink ^ d[b];
     }
 }
@@ -752,6 +767,8 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         }
         if (gr.q4)
             iqc::iq_cpu_q4x_gate_up(f, gr.q4, gr.q4 + ex.q4x_gu, act, gr.c, ff, r0, r1, ex.limit);
+        else if (ex.mixed_gu())
+            iqc::iq_cpu_gate_up2(f, ex.fu, ex.G((size_t) gr.e), ex.U((size_t) gr.e), act, gr.c, ff, r0, r1, ex.limit);
         else
             iqc::iq_cpu_gate_up(f, ex.G((size_t) gr.e), ex.U((size_t) gr.e), act,
                                 gr.c, ff, r0, r1, ex.limit);

@@ -1929,6 +1929,16 @@ if(MAYA_NATIVE_EXPERTS)
       target_include_directories(ds4_iq1_bench PRIVATE third_party/ggml)
       target_link_libraries(ds4_iq1_bench PRIVATE maya_kernels_cpu)
     endif()
+    # maya-ling's CPU lane on a layer whose gate and up experts are of different types (Maya-L's layers 8-11: gate
+    # IQ3_XXS, up IQ3_S - hy4::cpu_experts / CpuExperts::init(tg, tu, td), --lane-mixed): the whole call's output at
+    # Ling's geometry against ggml-cpu's dot per matrix, bit for bit.  No GPU.
+    add_executable(ling_lane_mixed_test tests/ling_lane_mixed_test.cpp src/hy4/hy4_lane.cpp src/ds4/ds4_iq_cpu.cpp
+                                      src/ds4/ds4_gguf_cpu.cpp)
+    target_include_directories(ling_lane_mixed_test PRIVATE include src/hy4 third_party/ggml)
+    target_compile_definitions(ling_lane_mixed_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_LING_SWIGLU)
+    target_link_libraries(ling_lane_mixed_test PRIVATE maya_kernels_cpu Threads::Threads)
+    add_test(NAME ling_lane_mixed_test COMMAND ling_lane_mixed_test)
+    set_tests_properties(ling_lane_mixed_test PROPERTIES TIMEOUT 300)
   endif()
   if(MAYA_BUILD_TESTS AND (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
     # the dense GEMV for several conversations at once (mv_nt) against the one-conversation GEMV, bit for bit; the

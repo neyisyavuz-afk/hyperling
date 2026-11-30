@@ -33,6 +33,12 @@ void iq_cpu_quant(int act, const float* x, int k, void* dst);
 /// ff[t][r] = clamped swiglu(gate_r . a[t], up_r . a[t]) for rows [r0, r1) (limit 0: no clamp), nt tokens.
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit);
+/// A layer whose up is another type than its gate's (Maya-M / Maya-L give a few layers a larger up): each matrix's rows
+/// by its own format - the gate's by `fg`, the up's by `fu` (each takes the rows a layer of one type would: the own
+/// rows or ggml-cpu's dot), then the same epilogue as iq_cpu_gate_up.  One activation format serves both (fu.gu_act must
+/// be fg.gu_act), as the device's two passes read the same x.  Same bits as iq_cpu_gate_up on each matrix.
+void iq_cpu_gate_up2(const IqCpu& fg, const IqCpu& fu, const uint8_t* gate, const uint8_t* up, const void* const* act,
+                     int nt, float* const* ff, int r0, int r1, float limit);
 /// out[t][r] = down_r . hq[t] for rows [r0, r1).
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1);
 /// One matrix's rows alone (maya-mm3: MiniMax's gate and up, of different types or not, then its own swigluoai):

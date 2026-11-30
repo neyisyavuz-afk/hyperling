@@ -1825,6 +1825,29 @@ void iq_cpu_quant(int act, const float* x, int k, void* dst) {
     kc::native_quant_act(n, x, dst);
 }
 
+// the gate / up pass's epilogue on one range's values: h = silu(g) * u, clamped as `limit` asks (a positive one before
+// the sigmoid, -limit: Ling's clamp after it).  One expression for every path that has the two matrices' sums, so a
+// layer of one type and a mixed one (iq_cpu_gate_up2) give the same bits on the same values.
+static void gu_epilogue(int nt, int nr, int r0, float limit, const float* const* go, const float* const* uo,
+                        float* const* ff) {
+    for (int t = 0; t < nt; ++t)
+        for (int r = 0; r < nr; ++r) {
+            float g = go[(size_t) t][r], u = uo[(size_t) t][r];
+#ifdef MAYA_LING_SWIGLU   // (maya-ling only: the post-SiLU clamp)
+            if (limit < 0.0f) {
+                const float L = -limit;
+                ff[t][r0 + r] = std::fmin(g / (1.f + std::exp(-g)), L) * std::fmin(std::fmax(u, -L), L);
+                continue;
+            }
+#endif
+            if (limit > 0.0f) {
+                g = std::fmin(g, limit);
+                u = std::fmin(std::fmax(u, -limit), limit);
+            }
+            ff[t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
+        }
+}
+
 #ifdef MAYA_LING_SWIGLU   // (maya-ling only: a negative limit = the post-SiLU clamp; no other engine builds this)
 // native_gu_rows_split has no post-SiLU clamp (and the shared kernel file stays as every other engine has it), so the
 // gate rows and the up rows are taken as plain dot products - native_down_rows_split on a copy of the format whose
@@ -1849,14 +1872,22 @@ static void gu_rows_post_clamp(const kc::NativeFmt& f, const uint8_t* gate, cons
     }
     kc::native_down_rows_split(d, gate + (size_t) r0 * f.gu_row, act, nt, go.data(), 0, nr);
     kc::native_down_rows_split(d, up + (size_t) r0 * f.gu_row, act, nt, uo.data(), 0, nr);
-    const float L = -limit;
-    for (int t = 0; t < nt; ++t)
-        for (int r = 0; r < nr; ++r) {
-            const float g = go[(size_t) t][r], u = uo[(size_t) t][r];
-            ff[t][r0 + r] = std::fmin(g / (1.f + std::exp(-g)), L) * std::fmin(std::fmax(u, -L), L);
-        }
+    gu_epilogue(nt, nr, r0, limit, go.data(), uo.data(), ff);
 }
 #endif
+
+// one matrix of a gate / up pass: the rows of f's type, out[t][r - r0], as iq_cpu_gate_up takes them for a layer of one
+// type - the own rows (ggml-cpu's bits, faster) where this CPU has them for nt tokens, else the native lane's rows
+static void gu_pass_rows(const IqCpu& f, const uint8_t* w, const void* const* act, int nt, float* const* out, int r0,
+                         int r1) {
+    const int nr = r1 - r0;
+    if (own_nt(f.tg, nt)) return own_rows(f.tg, w + (size_t) r0 * f.gu_row, f.gu_row, f.n_embd, act, nt, out, 0, nr);
+    kc::NativeFmt d = native(f);
+    d.d_type = f.tg;   // (the gate's / up's own type: native_down_rows_split's shape on such a matrix)
+    d.d_row = f.gu_row;
+    d.n_ff = f.n_embd;
+    kc::native_down_rows_split(d, w + (size_t) r0 * f.gu_row, act, nt, out, 0, nr);
+}
 
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit) {
@@ -1873,22 +1904,7 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
         }
         own_rows(f.tg, gate, f.gu_row, f.n_embd, act, nt, go.data(), r0, r1);
         own_rows(f.tg, up, f.gu_row, f.n_embd, act, nt, uo.data(), r0, r1);
-        for (int t = 0; t < nt; ++t)
-            for (int r = 0; r < nr; ++r) {
-                float g = go[(size_t) t][r], u = uo[(size_t) t][r];
-#ifdef MAYA_LING_SWIGLU   // (maya-ling only: the post-SiLU clamp)
-                if (limit < 0.0f) {
-                    const float L = -limit;
-                    ff[t][r0 + r] = std::fmin(g / (1.f + std::exp(-g)), L) * std::fmin(std::fmax(u, -L), L);
-                    continue;
-                }
-#endif
-                if (limit > 0.0f) {
-                    g = std::fmin(g, limit);
-                    u = std::fmin(std::fmax(u, -limit), limit);
-                }
-                ff[t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
-            }
+        gu_epilogue(nt, nr, r0, limit, go.data(), uo.data(), ff);
         return;
     }
 #ifdef MAYA_LING_SWIGLU   // (maya-ling only)
@@ -1899,6 +1915,25 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
 #endif
     kc::native_gu_rows_split(native(f), gate, up, act, nt, ff, r0, r1,
                              limit > 0.0f ? limit : std::numeric_limits<float>::infinity());
+}
+
+// (a layer whose up is another type than its gate's: each matrix's rows by its own type, then the epilogue above)
+void iq_cpu_gate_up2(const IqCpu& fg, const IqCpu& fu, const uint8_t* gate, const uint8_t* up, const void* const* act,
+                     int nt, float* const* ff, int r0, int r1, float limit) {
+    if (r1 <= r0) return;
+    const int nr = r1 - r0;
+    thread_local std::vector<float> buf;
+    thread_local std::vector<float*> go, uo;
+    buf.resize((size_t) 2 * nt * nr);
+    go.resize((size_t) nt);
+    uo.resize((size_t) nt);
+    for (int t = 0; t < nt; ++t) {
+        go[(size_t) t] = buf.data() + (size_t) t * nr;
+        uo[(size_t) t] = buf.data() + (size_t) (nt + t) * nr;
+    }
+    gu_pass_rows(fg, gate, act, nt, go.data(), r0, r1);
+    gu_pass_rows(fu, up, act, nt, uo.data(), r0, r1);
+    gu_epilogue(nt, nr, r0, limit, go.data(), uo.data(), ff);
 }
 
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
@@ -2067,6 +2102,8 @@ void iq_cpu_prepare_rows(int) {}
 void iq_cpu_quant(int, const float*, int, void*) {}
 void iq_cpu_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const void* const*, int, float* const*, int, int,
                     float) {}
+void iq_cpu_gate_up2(const IqCpu&, const IqCpu&, const uint8_t*, const uint8_t*, const void* const*, int,
+                     float* const*, int, int, float) {}
 void iq_cpu_down(const IqCpu&, const uint8_t*, const void* const*, int, float* const*, int, int) {}
 int iq_cpu_act_type(int) { return -1; }
 void iq_cpu_row_hint(int) {}

@@ -1609,7 +1609,7 @@ static void print_usage(FILE* f) {
     std::fprintf(f,
                  "maya-ling --gguf MODEL.gguf [--prompt-ids ids.txt | --prompt text [--tokenize-bin PATH]] [--serve]\n"
                  "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]]\n"
-                 "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8]\n"
+                 "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8] [--lane-mixed] [--host-sparse]\n"
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm] [--promote-async N] [--mtp-ram] [--thp]\n"
                  "          [--warm-min-tokens N] [--warm-blend F] [--promo-hyst F] [--promo-margin F] [--promo-decay F]\n"
                  "          [--promo-budget N] [--profile-out PATH [--profile-save-every N]]\n"
@@ -1733,6 +1733,7 @@ int main(int argc, char** argv) {
         else if (a == "--ram-cap-gib") opt.ram_cap_gib = std::atof(val("--ram-cap-gib").c_str());
         else if (a == "--repeatable") opt.repeatable = true;
         else if (a == "--lane-parity") opt.lane_parity = true;
+        else if (a == "--lane-mixed") opt.lane_mixed = true;
         else if (a == "--no-promo") opt.no_promo = true;
         else if (a == "--host-sparse") opt.host_sparse = true;
         else if (a == "--promote-async") opt.promote_async = std::max(0, std::min(64, std::atoi(val("--promote-async").c_str())));

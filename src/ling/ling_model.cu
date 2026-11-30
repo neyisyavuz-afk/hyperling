@@ -1312,6 +1312,20 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     size_t ram_slots_cnt = 0, ssd_slots_cnt = 0;
     bool any_ssd = false;
 
+    // The CPU lane's formats, for a layer with experts outside VRAM: the gate's and the down's types - and with
+    // --lane-mixed its up's too, the up's own rows (CpuExperts::init(tg, tu, td)).  A mixed layer without that option,
+    // or whose two types this build has no rows for, keeps the GPU fetch from pinned RAM, as before.
+    for (size_t idx : file_order) {
+        Layer& l = *tasks[idx].l;
+        if (l.n_res == c.n_expert || (l.mixed_gu() && !o_.lane_mixed)) continue;
+        std::string err;
+        if (l.cex.init(l.etg, l.mixed_gu() ? l.etu : 0, l.etd, E, FE, err)) continue;
+        if (!l.mixed_gu())
+            throw std::runtime_error("cpu lane init failed on layer " + std::to_string(tasks[idx].il) + ": " + err);
+        std::fprintf(stderr, "ling cpu lane: layer %d (gate %d / up %d): %s - its experts stay on the GPU fetch\n",
+                     tasks[idx].il, l.etg, l.etu, err.c_str());
+    }
+
     // --host-sparse: a layer whose VRAM experts lie outside the pool's tail (the part the prompt's macro-block and a
     // picture may borrow, restored from RAM) keeps only its other experts in RAM, plus one spare slot for an eviction.
     const size_t sparse_tail_keep = (size_t) 1280 << 20;
@@ -1323,7 +1337,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         {
             const Gpu& lg = gpus_[(size_t) l.dev_idx];
             l.sparse = o_.host_sparse && !o_.repeatable && !o_.lane_parity && tasks[idx].il < c.n_layers &&
-                       !l.mixed_gu() && l.n_res > 0 && lg.vram_pool_bytes > sparse_tail_keep &&
+                       (!l.mixed_gu() || l.cex.mixed_gu()) && l.n_res > 0 && lg.vram_pool_bytes > sparse_tail_keep &&
                        l.vram_pool_off + (size_t) l.n_res * l.blob <= lg.vram_pool_bytes - sparse_tail_keep;
             l.host_cap = l.sparse ? (c.n_expert - l.n_res + 1) : c.n_expert;
         }
@@ -1452,9 +1466,12 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             if (l.n_res < c.n_expert && !mtp_tier) any_host_unpinned_ = true;
             continue;
         }
-        // (a layer whose gate and up are of different types is pinned whatever the mode and the budget: its experts
-        //  outside VRAM run on the GPU from pinned RAM, never on the CPU lane - a few layers of a file)
-        if ((want_pin && (double) l.host_bytes <= pin_budget) || (l.mixed_gu() && l.n_res < c.n_expert)) {
+        // (a layer whose gate and up are of different types is pinned whatever the mode and the budget, where the CPU
+        //  lane has no format for it: its experts outside VRAM then run on the GPU from pinned RAM, never on the lane,
+        //  which would read the up with the gate's type.  With --lane-mixed and a format for each matrix, the lane takes
+        //  them, and the layer is pinned by the mode's rules like every other)
+        if ((want_pin && (double) l.host_bytes <= pin_budget) ||
+            (l.mixed_gu() && l.n_res < c.n_expert && !lane_ok(l))) {
             set_dev(gpus_[(size_t) l.dev_idx].dev);
             if (cudaHostRegister(l.host_blobs, l.host_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
                 l.host_pinned = true;
@@ -1574,17 +1591,14 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         CK(cudaStreamSynchronize(gp.s));
         l.fl.hptr = d_hptr;
 
-        if (l.n_res < c.n_expert && l.mixed_gu()) {
-            // (the CPU lane has one type for the gate and the up: this layer's other experts run on the GPU, fetched
-            //  from pinned RAM - never computed with the gate's type for the up)
+        if (l.n_res < c.n_expert && l.mixed_gu() && !lane_ok(l)) {
+            // (the CPU lane has no format for this layer's two types: its other experts run on the GPU, fetched from
+            //  pinned RAM - never computed with the gate's type for the up)
             if (l.host_blobs == nullptr || !l.host_pinned)
                 throw std::runtime_error("layer " + std::to_string(tk.il) +
                                          ": its gate and up experts are of different types, and the experts that are "
                                          "not in VRAM must be in pinned RAM for this (more VRAM or --pin-ram-gib helps)");
         } else if (l.n_res < c.n_expert) {
-            std::string err;
-            if (!l.cex.init(l.etg, l.etd, E, FE, err))
-                throw std::runtime_error("cpu lane init failed on layer " + std::to_string(tk.il) + ": " + err);
             if (l.host_blobs != nullptr) {
                 l.cex.gate = l.host_blobs + l.tr[0];
                 l.cex.up = l.host_blobs + l.tr[1];
@@ -2215,7 +2229,7 @@ void Model::promo_async_switch(bool wait) {
 }
 
 void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries, const float* x, int T, float* out) {
-    if (l.mixed_gu())   // (its callers never send such a layer here: the lane would read the up with the gate's type)
+    if (!lane_ok(l))   // (a mixed layer the lane has no format for: its callers keep those on the GPU fetch)
         throw std::runtime_error("cpu lane: a layer whose gate and up experts are of different types");
     if (entries.empty()) {
         std::fill(out, out + (size_t) T * c_.n_embd, 0.0f);
@@ -2533,7 +2547,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     const int E = c.n_embd, FE = c.n_ff_exp, FS = c.n_ff_shexp, NU = c.n_used;
     cudaStream_t s = gp.s;
 
-    const bool use_lane = (l.n_res < c.n_expert) && !l.mixed_gu() &&   // (mixed gate / up: the GPU fetch, pinned RAM)
+    const bool use_lane = (l.n_res < c.n_expert) && lane_ok(l) &&
                           (active_offload_ == OffloadMode::kCpu || active_offload_ == OffloadMode::kMix || !l.host_pinned);
 
     auto run_shared = [&](cudaStream_t st) {
@@ -3486,7 +3500,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
     };
 
     if (o_.repeatable || o_.lane_parity) std::sort(miss_list.begin(), miss_list.end());
-    const bool cpu_miss = !o_.repeatable && !o_.lane_parity && !miss_list.empty() && lane_ && B <= 48 && !l.mixed_gu();
+    const bool cpu_miss = !o_.repeatable && !o_.lane_parity && !miss_list.empty() && lane_ && B <= 48 && lane_ok(l);
     const bool use_ep = !o_.repeatable && !o_.lane_parity && o_.ep_prefill && !cpu_miss && ngpu >= 2 && B >= 256 &&
                         (int) miss_list.size() >= 32 && l.host_pinned;
 
@@ -4676,7 +4690,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     const Config& c = c_;
     const int E = c.n_embd, FE = c.n_ff_exp, FS = c.n_ff_shexp, NU = c.n_used;
     cudaStream_t s = gp.s;
-    const bool use_lane = (l.n_res < c.n_expert) && !l.mixed_gu() &&   // (mixed gate / up: the GPU fetch, pinned RAM)
+    const bool use_lane = (l.n_res < c.n_expert) && lane_ok(l) &&
                           (active_offload_ == OffloadMode::kCpu || active_offload_ == OffloadMode::kMix || !l.host_pinned);
 
     auto run_shared = [&](cudaStream_t st) {
