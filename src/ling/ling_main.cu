@@ -12,6 +12,8 @@
 // src/ling/ling_main.cu - maya-ling CLI for Ling-3.2-air (bailingmoe3).
 #include "ling_cuts.hpp"
 #include "ling_drafting.hpp"
+#include "ling_spec_helpers.hpp"
+#include <climits>
 #include "ling_model.hpp"
 #include "ling_parity.hpp"
 #include "ling_snapring.hpp"
@@ -454,32 +456,6 @@ static void log_env_settings() {
         os << " " << k << "=" << (v && *v ? v : "<unset>");
     }
     std::fprintf(stderr, "%s\n", os.str().c_str());
-}
-
-// Prompt lookup (suffix drafter): find longest recent suffix match of length [2..8] in token history, propose up to max_k tokens.
-static void suffix_draft(const std::vector<int>& hist, int max_k, std::vector<int>& out) {
-    out.clear();
-    if (max_k <= 0 || hist.size() < 4) return;
-    const size_t n = hist.size();
-    const size_t max_gram = std::min<size_t>(8, n - 1);
-    const size_t scan_lo = n > 16384 ? n - 16384 : 0;
-    for (size_t g = max_gram; g >= 2; --g) {
-        // Search backwards so most recent match wins (critical for code/text edits)
-        if (n < g + 2) continue;
-        for (size_t pos = n - g - 1; ; --pos) {
-            bool eq = true;
-            for (size_t j = 0; j < g; ++j) {
-                if (hist[pos + j] != hist[n - g + j]) { eq = false; break; }
-            }
-            if (eq) {
-                const size_t avail = n - (pos + g);
-                const size_t take = std::min<size_t>((size_t) max_k, avail);
-                for (size_t k = 0; k < take; ++k) out.push_back(hist[pos + g + k]);
-                return;
-            }
-            if (pos <= scan_lo) break;
-        }
-    }
 }
 
 struct DraftDecision {
@@ -1454,6 +1430,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 } else {
                     int streak = 0, pause = 0, wait_p = 16;
                     double acc_ema = 0.65;
+                    ling::spec::LookupGate lookup_gate;
                     std::vector<int> drafts;
                     std::vector<float> confs;
                     while (alive && pos < model.max_ctx() - 1) {
@@ -1470,11 +1447,10 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
 
                         drafts.clear();
                         const double td0 = now_ms();
-                        if (cap_k > 0 && req_lookup) {
-                            // Try prompt lookup first (zero-cost suffix match for copy/edit prompts)
-                            std::vector<int> hist_plus = live_tokens;
-                            hist_plus.push_back(cur_tok);
-                            suffix_draft(hist_plus, cap_k, drafts);
+                        bool lookup_used = false;
+                        if (cap_k > 0 && req_lookup && lookup_gate.allow(model.opts().lookup_gate)) {
+                            ling::spec::suffix_draft(live_tokens, cur_tok, cap_k, model.opts().lookup_min_gram, drafts);
+                            lookup_used = !drafts.empty();
                         }
                         if (drafts.empty() && cap_k > 0 && req_mtp) {
                             int want_k = base_k;
@@ -1539,6 +1515,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         model.commit_window(n_accept, W, pos, win_toks);
                         for (int t = 0; t < n_accept; ++t) live_tokens.push_back(win_toks[t]);
                         pos += n_accept;
+                        if (lookup_used && model.opts().lookup_gate) lookup_gate.observe(kept, K);
                         d_off += (unsigned long long) K;
                         d_acc += (unsigned long long) kept;
                         ++d_rounds;
@@ -1622,7 +1599,7 @@ static void print_usage(FILE* f) {
                  "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8]\n"
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm] [--promote-async N] [--mtp-ram] [--thp]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop] [--sampling host|gpu]\n"
-                 "          [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
+                 "          [--mtp-catchup full|kv] [--mtp-window N] [--lookup-min-gram 2..8] [--lookup-gate on|off] [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
                  "          [--restore-dir DIR [--restore-dir-max-mb N]] [--restore-ram-mib N] [--onepass-cuts]\n"
                  "(docs/LING.md: setting it up and its options)\n");
@@ -1693,7 +1670,17 @@ int main(int argc, char** argv) {
         } else if (a == "--no-graph") opt.use_graph = false;
         else if (a == "--no-cache-warm") opt.cache_warm = false;
         else if (a == "--mtp") opt.load_mtp = true;
-        else if (a == "--mtp-check") {
+        else if (a == "--mtp-window") {
+            const std::string v = val("--mtp-window");
+            size_t used = 0; long n = std::stol(v, &used);
+            if (used != v.size() || n < 0 || n > INT_MAX) throw std::runtime_error("invalid --mtp-window " + v);
+            opt.mtp_window = (int) n;
+        } else if (a == "--mtp-catchup") {
+            const std::string v = val("--mtp-catchup");
+            if (v == "kv") opt.mtp_catchup_kv = true;
+            else if (v == "full") opt.mtp_catchup_kv = false;
+            else throw std::runtime_error("unknown --mtp-catchup " + v);
+        } else if (a == "--mtp-check") {
             opt.load_mtp = true;
             mtp_check = true;
         } else if (a == "--spec-k") {
@@ -1750,6 +1737,16 @@ int main(int argc, char** argv) {
         else if (a == "--lookahead") {
             const std::string v = val("--lookahead");
             opt.lookahead = (v == "on" || v == "1") ? 1 : (v == "off" || v == "0" ? 0 : -1);
+        } else if (a == "--lookup-min-gram") {
+            const std::string v = val("--lookup-min-gram");
+            size_t used = 0; long n = std::stol(v, &used);
+            if (used != v.size() || n < 2 || n > 8) throw std::runtime_error("invalid --lookup-min-gram " + v);
+            opt.lookup_min_gram = (int) n;
+        } else if (a == "--lookup-gate") {
+            const std::string v = val("--lookup-gate");
+            if (v == "on") opt.lookup_gate = true;
+            else if (v == "off") opt.lookup_gate = false;
+            else throw std::runtime_error("invalid --lookup-gate " + v);
         } else if (a == "--lookup") {
             const std::string v = val("--lookup");
             lookup_mode = (v == "on" || v == "1") ? 1 : (v == "off" || v == "0" ? 0 : -1);

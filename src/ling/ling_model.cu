@@ -4,6 +4,7 @@
 
 #include "ling_cuts.hpp"
 #include "ling_dense.hpp"
+#include "ling_spec_helpers.hpp"
 #include "ling_kernels.cuh"
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
@@ -2425,7 +2426,7 @@ void Model::kda_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
     if (add_to_x) hy::add(gp.x, gp.out, (size_t) c.n_embd, s);
 }
 
-void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
+void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x, int kv_start) {
     const Config& c = c_;
     const int H = c.n_head, KL = c.kv_lora, R = c.n_rot;
     cudaStream_t s = gp.s;
@@ -2445,9 +2446,12 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
 
     k::kv_store_split(gp.kvall, 1, KL, R, l.kv_a_norm, c.eps, gp.d_step + 1, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3);
 
-    if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
+    const size_t row_bytes = o_.kv_q8 ? (size_t) KL + (size_t) (KL / 32) * 2 : (size_t) KL * sizeof(uint16_t);
+    const void* lat = (const uint8_t*) l.lat + (size_t) kv_start * row_bytes;
+    const uint16_t* k_pe = l.k_pe + (size_t) kv_start * R;
+    if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, lat, o_.kv_q8 ? 1 : 0, k_pe, o_.ctx - kv_start,
                          gp.d_step + 2, 1, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
-        if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, gp.d_iota, o_.ctx,
+        if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, lat, o_.kv_q8 ? 1 : 0, k_pe, gp.d_iota, o_.ctx - kv_start,
                            gp.d_step + 2, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s))
             throw std::runtime_error("mla: mla_dec refused shape");
     }
@@ -5107,7 +5111,26 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
         if (p + 1 >= (int) mtp_tokens_.size()) break;
         const float* h_p = mtp_.hring + (size_t) (p % MtpWeights::kRing) * E;
         const int next_t = mtp_tokens_[(size_t) (p + 1)];
-        (void) mtp_step(h_p, next_t, p + 1);
+        if (o_.mtp_catchup_kv) mtp_kv_row(h_p, next_t, p + 1);
+        else (void) mtp_step(h_p, next_t, p + 1);
+        if (!o_.seam_dir.empty()) {
+            const int row = p + 1;
+            const size_t lat_bytes = o_.kv_q8 ? (size_t) c_.kv_lora + (size_t) (c_.kv_lora / 32) * 2
+                                                : (size_t) c_.kv_lora * sizeof(uint16_t);
+            const size_t pe_bytes = (size_t) c_.n_rot * sizeof(uint16_t);
+            std::vector<uint8_t> bytes(lat_bytes + pe_bytes);
+            CK(cudaMemcpyAsync(bytes.data(), (const uint8_t*) mtp_.layer.lat + (size_t) row * lat_bytes,
+                               lat_bytes, cudaMemcpyDeviceToHost, gl.s));
+            CK(cudaMemcpyAsync(bytes.data() + lat_bytes, mtp_.layer.k_pe + (size_t) row * c_.n_rot,
+                               pe_bytes, cudaMemcpyDeviceToHost, gl.s));
+            CK(cudaStreamSynchronize(gl.s));
+            const std::string path = o_.seam_dir + "/mtp-kv-" + std::to_string(row) + ".bin";
+            FILE* f = std::fopen(path.c_str(), "ab");
+            if (!f) throw std::runtime_error("cannot open seam file " + path);
+            const size_t written = std::fwrite(bytes.data(), 1, bytes.size(), f);
+            std::fclose(f);
+            if (written != bytes.size()) throw std::runtime_error("cannot write seam file " + path);
+        }
     }
 
     int cur_tok = base_tok;
@@ -5146,7 +5169,7 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
 
 // ------------------------------ MTP block ------------------------------
 
-const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) {
+void Model::mtp_prepare(const float* h_nextn_dev, int next_token, int pos) {
     if (!mtp_loaded_) throw std::runtime_error("mtp_step called without --mtp");
     check_token_id(next_token, "mtp_step");
     const Config& c = c_;
@@ -5172,7 +5195,30 @@ const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) 
     if (!iq::mv(&eh, 1, gl.s)) throw std::runtime_error("mtp: eh_proj failed");
 
     hy::rmsnorm(gl.x, (size_t) E, 1, E, mtp_.layer.attn_norm, c.eps, gl.cur, (size_t) E, gl.s, {gl.xq, gl.xd});
-    mla_decode(gl, mtp_.layer, c.n_layers, false);
+}
+
+void Model::mtp_kv_row(const float* h_nextn_dev, int next_token, int pos) {
+    mtp_prepare(h_nextn_dev, next_token, pos);
+    Gpu& gl = gpus_.back();
+    Layer& l = mtp_.layer;
+    auto mk = [&](const Mat& m, float* y) {
+        return iq::MvJob{m.p, m.ld, m.type, m.k, m.n, 1, gl.xq, gl.xd, y, (size_t) m.n, nullptr, 1.0f};
+    };
+    // Keep the same group: iq::mv selects kernels using all jobs' shapes and alignment.
+    iq::MvJob j[3] = {mk(l.wqm, gl.qm), mk(l.wkva, gl.kvall), mk(l.wgate, gl.gate)};
+    if (!iq::mv(j, 3, gl.s)) throw std::runtime_error("mtp: kv projection failed");
+    k::kv_store_split(gl.kvall, 1, c_.kv_lora, c_.n_rot, l.kv_a_norm, c_.eps, gl.d_step + 1, 0,
+                      c_.rope_base, l.lat, o_.kv_q8, l.k_pe, gl.s, gl.d_step + 3);
+}
+
+const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) {
+    mtp_prepare(h_nextn_dev, next_token, pos);
+    Gpu& gl = gpus_.back();
+    const Config& c = c_;
+    const int E = c.n_embd;
+    const int start = spec::window_start(pos, o_.mtp_window);
+    if (start) k::set_step(gl.d_step, next_token, pos, pos + 1 - start, rope_delta_, gl.s);
+    mla_decode(gl, mtp_.layer, c.n_layers, false, true, start);
     hy::rmsnorm(gl.x, (size_t) E, 1, E, mtp_.layer.ffn_norm, c.eps, gl.cur, (size_t) E, gl.s, {gl.xq, gl.xd});
     ffn_moe_decode(gl, mtp_.layer, c.n_layers, false);
 

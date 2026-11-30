@@ -37,6 +37,7 @@
 #include <thread>
 #include <vector>
 #include "ling_cuts.hpp"
+#include "ling_spec_helpers.hpp"
 
 static int g_fail = 0;
 #define EXPECT(cond, msg, ...)                                                                    \
@@ -1680,6 +1681,25 @@ static void test_onepass_cut_plan() {
 
 
 
+static void test_spec_helpers() {
+    using namespace ling::spec;
+    EXPECT(window_start(0, 0) == 0 && window_start(10, 0) == 0, "full window");
+    EXPECT(window_start(7, 8) == 0 && window_start(8, 8) == 1 && window_start(200000, 32768) == 167233, "window boundaries");
+    std::vector<int> h{1, 2, 3, 9, 1, 2};
+    std::vector<int> d;
+    suffix_draft(h, 3, 2, 2, d);
+    EXPECT(d == std::vector<int>({9, 1}), "longest suffix and continuation");
+    suffix_draft(h, 3, 2, 4, d);
+    EXPECT(d.empty(), "minimum gram");
+    LookupGate gate;
+    for (int i = 0; i < 6; ++i) gate.observe(0, 1);
+    EXPECT(!gate.allow(true), "low acceptance pauses lookup");
+    EXPECT(gate.allow(false), "disabled gate never blocks");
+    for (int i = 0; i < 15; ++i) EXPECT(!gate.allow(true), "pause");
+    EXPECT(gate.allow(true), "periodic recovery probe");
+}
+
+
 int main() {
     test_expert_slot_order_regression();
     test_ram_snapshot_restore_decision();
@@ -1701,6 +1721,7 @@ int main() {
     test_direct_reader();
     test_os_layer();
     test_onepass_cut_plan();
+    test_spec_helpers();
     if (g_fail != 0) {
         std::fprintf(stderr, "ling_unit_test: %d failure(s)\n", g_fail);
         return 1;

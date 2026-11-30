@@ -77,6 +77,10 @@ Nothing here is a fixed number for one machine: the setup reads the PC, and the 
   `--drafting on` turns it on without measuring. A file without the draft block runs without it. The Models page
   offers On and Off (they write `--drafting on` / `--drafting off`); a setup's `auto` shows there as On and stays
   `auto` until one of them is picked.
+  Optional engine arguments: `--mtp-catchup kv` only writes MTP KV rows when catching up (default `full`);
+  `--mtp-window N` restricts MTP attention to the last N rows (default 0, full context). `--lookup-min-gram N`
+  sets the minimum lookup match length from 2 through 8 (default 2); `--lookup-gate on` pauses lookup when its
+  acceptance EMA falls below 0.25 and probes again after 16 rounds (default off). Verification remains enabled.
 - **The cache format**: FP16 rows by default. `--kv q8` in the config's arguments halves the cache (8-bit rows); the
   engine has no measured choice between the two yet.
 

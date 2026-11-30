@@ -103,6 +103,10 @@ struct Options {
                                      // buffers a GPU (the victim stays resident meanwhile) and switched in between
                                      // tokens; also under --repeatable (bit-identical: only where an expert is read
                                      // from changes). 0: off (the single-slot promotion as before)
+    int lookup_min_gram = 2;
+    bool lookup_gate = false;
+    int mtp_window = 0;
+    bool mtp_catchup_kv = false;
     bool load_mtp = false;           // also load blk.<n_layers> MTP block
     bool mtp_ram = false;            // --mtp-ram: the MTP block's experts in host RAM, their VRAM for the trunk slots
     bool thp = false;                // --thp: the host expert arena in transparent huge pages (MADV_HUGEPAGE)
@@ -240,6 +244,8 @@ public:
                          const std::atomic<bool>* stop_flag = nullptr, std::vector<CutCapture>* cut_caps = nullptr);
 
     const float* mtp_step(const float* h_nextn_dev, int next_token, int pos);
+    void mtp_prepare(const float* h_nextn_dev, int next_token, int pos);
+    void mtp_kv_row(const float* h_nextn_dev, int next_token, int pos);
 
     static constexpr int kMaxWin = 4;
     const float* step_window(const int* tokens, int W, int pos0);
@@ -569,7 +575,7 @@ private:
     void ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm);
     void decode_segment_win(int gi, int W, bool capture_safe);
     void kda_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x = true);
-    void mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x = true);
+    void mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x = true, int kv_start = 0);
     void ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr);
     void ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr);
     void mtp_prefill_prompt(const int* tokens, int n, int pos0);
