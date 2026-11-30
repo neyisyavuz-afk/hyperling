@@ -1418,6 +1418,102 @@ __global__ void __launch_bounds__(512)
     }
 }
 
+// ---- --sparse-fetch: the misses of a host-sparse layer split by rows between the fetch and the lane ----
+__global__ void __launch_bounds__(512)
+    fetch_resolve_rows_kernel(const int* __restrict__ ids, int T, int n_used, hy4::k::FetchLayer fl,
+                              hy4::k::FetchScratch fs, ling::sfetch::KTable kt) {
+    __shared__ int ent[hy4::k::kMaxWin * 16];
+    __shared__ int cnt[1024];
+    __shared__ unsigned char mine[1024];
+    __shared__ int miss_e[hy4::k::kMaxWin * 16];
+    __shared__ int n_miss, n_hit, n_lane, n_fetch, n_zc, n_kept;
+
+    const int tid = threadIdx.x;
+    const int n_ent = T * n_used;
+    const int n_exp = fl.n_exp;
+    if (tid == 0) n_miss = n_hit = n_lane = n_fetch = n_zc = n_kept = 0;
+    for (int i = tid; i < n_ent; i += blockDim.x) ent[i] = ids[i];
+    for (int e = tid; e < n_exp; e += blockDim.x) {
+        cnt[e] = 0;
+        mine[e] = 0;
+    }
+    __syncthreads();
+    for (int i = tid; i < n_ent; i += blockDim.x) {
+        const int e = ent[i];
+        if (e >= 0 && e < n_exp) atomicAdd(&cnt[e], 1);
+    }
+    __syncthreads();
+    for (int e = tid; e < n_exp; e += blockDim.x) {
+        unsigned long long p = 0ull;
+        if (cnt[e] > 0) {
+            const int s = fl.slot[e];
+            if (s >= 0) {
+                mine[e] = 1;
+                p = (unsigned long long) (fl.vram + (size_t) s * fl.blob);
+            } else {
+                const int m = atomicAdd(&n_miss, 1);
+                if (m < hy4::k::kMaxWin * 16) miss_e[m] = e;
+            }
+        }
+        fs.eptr[e] = p;   // (a miss's pointer: thread 0 below, after this loop)
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const int nm = min(n_miss, hy4::k::kMaxWin * 16);
+        // rows descending, the lower id on a tie (ling::sfetch::select_rows) - a handful of entries: insertion sort
+        for (int i = 1; i < nm; ++i) {
+            const int ke = miss_e[i], kc = cnt[ke];
+            int j = i - 1;
+            while (j >= 0 && (cnt[miss_e[j]] < kc || (cnt[miss_e[j]] == kc && miss_e[j] > ke))) {
+                miss_e[j + 1] = miss_e[j];
+                --j;
+            }
+            miss_e[j + 1] = ke;
+        }
+        const int k = min((int) kt.k[min(nm, ling::sfetch::kMaxMiss)], nm);
+        for (int m = 0; m < k; ++m) {
+            const int e = miss_e[m];
+            mine[e] = 1;
+            if (n_fetch < fs.n_stage) {
+                const unsigned long long dst = (unsigned long long) (fs.stage + (size_t) n_fetch * fl.blob);
+                fs.src[n_fetch] = fl.hptr[e];
+                fs.dst[n_fetch] = dst;
+                fs.eptr[e] = dst;
+                ++n_fetch;
+            } else {
+                fs.eptr[e] = fl.hptr[e];
+                ++n_zc;
+            }
+        }
+        n_kept = nm - k;
+    }
+    __syncthreads();
+    int hit = 0, lane = 0;
+    for (int i = tid; i < n_ent; i += blockDim.x) {
+        const int e = ent[i];
+        const bool ok = e >= 0 && e < n_exp;
+        const bool gpu = ok && mine[e];
+        fs.who[i] = gpu ? 0 : 1;
+        hit += (ok && fl.slot[e] >= 0) ? 1 : 0;
+        lane += gpu ? 0 : 1;
+    }
+    if (hit) atomicAdd(&n_hit, hit);
+    if (lane) atomicAdd(&n_lane, lane);
+    __syncthreads();
+    if (tid == 0) {
+        *fs.nf = (unsigned) n_fetch;
+        if (fs.stats) {
+            atomicAdd(&fs.stats[0], (unsigned long long) n_ent);
+            atomicAdd(&fs.stats[1], (unsigned long long) n_hit);
+            atomicAdd(&fs.stats[2], (unsigned long long) n_fetch);
+            atomicAdd(&fs.stats[3], (unsigned long long) n_zc);
+            atomicAdd(&fs.stats[4], (unsigned long long) n_lane);
+            atomicAdd(&fs.stats[6], (unsigned long long) n_kept);
+            atomicAdd(&fs.stats[7], (unsigned long long) (n_fetch + n_zc));
+        }
+    }
+}
+
 // ---- Fast 2-stage parallel argmax (stage 1: 128 blocks x 256, stage 2: 1 block x 128) ----
 __global__ void __launch_bounds__(256)
     argmax_stage1_kernel(const float* __restrict__ x, int n, float* __restrict__ pval, int* __restrict__ pidx) {
@@ -3506,6 +3602,11 @@ void count_ids(const int* ids, int n, int n_exp, unsigned* cnt, cudaStream_t s) 
 void fetch_resolve_fast(const int* ids, int T, int n_used, const hy4::k::FetchLayer& fl, const hy4::k::FetchScratch& fs,
                         int k_gpu, bool cache, float decay, cudaStream_t s) {
     fetch_resolve_fast_kernel<<<1, 512, 0, s>>>(ids, T, n_used, fl, fs, k_gpu, cache ? 1 : 0, decay);
+}
+
+void fetch_resolve_rows(const int* ids, int T, int n_used, const hy4::k::FetchLayer& fl, const hy4::k::FetchScratch& fs,
+                        const ling::sfetch::KTable& kt, cudaStream_t s) {
+    fetch_resolve_rows_kernel<<<1, 512, 0, s>>>(ids, T, n_used, fl, fs, kt);
 }
 
 void argmax_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, int* out_id, cudaStream_t s) {

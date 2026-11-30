@@ -9,6 +9,8 @@
 //   8. Full-precision (F32 / F16 / BF16) dense matrices -> Q8_0 at load (ling_dense.hpp)
 //  9b. --promote-async switch logic (ling_promo.hpp)
 //   9. The prefill path's host memory: the drafter's catch-up pairs and the SSD tier's read stage (ling_prefill_mem.hpp)
+//  11. --sparse-fetch (ling_sparse_fetch.hpp): the split planner, the kernel's selection rule on the host and the
+//      host-sparse slot protocol with host threads in place of the copy engine and the kernels
 //  10. The fused MLA prefill attention's arithmetic (ling_mla_pf.hpp, LING_MLA_PF=2): its tile loop and online softmax
 //      (steps of 32 keys) and the cuBLAS path's (steps of 1024) against a double reference
 #include "ling_dense.hpp"
@@ -22,6 +24,7 @@
 #include "ling_promo.hpp"
 #include "ling_restore.hpp"
 #include "ling_snapring.hpp"
+#include "ling_sparse_fetch.hpp"
 #include "ling_sys.hpp"
 
 #include <algorithm>
@@ -39,6 +42,9 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <vector>
 #include "ling_cuts.hpp"
 #include "ling_spec_helpers.hpp"
@@ -2371,6 +2377,340 @@ static void test_pf_hybrid_split() {
     EXPECT(c2.scale == 5.0, "clamped");
 }
 
+// ---- 11. --sparse-fetch: planner, selection rule, slot protocol ----
+static void test_sparse_fetch_planner() {
+    namespace sf = ling::sfetch;
+    sf::Opt o;
+    std::string err;
+    EXPECT(sf::parse("off", o, err) && o.mode == sf::Mode::kOff, "parse off");
+    EXPECT(sf::parse("gpu", o, err) && o.mode == sf::Mode::kGpu, "parse gpu");
+    EXPECT(sf::parse("mix", o, err) && o.mode == sf::Mode::kMix && o.k == -1, "parse mix (auto)");
+    EXPECT(sf::parse("mix:3", o, err) && o.mode == sf::Mode::kMix && o.k == 3, "parse mix:3");
+    EXPECT(sf::parse("mix:0", o, err) && o.k == 0, "parse mix:0");
+    EXPECT(!sf::parse("mix:", o, err) && !sf::parse("mix:-1", o, err) && !sf::parse("cpu", o, err) &&
+               !sf::parse("mix:x", o, err),
+           "parse rejects bad values");
+    EXPECT(o.k == 0, "a rejected parse leaves the option as it was");
+
+    // the calibration of the test PC (ling-v2-1, 262144): fetch 0.0909, lane 0.1076 ms per 2.6 MB expert, DDR4 ~43 GB/s
+    sf::Rates r;
+    r.gpu_ms = 0.0909;
+    r.cpu_ms = 0.1076;
+    r.blob_bytes = 2.6e6;
+    r.dram_gbs = 43.0;
+    const sf::KTable ta = sf::plan_table(sf::Opt{sf::Mode::kMix, -1}, r);
+    EXPECT(ta.k[0] == 0, "auto: no miss, no fetch");
+    EXPECT(ta.k[1] == 1, "auto: one miss goes to the faster path (the fetch), got %d", ta.k[1]);
+    EXPECT(ta.k[3] == 2, "auto: 3 misses -> 2 fetched, got %d", ta.k[3]);
+    for (int m = 1; m <= sf::kMaxMiss; ++m) {
+        EXPECT(ta.k[m] <= m, "auto: k[%d] <= m", m);
+        EXPECT(ta.k[m] >= ta.k[m - 1], "auto: k grows with m (m=%d)", m);
+        // the chosen k is the modelled optimum over all k
+        for (int k = 0; k <= m; ++k)
+            EXPECT(sf::split_ms(r, m, ta.k[m]) <= sf::split_ms(r, m, k) + 1e-12, "auto: k[%d] optimal vs %d", m, k);
+    }
+    // the split with both in parallel beats the lane alone by the model's DRAM-bound share (-25..-45 %)
+    const double lane8 = sf::split_ms(r, 8, 0), mix8 = sf::split_ms(r, 8, ta.k[8]);
+    EXPECT(mix8 < 0.75 * lane8 && mix8 > 0.5 * lane8, "auto: 8 misses %.3f ms vs lane %.3f ms", mix8, lane8);
+    // without a DRAM limit the split follows the rates: k ~ m c / (g + c)
+    sf::Rates rn = r;
+    rn.dram_gbs = 0.0;
+    const sf::KTable tn = sf::plan_table(sf::Opt{sf::Mode::kMix, -1}, rn);
+    for (int m = 1; m <= 32; ++m) {
+        const double ideal = m * r.cpu_ms / (r.gpu_ms + r.cpu_ms);
+        EXPECT(std::fabs((double) tn.k[m] - ideal) <= 1.0, "no DRAM limit: k[%d]=%d vs %.2f", m, tn.k[m], ideal);
+    }
+    // nothing measured: half and half
+    const sf::KTable t0 = sf::plan_table(sf::Opt{sf::Mode::kMix, -1}, sf::Rates{});
+    EXPECT(t0.k[4] == 2 && t0.k[5] == 3, "unmeasured: half");
+    // fixed and the edge cases
+    const sf::KTable tg = sf::plan_table(sf::Opt{sf::Mode::kGpu, -1}, r);
+    const sf::KTable t2 = sf::plan_table(sf::Opt{sf::Mode::kMix, 2}, r);
+    const sf::KTable tz = sf::plan_table(sf::Opt{sf::Mode::kMix, 0}, r);
+    const sf::KTable tb = sf::plan_table(sf::Opt{sf::Mode::kMix, 999}, r);
+    const sf::KTable to = sf::plan_table(sf::Opt{sf::Mode::kOff, -1}, r);
+    for (int m = 0; m <= sf::kMaxMiss; ++m) {
+        EXPECT(tg.k[m] == m, "gpu: every miss fetched");
+        EXPECT(t2.k[m] == std::min(2, m), "mix:2");
+        EXPECT(tz.k[m] == 0, "mix:0: all on the lane");
+        EXPECT(tb.k[m] == m, "mix:999: all fetched");
+        EXPECT(to.k[m] == 0, "off: none");
+    }
+    std::printf("PASS test_sparse_fetch_planner (auto k[1..8] = %d %d %d %d %d %d %d %d; 8 misses %.3f ms vs lane %.3f)\n",
+                ta.k[1], ta.k[2], ta.k[3], ta.k[4], ta.k[5], ta.k[6], ta.k[7], ta.k[8], mix8, lane8);
+}
+
+static void test_sparse_fetch_select() {
+    namespace sf = ling::sfetch;
+    const int NE = 16;
+    std::vector<int> slot((size_t) NE, -1);
+    slot[0] = 0;
+    slot[1] = 1;   // 0, 1 resident
+    // a window of 3 rows x 4 picks: misses 5 (3 rows), 7 (2 rows), 3 (2 rows), 9 (1 row); resident 0 (2), 1 (1)
+    const int ids[12] = {5, 0, 7, 3, 5, 7, 1, 9, 5, 3, 0, 0};
+    std::vector<int> gpu, lane;
+    std::vector<uint8_t> who;
+    sf::KTable t2 = sf::plan_table(sf::Opt{sf::Mode::kMix, 2}, sf::Rates{});
+    sf::select_rows(ids, 12, slot.data(), NE, t2, gpu, lane, who);
+    EXPECT(gpu.size() == 2 && gpu[0] == 5 && gpu[1] == 3, "rank: 5 (3 rows), then 3 before 7 (2 rows, lower id)");
+    EXPECT(lane.size() == 2 && lane[0] == 7 && lane[1] == 9, "the rest on the lane in rank order");
+    for (int i = 0; i < 12; ++i) {
+        const int e = ids[i];
+        const bool want_lane = (e == 7 || e == 9);
+        EXPECT((who[(size_t) i] == 1) == want_lane, "who[%d] (expert %d): every row of an expert on one side", i, e);
+    }
+    sf::select_rows(ids, 12, slot.data(), NE, sf::plan_table(sf::Opt{sf::Mode::kGpu, -1}, sf::Rates{}), gpu, lane, who);
+    EXPECT(gpu.size() == 4 && lane.empty(), "gpu: all four misses fetched");
+    for (uint8_t w : who) EXPECT(w == 0, "gpu: no lane entry");
+    sf::select_rows(ids, 12, slot.data(), NE, sf::plan_table(sf::Opt{sf::Mode::kMix, 0}, sf::Rates{}), gpu, lane, who);
+    EXPECT(gpu.empty() && lane.size() == 4, "mix:0: all misses on the lane");
+    int nl = 0;
+    for (uint8_t w : who) nl += w;
+    EXPECT(nl == 8, "mix:0: the 8 miss rows on the lane, got %d", nl);
+    // all resident: nothing to split
+    std::vector<int> all((size_t) NE);
+    for (int e = 0; e < NE; ++e) all[(size_t) e] = e;
+    sf::select_rows(ids, 12, all.data(), NE, t2, gpu, lane, who);
+    EXPECT(gpu.empty() && lane.empty(), "all resident");
+    std::printf("PASS test_sparse_fetch_select\n");
+}
+
+namespace sfsim {
+// The copy engine of the simulation: copies word by word (yielding, so the readers overlap it), in order, each job
+// after its `wait` flag (an event of the compute stream) and setting its `done` flag (its own event) at the end.
+struct Job {
+    std::atomic<uint32_t>* src = nullptr;
+    std::atomic<uint32_t>* dst = nullptr;
+    int words = 0;
+    std::atomic<int>* wait = nullptr;
+    std::atomic<int>* done = nullptr;
+    std::atomic<int>* gate = nullptr;   // (the negative control: holds the job until opened)
+};
+class Engine {
+public:
+    Engine() : th_([this] { run(); }) {}
+    ~Engine() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        th_.join();
+    }
+    void push(const Job& j) {
+        if (j.done) j.done->store(0);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            q_.push_back(j);
+        }
+        cv_.notify_all();
+    }
+
+private:
+    void run() {
+        for (;;) {
+            Job j;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || !q_.empty(); });
+                if (q_.empty()) return;
+                j = q_.front();
+                q_.pop_front();
+            }
+            while (j.wait && j.wait->load() == 0) std::this_thread::yield();
+            while (j.gate && j.gate->load() == 0) std::this_thread::yield();
+            for (int i = 0; i < j.words; ++i) {
+                j.dst[i].store(j.src[i].load());
+                if ((i & 3) == 3) std::this_thread::yield();
+            }
+            if (j.done) j.done->store(1);
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Job> q_;
+    bool stop_ = false;
+    std::thread th_;
+};
+inline uint32_t tag(int e) { return 0xA5000000u | (uint32_t) e; }
+}  // namespace sfsim
+
+static void test_sparse_fetch_protocol_threads() {
+    namespace sf = ling::sfetch;
+    constexpr int NE = 48, NR = 12, HC = NE - NR + 1, WD = 64;
+    std::vector<std::atomic<uint32_t>> vram((size_t) NR * WD), host((size_t) HC * WD);
+    std::vector<int> slot((size_t) NE, -1), owner((size_t) NR, -1), hslot((size_t) NE, -1), hfree;
+    for (int e = 0; e < NE; ++e) {
+        if (e < NR) {
+            slot[(size_t) e] = e;
+            owner[(size_t) e] = e;
+            for (int w = 0; w < WD; ++w) vram[(size_t) e * WD + w].store(sfsim::tag(e));
+        } else {
+            hslot[(size_t) e] = e - NR;
+            for (int w = 0; w < WD; ++w) host[(size_t) (e - NR) * WD + w].store(sfsim::tag(e));
+        }
+    }
+    hfree.push_back(HC - 1);
+    for (int w = 0; w < WD; ++w) host[(size_t) (HC - 1) * WD + w].store(0xdeadbeefu);
+    // the device's tables (fl.slot, fl.hptr as a host-slot index): changed only at the window boundaries, as the
+    // compute stream's copies between two windows
+    std::vector<int> dslot = slot, dhs = hslot;
+    sf::Tables t{slot, owner, hslot, hfree};
+    sf::Pending p;
+    std::atomic<int> ev_saved{1}, ev_loaded{1}, ev_rel{1};
+    std::atomic<int> errors{0}, reads{0};
+    int done_promos = 0, flushes = 0, drops = 0;
+    std::mt19937 rng(7);
+    sfsim::Engine eng;
+
+    auto boundary = [&]() {
+        if (p.ph == sf::Phase::kSaving && ev_saved.load()) {
+            const int e = p.e, v = p.v, sl = p.sl, a = p.a, b = p.b;
+            if (sf::publish(t, p)) {
+                dhs[(size_t) v] = b;    // (hptr[v] first, then slot[v] = -1: both on s, the reads after both)
+                dslot[(size_t) v] = -1;
+                (void) e;
+                eng.push(sfsim::Job{&host[(size_t) a * WD], &vram[(size_t) sl * WD], WD, nullptr, &ev_loaded});
+            }
+        } else if (p.ph == sf::Phase::kLoading && ev_loaded.load()) {
+            const int e = p.e, sl = p.sl;
+            if (sf::finish(t, p)) {
+                dslot[(size_t) e] = sl;
+                dhs[(size_t) e] = -1;
+                ev_rel.store(1);   // (recorded on s after the table writes: every read before them has happened)
+                ++done_promos;
+            }
+        }
+        std::string why;
+        EXPECT(sf::consistent(slot, owner, hslot, hfree, HC, p, &why), "protocol: %s", why.c_str());
+        for (int e = 0; e < NE; ++e) {
+            EXPECT(dslot[(size_t) e] == slot[(size_t) e], "device slot table follows the host's (expert %d)", e);
+            if (slot[(size_t) e] < 0) EXPECT(dhs[(size_t) e] == hslot[(size_t) e], "device hptr follows (expert %d)", e);
+        }
+    };
+    auto flush = [&]() {   // (before a prompt, a picture's loan, a reset: every promotion driven to its end)
+        while (p.active()) {
+            while ((p.ph == sf::Phase::kSaving && !ev_saved.load()) || (p.ph == sf::Phase::kLoading && !ev_loaded.load()))
+                std::this_thread::yield();
+            boundary();
+        }
+    };
+
+    for (int win = 0; win < 600; ++win) {
+        const std::vector<int> snap_slot = dslot, snap_hs = dhs;
+        auto reader = [&](int seed) {
+            std::mt19937 rr((unsigned) (seed * 131 + win));
+            for (int i = 0; i < 150; ++i) {
+                const int x = (int) (rr() % NE);
+                const int s = snap_slot[(size_t) x];
+                const std::atomic<uint32_t>* src =
+                    s >= 0 ? &vram[(size_t) s * WD] : &host[(size_t) snap_hs[(size_t) x] * WD];
+                for (int w = 0; w < WD; ++w)
+                    if (src[w].load() != sfsim::tag(x)) {
+                        errors.fetch_add(1);
+                        break;
+                    }
+                reads.fetch_add(1);
+            }
+        };
+        std::thread r1(reader, 1), r2(reader, 2);
+        // mid-window: the layer's decision (the plain path's promotion block runs inside the window)
+        if (!p.active() && (rng() % 3) != 0) {
+            std::vector<int> miss, res;
+            for (int e = 0; e < NE; ++e) (slot[(size_t) e] >= 0 ? res : miss).push_back(e);
+            const int e = miss[rng() % miss.size()], v = res[rng() % res.size()];
+            if (sf::issue(t, p, e, v, slot[(size_t) v])) {
+                eng.push(sfsim::Job{&vram[(size_t) p.sl * WD], &host[(size_t) p.b * WD], WD, &ev_rel, &ev_saved});
+            }
+        }
+        r1.join();
+        r2.join();
+        boundary();
+        if (win % 97 == 50) {   // a prompt / a picture's loan: nothing may be in flight
+            flush();
+            EXPECT(!p.active(), "flush leaves no promotion in flight");
+            ++flushes;
+        }
+        if (win % 151 == 75) {
+            // Finish any background promotion so this stale-table case runs regardless of copy-thread timing.
+            flush();
+            std::vector<int> miss, res;
+            for (int e = 0; e < NE; ++e) (slot[(size_t) e] >= 0 ? res : miss).push_back(e);
+            const bool issued = sf::issue(t, p, miss[0], res[0], slot[(size_t) res[0]]);
+            EXPECT(issued, "issue the promotion for the stale-table case");
+            if (issued) {
+                const int b = p.b, sl = p.sl, saved_owner = owner[(size_t) sl];
+                owner[(size_t) sl] = -2;   // (a foreign change, as a re-plan without the flush would be)
+                EXPECT(!sf::publish(t, p) && !p.active(), "publish drops a promotion whose tables moved");
+                owner[(size_t) sl] = saved_owner;
+                EXPECT(std::find(hfree.begin(), hfree.end(), b) != hfree.end(), "the dropped promotion's slot is free");
+                // (nothing was copied: the D2H of a started promotion is only pushed by the caller, here not at all)
+                ++drops;
+            }
+        }
+    }
+    flush();
+    EXPECT(errors.load() == 0, "protocol: %d reads saw a foreign or torn blob (of %d)", errors.load(), reads.load());
+    EXPECT(done_promos > 100, "protocol: promotions completed: %d", done_promos);
+    EXPECT(flushes >= 5 && drops >= 1, "protocol: flushes %d, drops %d", flushes, drops);
+
+    // the spare slot: a second promotion while one holds the reserve cannot start
+    {
+        std::vector<int> miss, res;
+        for (int e = 0; e < NE; ++e) (slot[(size_t) e] >= 0 ? res : miss).push_back(e);
+        EXPECT(sf::issue(t, p, miss[0], res[0], slot[(size_t) res[0]]), "issue");
+        sf::Pending p2;
+        EXPECT(!sf::issue(t, p2, miss[1], res[1], slot[(size_t) res[1]]), "no second promotion without a spare slot");
+        EXPECT(!sf::issue(t, p, miss[1], res[1], slot[(size_t) res[1]]), "one promotion in flight a layer");
+        EXPECT(!sf::finish(t, p), "finish only after publish");
+        while (!ev_saved.load()) std::this_thread::yield();
+        eng.push(sfsim::Job{&vram[(size_t) p.sl * WD], &host[(size_t) p.b * WD], WD, nullptr, &ev_saved});
+        while (!ev_saved.load()) std::this_thread::yield();
+        flush();
+    }
+
+    // negative control: publishing before the victim's copy is done makes the reader see the slot's old bytes
+    {
+        std::vector<int> miss, res;
+        for (int e = 0; e < NE; ++e) (slot[(size_t) e] >= 0 ? res : miss).push_back(e);
+        const int v = res[0];
+        std::atomic<int> gate{0}, d{0};
+        EXPECT(sf::issue(t, p, miss[0], v, slot[(size_t) v]), "issue (control)");
+        const int b = p.b;
+        for (int w = 0; w < WD; ++w) host[(size_t) b * WD + w].store(0x11111111u);
+        eng.push(sfsim::Job{&vram[(size_t) p.sl * WD], &host[(size_t) b * WD], WD, nullptr, &d, &gate});
+        EXPECT(sf::publish(t, p), "publish (control, too early on purpose)");
+        bool seen_bad = false;
+        for (int w = 0; w < WD; ++w) seen_bad = seen_bad || host[(size_t) hslot[(size_t) v] * WD + w].load() != sfsim::tag(v);
+        EXPECT(seen_bad, "negative control: an early publish is visible to a reader");
+        gate.store(1);
+        while (!d.load()) std::this_thread::yield();
+        eng.push(sfsim::Job{&host[(size_t) p.a * WD], &vram[(size_t) p.sl * WD], WD, nullptr, &ev_loaded});
+        while (!ev_loaded.load()) std::this_thread::yield();
+        EXPECT(sf::finish(t, p), "finish (control)");
+        std::string why;
+        EXPECT(sf::consistent(slot, owner, hslot, hfree, HC, p, &why), "control tables: %s", why.c_str());
+    }
+
+    // the device pointer table as the engine keeps it
+    {
+        const unsigned long long base = 0x7f0000000000ull;
+        const size_t blob = 4096;
+        std::vector<unsigned long long> hp((size_t) NE, 0);
+        for (int e = 0; e < NE; ++e)
+            if (hslot[(size_t) e] >= 0) hp[(size_t) e] = base + (unsigned long long) hslot[(size_t) e] * blob;
+        EXPECT(sf::hptr_consistent(hp, slot, hslot, base, blob), "hptr table");
+        for (int e = 0; e < NE; ++e)
+            if (slot[(size_t) e] < 0) {
+                hp[(size_t) e] += blob;
+                break;
+            }
+        EXPECT(!sf::hptr_consistent(hp, slot, hslot, base, blob), "hptr check finds a stale entry");
+    }
+    std::printf("PASS test_sparse_fetch_protocol_threads (%d promotions, %d reads, %d flushes, %d drops, 0 torn)\n",
+                done_promos, reads.load(), flushes, drops);
+}
+
 int main() {
     test_expert_slot_order_regression();
     test_ram_snapshot_restore_decision();
@@ -2401,6 +2741,9 @@ int main() {
     test_pf_pool_after_kv_reuse();
     test_pf_stage_order();
     test_pf_hybrid_split();
+    test_sparse_fetch_planner();
+    test_sparse_fetch_select();
+    test_sparse_fetch_protocol_threads();
     if (g_fail != 0) {
         std::fprintf(stderr, "ling_unit_test: %d failure(s)\n", g_fail);
         return 1;

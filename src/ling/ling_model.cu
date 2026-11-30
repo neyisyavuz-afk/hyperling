@@ -1802,7 +1802,34 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     // overwriting an expert that has no RAM copy)
     bool any_sparse = false;
     for (const auto& ly : layers_) any_sparse = any_sparse || ly.sparse;
-    if (any_sparse && o_.offload != OffloadMode::kCpu) {
+    // --sparse-fetch (part Y): the card does not admit on such a layer (fetch_resolve_rows only reads its table) and the
+    // host promotes it, so the offload stays as asked / measured - unless a sparse layer cannot take the fetch (its
+    // experts not pinned): then no layer does, as before
+    if (any_sparse && o_.sparse_fetch.mode != sfetch::Mode::kOff) {
+        bool all_ok = true;
+        int n_spf = 0;
+        for (auto& ly : layers_) {
+            if (!ly.sparse) continue;
+            ly.spf = ly.host_pinned && ly.hptr_base != 0 && ly.fl.hptr != nullptr && !ly.h_hptr.empty() &&
+                     (o_.sparse_fetch.mode == sfetch::Mode::kGpu || lane_ok(ly));
+            all_ok = all_ok && ly.spf;
+            n_spf += ly.spf ? 1 : 0;
+        }
+        if (!all_ok) {
+            for (auto& ly : layers_) ly.spf = false;
+            std::fprintf(stderr, "ling sparse-fetch: off - a host-sparse layer's experts are not in pinned RAM (the "
+                                 "fetch reads them through the mapped arena)\n");
+        } else {
+            sf_on_ = true;
+            std::fprintf(stderr, "ling sparse-fetch: mode=%s on %d host-sparse layers (offload %s stays as asked)\n",
+                         sfetch::mode_name(o_.sparse_fetch.mode), n_spf,
+                         o_.offload == OffloadMode::kAuto ? "auto"
+                                                          : (o_.offload == OffloadMode::kGpu
+                                                                 ? "gpu"
+                                                                 : (o_.offload == OffloadMode::kMix ? "mix" : "cpu")));
+        }
+    }
+    if (any_sparse && !sf_on_ && o_.offload != OffloadMode::kCpu) {
         std::fprintf(stderr, "ling host-sparse: offload=cpu (requested %s)\n",
                      o_.offload == OffloadMode::kAuto ? "auto" : (o_.offload == OffloadMode::kGpu ? "gpu" : "mix"));
         o_.offload = OffloadMode::kCpu;
@@ -1825,6 +1852,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     }
     if (o_.lookahead == 1) lookahead_on_ = true;
     else if (o_.lookahead == 0) lookahead_on_ = false;
+    sf_setup();   // (--sparse-fetch: after the offload mode and the calibration's rates)
 
     // --lane-graph: the doorbell slots and the launch thread (after the offload mode is settled: it decides which
     // layers have a CPU lane at all)
@@ -1909,6 +1937,11 @@ Model::~Model() {
     lg_launch_.reset();   // (--lane-graph: the launch thread has to be gone before any stream is torn down)
     if (prof_on_) prof_gpu_free();
     fx_free();
+    for (auto& gp : gpus_)   // (--sparse-fetch: no promotion copy may outlive the host arena it reads or writes)
+        if (gp.s_sp != nullptr) {
+            set_dev(gp.dev);
+            (void) cudaStreamSynchronize(gp.s_sp);
+        }
     prof::gtr().close();
     if (!o_.profile_out.empty()) {
         std::string perr;
@@ -1949,6 +1982,11 @@ Model::~Model() {
             set_dev(gpus_[(size_t) l.dev_idx].dev);
             cudaEventDestroy(l.ev_promo);
         }
+        for (cudaEvent_t ev : {l.ev_sp_saved, l.ev_sp_loaded, l.ev_sp_go})
+            if (ev != nullptr) {
+                set_dev(gpus_[(size_t) l.dev_idx].dev);
+                cudaEventDestroy(ev);
+            }
         free_layer_host(l);
     }
     if (mtp_loaded_) free_layer_host(mtp_.layer);
@@ -1975,6 +2013,9 @@ Model::~Model() {
         for (cudaEvent_t ev : gp.pa_free)
             if (ev != nullptr) cudaEventDestroy(ev);
         if (gp.blas != nullptr) cublasDestroy(gp.blas);
+        for (cudaEvent_t ev : {gp.ev_sp_issue, gp.ev_sf_ids, gp.ev_fc0, gp.ev_fc1})
+            if (ev != nullptr) cudaEventDestroy(ev);
+        if (gp.s_sp != nullptr) cudaStreamDestroy(gp.s_sp);
         if (gp.s_d2h != nullptr) cudaStreamDestroy(gp.s_d2h);
         if (gp.s_copy != nullptr) cudaStreamDestroy(gp.s_copy);
         if (gp.s != nullptr) cudaStreamDestroy(gp.s);
@@ -1996,6 +2037,7 @@ void Model::reset() {
         std::fill(l.pf_counts.begin(), l.pf_counts.end(), 0);
     }
     promo_async_switch(true);
+    sf_flush();
     mtp_done_ = 0;
     mtp_tokens_.clear();
     rope_delta_ = 0;
@@ -2113,6 +2155,8 @@ void Model::calibrate_split_and_threads() {
             active_offload_ = (md == "gpu") ? OffloadMode::kGpu : (md == "mix" ? OffloadMode::kMix : OffloadMode::kCpu);
             if (m.count("mix_k")) o_.mix_k_gpu = std::max(1, std::atoi(m["mix_k"].c_str()));
             if (m.count("cpu_ms")) base_cpu_ms_per_exp_ = std::atof(m["cpu_ms"].c_str());
+            cal_gpu_ms_ = std::atof(m["gpu_ms"].c_str());   // (--sparse-fetch's split plan)
+            cal_cpu_ms_ = std::atof(m["cpu_ms"].c_str());
             if (m.count("lookahead") && o_.lookahead < 0) lookahead_on_ = (m["lookahead"] == "1");
             pcie_share_ = (active_offload_ == OffloadMode::kGpu) ? 1.0 : (active_offload_ == OffloadMode::kMix ? 0.35 : 0.0);
             std::fprintf(stderr, "ling split-mode: cached gpu_fetch=%s ms/exp cpu_lane=%s ms/exp -> mode=%s (mix_k=%d, key=%s)\n",
@@ -2135,7 +2179,9 @@ void Model::calibrate_split_and_threads() {
     }
     Gpu& gp = gpus_[(size_t) probe->dev_idx];
     set_dev(gp.dev);
-    constexpr int kProbeK = 4;
+    // (--sparse-fetch keeps the offload of a host-sparse run, so the probe can be such a layer: its arena holds only
+    //  host_cap slots - the probe's experts are slots 0..k-1, never past them)
+    const int kProbeK = probe->sparse ? std::max(1, std::min(4, probe->host_cap)) : 4;
     for (int r = 0; r < 3; ++r)
         for (int k = 0; k < kProbeK; ++k)
             CK(cudaMemcpyAsync(gp.fxs.stage + (size_t) k * probe->blob, probe->host_blobs + (size_t) k * probe->blob,
@@ -2160,6 +2206,8 @@ void Model::calibrate_split_and_threads() {
                           (16.0 * (double) kProbeK);
     base_cpu_ms_per_exp_ = cpu_ms;
     cpu_ema_ms_per_exp_ = cpu_ms;
+    cal_gpu_ms_ = gpu_ms;   // (--sparse-fetch's split plan)
+    cal_cpu_ms_ = cpu_ms;
 
     const double est_miss = std::max(0.05, (double) c_.n_used * (1.0 - std::min(0.99, vram_res_frac_ * 1.35)));
     const double cost_gpu = est_miss * gpu_ms;
@@ -2491,6 +2539,219 @@ void Model::sparse_release(Layer& l, int e) {
     l.promo_pending_hs = -1;
 }
 
+// ---- --sparse-fetch (part Y, ling_sparse_fetch.hpp) ----
+
+void Model::sf_setup() {
+    if (!sf_on_) return;
+    if ((cal_gpu_ms_ <= 0.0 || cal_cpu_ms_ <= 0.0) && !cal_file_.empty()) {
+        // (an explicit --offload skips the calibration: the split plan still takes its saved rates when there are any)
+        auto m = sys::cal_load(cal_file_, cal_key_);
+        if (m.count("gpu_ms") && m.count("cpu_ms")) {
+            cal_gpu_ms_ = std::atof(m["gpu_ms"].c_str());
+            cal_cpu_ms_ = std::atof(m["cpu_ms"].c_str());
+        }
+    }
+    sfetch::Rates r;
+    r.gpu_ms = cal_gpu_ms_;
+    r.cpu_ms = cal_cpu_ms_;
+    r.blob_bytes = (double) max_blob_;
+    r.dram_gbs = o_.sparse_fetch_dram_gbs;
+    sf_tab_ = sfetch::plan_table(o_.sparse_fetch, r);
+    sf_lane_ = false;
+    for (const auto& l : layers_)
+        if (l.spf && lane_layer(l)) sf_lane_ = true;
+    const bool gpu_mode = o_.sparse_fetch.mode == sfetch::Mode::kGpu;
+    for (auto& gp : gpus_) {
+        set_dev(gp.dev);
+        int n_here = 0;
+        for (int il = gp.l0; il < gp.l1; ++il) {
+            Layer& l = layers_[(size_t) il];
+            if (!l.spf) continue;
+            ++n_here;
+            if (gp.sf_probe_il < 0) {
+                gp.sf_probe_il = il;
+                gp.sf_fc_blob = l.blob;
+            }
+            CK(cudaEventCreateWithFlags(&l.ev_sp_saved, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&l.ev_sp_loaded, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&l.ev_sp_go, cudaEventDisableTiming));
+        }
+        if (n_here == 0) continue;
+        const size_t nl = (size_t) std::max(1, gp.l1 - gp.l0);
+        CK(cudaStreamCreateWithFlags(&gp.s_sp, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&gp.ev_sp_issue, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&gp.ev_sf_ids, cudaEventDisableTiming));
+        CK(cudaEventCreate(&gp.ev_fc0));
+        CK(cudaEventCreate(&gp.ev_fc1));
+        gp.h_sp_vals = (Gpu::SpVals*) host_alloc(gp, nl * sizeof(Gpu::SpVals));
+        gp.h_sf_nf = (unsigned*) host_alloc(gp, sizeof(unsigned));
+        if (gpu_mode) gp.h_sf_ids = (int*) host_alloc(gp, nl * (size_t) kMaxWin * (size_t) c_.n_used * sizeof(int));
+    }
+    std::string ks;
+    for (int m = 1; m <= 8; ++m) ks += (m > 1 ? " " : "") + std::to_string((int) sf_tab_.k[m]);
+    std::fprintf(stderr,
+                 "ling sparse-fetch: %s%s - fetched of 1..8 misses: %s (gpu %.4f / lane %.4f ms per expert%s); decode "
+                 "graph %s\n",
+                 sfetch::mode_name(o_.sparse_fetch.mode),
+                 o_.sparse_fetch.mode == sfetch::Mode::kMix ? (o_.sparse_fetch.k >= 0 ? " (fixed k)" : " (planned)") : "",
+                 ks.c_str(), cal_gpu_ms_, cal_cpu_ms_,
+                 o_.sparse_fetch_dram_gbs > 0.0 ? (", DRAM " + std::to_string(o_.sparse_fetch_dram_gbs) + " GB/s").c_str()
+                                                : "",
+                 (o_.use_graph && active_offload_ == OffloadMode::kGpu && !any_host_unpinned_ && !sf_lane_ &&
+                  o_.seam_dir.empty())
+                     ? "on"
+                     : "off (a layer serves the lane, or the offload is not gpu)");
+}
+
+// Phase 1: the victim's bytes VRAM -> the reserved host slot, on the promotion stream after everything the compute
+// stream holds now (the last read of that slot's previous holder - a finished promotion's or a prompt's swap)
+bool Model::sp_issue(Gpu& gp, Layer& l, int e, int v, int sl) {
+    sfetch::Tables t{l.h_slot, l.h_owner, l.hslot, l.hfree};
+    if (gp.s_sp == nullptr || !sfetch::issue(t, l.sp, e, v, sl)) return false;
+    CK(cudaEventRecord(gp.ev_sp_issue, gp.s));
+    CK(cudaStreamWaitEvent(gp.s_sp, gp.ev_sp_issue, 0));
+    CK(cudaMemcpyAsync(l.host_blobs + (size_t) l.sp.b * l.blob, l.fl.vram + (size_t) sl * l.blob, l.blob,
+                       cudaMemcpyDeviceToHost, gp.s_sp));
+    CK(cudaEventRecord(l.ev_sp_saved, gp.s_sp));
+    return true;
+}
+
+// Phases 2 and 3 at a window boundary (wait: each copy waited for - a flush).  The table writes go on the compute
+// stream, so the next window's kernels see them and no earlier kernel does.
+void Model::sp_advance(Gpu& gp, Layer& l, int il, bool wait) {
+    if (!l.sp.active()) return;
+    auto ready = [&](cudaEvent_t ev) -> bool {
+        if (wait) {
+            CK(cudaEventSynchronize(ev));
+            return true;
+        }
+        const cudaError_t q = cudaEventQuery(ev);
+        if (q == cudaErrorNotReady) {
+            (void) cudaGetLastError();   // (not ready is not an error)
+            return false;
+        }
+        CK(q);
+        return true;
+    };
+    sfetch::Tables t{l.h_slot, l.h_owner, l.hslot, l.hfree};
+    Gpu::SpVals& hv = gp.h_sp_vals[(size_t) (il - gp.l0)];
+    if (l.sp.ph == sfetch::Phase::kSaving) {
+        if (!ready(l.ev_sp_saved)) return;
+        const int v = l.sp.v, sl = l.sp.sl, a = l.sp.a, b = l.sp.b;
+        if (!sfetch::publish(t, l.sp)) return;   // (dropped: the tables moved - not on any path that flushes first)
+        hv.hptr = l.hptr_base + (unsigned long long) b * l.blob;
+        l.h_hptr[(size_t) v] = hv.hptr;
+        CK(cudaMemcpyAsync(const_cast<unsigned long long*>(l.fl.hptr) + v, &hv.hptr, sizeof(unsigned long long),
+                           cudaMemcpyHostToDevice, gp.s));
+        CK(cudaMemcpyAsync(l.fl.slot + v, gp.h_neg1, sizeof(int), cudaMemcpyHostToDevice, gp.s));
+        CK(cudaMemcpyAsync(l.fl.owner + sl, gp.h_neg1, sizeof(int), cudaMemcpyHostToDevice, gp.s));
+        CK(cudaEventRecord(l.ev_sp_go, gp.s));
+        CK(cudaStreamWaitEvent(gp.s_sp, l.ev_sp_go, 0));   // (no kernel reads vram[sl] after this point)
+        CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, l.host_blobs + (size_t) a * l.blob, l.blob,
+                           cudaMemcpyHostToDevice, gp.s_sp));
+        CK(cudaEventRecord(l.ev_sp_loaded, gp.s_sp));
+        if (!wait) return;
+    }
+    if (l.sp.ph == sfetch::Phase::kLoading) {
+        if (!ready(l.ev_sp_loaded)) return;
+        const int e = l.sp.e, sl = l.sp.sl;
+        if (!sfetch::finish(t, l.sp)) return;
+        hv.slot = sl;
+        hv.owner = e;
+        l.h_hptr[(size_t) e] = 0ull;   // (device entry left: a resident expert's pointer is never read)
+        CK(cudaMemcpyAsync(l.fl.slot + e, &hv.slot, sizeof(int), cudaMemcpyHostToDevice, gp.s));
+        CK(cudaMemcpyAsync(l.fl.owner + sl, &hv.owner, sizeof(int), cudaMemcpyHostToDevice, gp.s));
+        ++cpu_admitted_;
+    }
+}
+
+void Model::sf_flush() {
+    if (!sf_on_) return;
+    for (auto& gp : gpus_) {
+        if (gp.s_sp == nullptr) continue;
+        set_dev(gp.dev);
+        for (int il = gp.l0; il < gp.l1; ++il)
+            if (layers_[(size_t) il].spf) sp_advance(gp, layers_[(size_t) il], il, true);
+        gp.sf_fc_pending = false;
+    }
+    sf_rows_ = 0;   // (the last window's ids are not decided on after a prompt, a loan or a reset)
+}
+
+void Model::sf_between() {
+    if (!sf_on_) return;
+    const int NU = c_.n_used, NE = c_.n_expert;
+    for (auto& gp : gpus_) {
+        if (gp.s_sp == nullptr) continue;
+        set_dev(gp.dev);
+        for (int il = gp.l0; il < gp.l1; ++il)
+            if (layers_[(size_t) il].spf) sp_advance(gp, layers_[(size_t) il], il, false);
+        if (gp.sf_fc_pending) {   // (the sampled fetch copy of an earlier window)
+            const cudaError_t q = cudaEventQuery(gp.ev_fc1);
+            if (q == cudaSuccess) {
+                float ms = 0.0f;
+                CK(cudaEventElapsedTime(&ms, gp.ev_fc0, gp.ev_fc1));
+                sf_fetch_ms_ += (double) ms;
+                sf_fetch_bytes_ += (double) *gp.h_sf_nf * (double) gp.sf_fc_blob;
+                gp.sf_fc_pending = false;
+            } else if (q == cudaErrorNotReady) {
+                (void) cudaGetLastError();
+            } else {
+                CK(q);
+            }
+        }
+    }
+    if (sf_rows_ <= 0) return;
+    // --sparse-fetch gpu: the promotion decisions of the last window, from its routing ids (no route read back
+    // inside the window, so the window can be a graph); the same block as the lane path's, all misses candidates
+    const int W = sf_rows_;
+    sf_rows_ = 0;
+    std::vector<hy4::CpuEntry> cands;
+    for (auto& gp : gpus_) {
+        if (gp.h_sf_ids == nullptr) continue;
+        set_dev(gp.dev);
+        CK(cudaEventSynchronize(gp.ev_sf_ids));
+        for (int il = std::max(gp.l0, c_.n_dense_lead); il < gp.l1; ++il) {
+            Layer& l = layers_[(size_t) il];
+            if (!sf_gpu_layer(l)) continue;
+            const int* ids = gp.h_sf_ids + (size_t) (il - gp.l0) * (size_t) kMaxWin * (size_t) NU;
+            cands.clear();
+            for (int i = 0; i < W * NU; ++i) {
+                const int e = ids[i];
+                if (e >= 0 && e < NE && l.h_slot[(size_t) e] < 0) cands.push_back({i / NU, e, 0.0f});
+            }
+            promo_layer_block(gp, l, il, W, 0, ids, cands);
+        }
+    }
+}
+
+void Model::sf_after_window(int W) {
+    if (!sf_on_) return;
+    bool any = false;
+    for (auto& gp : gpus_) {
+        if (gp.h_sf_ids == nullptr) continue;
+        set_dev(gp.dev);
+        CK(cudaEventRecord(gp.ev_sf_ids, gp.s));
+        any = true;
+    }
+    if (any) sf_rows_ = W;
+}
+
+// The sampled fetch timing: one layer a GPU (the first --sparse-fetch layer), outside a graph capture, one window
+// at a time - an event pair around its fetch copy and the copy count, read at the next boundary
+bool Model::sf_probe_begin(Gpu& gp, int il) {
+    if (!o_.sparse_fetch_given || prof_suspend_ || il != gp.sf_probe_il || gp.sf_fc_pending || gp.ev_fc0 == nullptr)
+        return false;
+    // (the copy count first: the resolve wrote it, and the end event then covers its read-back too)
+    CK(cudaMemcpyAsync(gp.h_sf_nf, gp.fxs.nf, sizeof(unsigned), cudaMemcpyDeviceToHost, gp.s));
+    CK(cudaEventRecord(gp.ev_fc0, gp.s));
+    return true;
+}
+
+void Model::sf_probe_end(Gpu& gp) {
+    CK(cudaEventRecord(gp.ev_fc1, gp.s));
+    gp.sf_fc_pending = true;
+}
+
 bool Model::promo_async_layer(const Layer& l) const {
     const bool types_ok = par::supported(l.etg) && par::supported(l.etd);
     return promo::layer_eligible(o_.promote_async, l.n_res, c_.n_expert, l.host_blobs != nullptr && l.host_pinned,
@@ -2605,6 +2866,17 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
             }
             if (wait_victim) CK(cudaEventSynchronize(l.ev_promo));
             hy4::cpu_experts(*lane_, l.cex, mapped, x, T, out);
+            if (o_.sparse_fetch_given) {   // (--sparse-fetch's STAT: the lane's distinct experts, bytes and time)
+                int n_uniq = 0;
+                for (size_t i = 0; i < mapped.size(); ++i) {
+                    bool seen = false;
+                    for (size_t j = 0; j < i && !seen; ++j) seen = mapped[j].e == mapped[i].e;
+                    n_uniq += seen ? 0 : 1;
+                }
+                sf_lane_exp_ += (unsigned long long) n_uniq;
+                sf_lane_bytes_ += (double) n_uniq * (double) l.blob;
+                sf_lane_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
         } else {
             hy4::cpu_experts(*lane_, l.cex, entries, x, T, out);
         }
@@ -2899,6 +3171,8 @@ void Model::ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* 
 //  * the staging of the next token (`k::set_step`) and the head/sampling, as before.
 
 bool Model::lane_layer(const Layer& l) const {
+    // (--sparse-fetch: gpu - every miss fetched, no lane; mix - the split's rest on the lane, whatever the offload)
+    if (l.spf) return o_.sparse_fetch.mode == sfetch::Mode::kMix && l.n_res < c_.n_expert;
     // (the same test ffn_moe_decode / ffn_moe_decode_win make: --lane-graph must not see a different set of lanes)
     // (lane_ok: a mixed gate/up layer only with --lane-mixed, part N)
     return (l.n_res < c_.n_expert) && lane_ok(l) && (active_offload_ == OffloadMode::kCpu ||
@@ -3196,7 +3470,7 @@ void Model::promo_layer_block(Gpu& gp, Layer& l, int il, int W, int k_gpu, const
         l.h_score[(size_t) e] += 1.0f;
         if (e >= 0 && e < 512) active_mask[e] = 1;
     }
-    if (!entries.empty() && l.promo_pending_e < 0 && !l.apromo.active() && rr_eligible) {
+    if (!entries.empty() && l.promo_pending_e < 0 && !l.apromo.active() && !l.sp.active() && rr_eligible) {
         int best_m = -1;
         float best_ms = -1.0f;
         for (const auto& ce : entries) {
@@ -3221,6 +3495,13 @@ void Model::promo_layer_block(Gpu& gp, Layer& l, int il, int W, int k_gpu, const
         if (best_m >= 0 && worst_v >= 0 && cpol::promo_beats(best_ms, worst_vs, o_.cpol) && pa_layer) {
             // --promote-async: into a spare buffer, the victim stays resident until the switch between tokens
             if (promo_async_issue(gp, l, best_m, worst_v, worst_sl)) --tok_promo_budget_;
+        } else if (best_m >= 0 && worst_v >= 0 && cpol::promo_beats(best_ms, worst_vs, o_.cpol) && l.spf) {
+            // --sparse-fetch: the three phases (ling_sparse_fetch.hpp) - the victim saved first, the tables between
+            // windows only
+            if (sp_issue(gp, l, best_m, worst_v, worst_sl)) {
+                --tok_promo_budget_;
+                if (prof_on_) prof::g().add_promo();
+            }
         } else if (best_m >= 0 && worst_v >= 0 && cpol::promo_beats(best_ms, worst_vs, o_.cpol)) {
             // Race-free eviction: mark victim slot=-1 on s BEFORE s_copy overwrites worst_sl!
             l.h_slot[(size_t) worst_v] = -1;
@@ -3434,15 +3715,26 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     if (!use_lane) {
         // (--promote-async under --repeatable: the cache may admit too - a VRAM slot, a staging slot and pinned RAM
         //  feed the same kernel the same bytes)
-        l.score_dev = true;
+        l.score_dev = !l.spf;   // (--sparse-fetch: the host keeps the scores - it promotes the layer)
         if (l.d_prof != nullptr) k::count_ids(gp.d_ids, NU, c.n_expert, l.d_prof, s);
         fx_stage(gp, l, il, 1);   // (part H: the routing and the VRAM table as the resolve finds them)
         {
             LING_PROF_SCOPE(Resolve);
-            k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, -1,
-                                  l.n_res > 0 && (!o_.repeatable || o_.promote_async > 0) && !o_.no_promo,
-                                  o_.cpol.promo_decay, s);
+            if (l.spf) {
+                // (--sparse-fetch gpu: every miss fetched from its host slot, the table only read; the ids for the
+                //  host's promotion decision after the window)
+                k::fetch_resolve_rows(gp.d_ids, 1, NU, l.fl, gp.fxs, sf_tab_, s);
+                if (gp.h_sf_ids != nullptr)
+                    CK(cudaMemcpyAsync(gp.h_sf_ids + (size_t) (il - gp.l0) * (size_t) kMaxWin * (size_t) NU, gp.d_ids,
+                                       (size_t) NU * sizeof(int), cudaMemcpyDeviceToHost, s));
+            } else {
+                k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, -1,
+                                      l.n_res > 0 && (!o_.repeatable || o_.promote_async > 0) && !o_.no_promo,
+                                      o_.cpol.promo_decay, s);
+            }
+            const bool probe_fc = l.spf && sf_probe_begin(gp, il);
             hy::fetch_copy(gp.fxs, l.blob, 32, s);
+            if (probe_fc) sf_probe_end(gp);
         }
         {
             LING_PROF_SCOPE(Resident);
@@ -3477,12 +3769,15 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         ++cpu_admitted_;
     }
 
-    const int k_gpu = k_gpu_for(l);
+    // (--sparse-fetch mix: the split by rows, no card adapt - k_gpu 0 for the host's promotion gate)
+    const int k_gpu = l.spf ? 0 : k_gpu_for(l);
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
+    const bool fetch_on = k_gpu > 0 || l.spf;
     l.score_dev = false;
     {
         LING_PROF_SCOPE(Resolve);
-        k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, k_gpu, adapt, o_.cpol.promo_decay, s);
+        if (l.spf) k::fetch_resolve_rows(gp.d_ids, 1, NU, l.fl, gp.fxs, sf_tab_, s);
+        else k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, k_gpu, adapt, o_.cpol.promo_decay, s);
         if (lgsl != nullptr) {
             // part M: the pack goes straight into the layer's mapped slot and rings the doorbell - no D2H copy, no
             // host
@@ -3499,8 +3794,12 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         }
     }
 
-    if (k_gpu > 0) hy::fetch_copy(gp.fxs, l.blob, 32, s);
-    if (l.n_res > 0 || k_gpu > 0) {
+    if (fetch_on) {
+        const bool probe_fc = l.spf && sf_probe_begin(gp, il);
+        hy::fetch_copy(gp.fxs, l.blob, 32, s);
+        if (probe_fc) sf_probe_end(gp);
+    }
+    if (l.n_res > 0 || fetch_on) {
         LING_PROF_SCOPE(Resident);
         hy::plan_experts(gp.d_ids, NU, nullptr, 0, gp.d_plan, s, nullptr, o_.lane_parity ? gp.rlog : gp.d_w, gp.fxs.eptr, gp.fxs.who);
         if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
@@ -3607,7 +3906,16 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     }
     ev(4);   // (closes the lane's idle pair)
 
-    promo_layer_block(gp, l, il, 1, k_gpu, rp.ids, entries);   // (k_gpu: before run_cpu_entries)
+    if (l.spf) {   // (--sparse-fetch: every miss of the token is a candidate, the fetched ones too)
+        std::vector<hy4::CpuEntry> cands;
+        for (int j2 = 0; j2 < NU; ++j2) {
+            const int e = rp.ids[j2];
+            if (e >= 0 && e < c.n_expert && l.h_slot[(size_t) e] < 0) cands.push_back({0, e, 0.0f});
+        }
+        promo_layer_block(gp, l, il, 1, 0, rp.ids, cands);
+    } else {
+        promo_layer_block(gp, l, il, 1, k_gpu, rp.ids, entries);   // (k_gpu: before run_cpu_entries)
+    }
 
     finish_add();
 }
@@ -3691,6 +3999,7 @@ const float* Model::step(int token, int pos) {
     if (lg_active()) lg_complete_promos();   // (--lane-graph: the layer's block, at the two points of the window)
     tok_promo_budget_ = (o_.no_promo || (o_.repeatable && o_.promote_async <= 0)) ? 0 : o_.cpol.promo_budget;
     promo_rr_ = c_.n_dense_lead + ((pos * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
+    sf_between();   // (--sparse-fetch: the promotions' next phases, the last window's decisions)
     // part H: this token is its own window for the routing trace (one position, accepted by definition)
     tr_open_ = prof::gtr().on();
     tr_w_ = 1;
@@ -3698,7 +4007,7 @@ const float* Model::step(int token, int pos) {
     const int ngpu = (int) gpus_.size();
     const bool lg = lg_active();
     const bool graph_ok = o_.use_graph && (active_offload_ == OffloadMode::kGpu || lg) && !any_host_unpinned_ &&
-                          o_.seam_dir.empty();
+                          o_.seam_dir.empty() && !sf_lane_;   // (--sparse-fetch mix: a layer serves the lane)
     bool lg_launched = false;
     lg_rows_ = 1;   // (the lane's slots hold this window's rows)
 
@@ -3757,6 +4066,7 @@ const float* Model::step(int token, int pos) {
         mtp_tokens_[(size_t) pos] = token;
     }
     launches_per_tok_ = graph_ok ? (unsigned long long) ngpu * 2ULL : (unsigned long long) c_.n_layers * 14ULL;
+    sf_after_window(1);
     check_route_and_fault("decode");
     if (tr_open_) tr_flush_window(1);
     return gpus_.back().logits;
@@ -4925,6 +5235,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         throw std::logic_error("prefill: cuts need the batched path without images or all-logits output");
     for (int i = 0; i < n; ++i) check_token_id(tokens[i], "prefill");
     pf_call_tokens_ = n;        // (--warm-min-tokens: the warm of this call's last macro block asks for it)
+    sf_flush();   // (--sparse-fetch: every promotion to its end first)
     promo_async_switch(true);   // (before the prompt reads and re-plans the slot tables)
     for (auto& l : layers_) {
         if (l.promo_pending_e >= 0) {
@@ -5889,14 +6200,24 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     }
 
     if (!use_lane) {
-        l.score_dev = true;
+        l.score_dev = !l.spf;   // (--sparse-fetch: the host keeps the scores - it promotes the layer)
         if (l.d_prof != nullptr) k::count_ids(gp.d_ids, W * NU, c.n_expert, l.d_prof, s);
         fx_stage(gp, l, il, W);   // (part H: the routing and the VRAM table as the resolve finds them)
         {
             LING_PROF_SCOPE(Resolve);
-            k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, -1, l.n_res > 0 && (!o_.repeatable || o_.promote_async > 0),
-                                  o_.cpol.promo_decay, s);
+            if (l.spf) {
+                // (--sparse-fetch gpu: see ffn_moe_decode)
+                k::fetch_resolve_rows(gp.d_ids, W, NU, l.fl, gp.fxs, sf_tab_, s);
+                if (gp.h_sf_ids != nullptr)
+                    CK(cudaMemcpyAsync(gp.h_sf_ids + (size_t) (il - gp.l0) * (size_t) kMaxWin * (size_t) NU, gp.d_ids,
+                                       (size_t) W * NU * sizeof(int), cudaMemcpyDeviceToHost, s));
+            } else {
+                k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, -1,
+                                      l.n_res > 0 && (!o_.repeatable || o_.promote_async > 0), o_.cpol.promo_decay, s);
+            }
+            const bool probe_fc = l.spf && sf_probe_begin(gp, il);
             hy::fetch_copy(gp.fxs, l.blob, 32, s);
+            if (probe_fc) sf_probe_end(gp);
         }
         {
             LING_PROF_SCOPE(Resident);
@@ -5929,12 +6250,14 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         ++cpu_admitted_;
     }
 
-    const int k_gpu = k_gpu_for(l);
+    const int k_gpu = l.spf ? 0 : k_gpu_for(l);   // (--sparse-fetch mix: see ffn_moe_decode)
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
+    const bool fetch_on = k_gpu > 0 || l.spf;
     l.score_dev = false;
     {
         LING_PROF_SCOPE(Resolve);
-        k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, k_gpu, adapt, o_.cpol.promo_decay, s);
+        if (l.spf) k::fetch_resolve_rows(gp.d_ids, W, NU, l.fl, gp.fxs, sf_tab_, s);
+        else k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, k_gpu, adapt, o_.cpol.promo_decay, s);
         if (lgsl != nullptr) {
             // part M: the pack goes straight into the layer's mapped slot and rings the doorbell - no D2H copy, no
             // host
@@ -5951,8 +6274,12 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         }
     }
 
-    if (k_gpu > 0) hy::fetch_copy(gp.fxs, l.blob, 32, s);
-    if (l.n_res > 0 || k_gpu > 0) {
+    if (fetch_on) {
+        const bool probe_fc = l.spf && sf_probe_begin(gp, il);
+        hy::fetch_copy(gp.fxs, l.blob, 32, s);
+        if (probe_fc) sf_probe_end(gp);
+    }
+    if (l.n_res > 0 || fetch_on) {
         LING_PROF_SCOPE(Resident);
         hy::group_experts(gp.d_ids, W, NU, c.n_expert, nullptr, 0, gp.grp_ptr, gp.grp_start, gp.grp_ent, gp.n_groups,
                           s, nullptr, o_.lane_parity ? gp.rlog : gp.d_w, gp.fxs.eptr, gp.fxs.who);
@@ -6044,7 +6371,16 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     ev(4);   // (closes the lane's idle pair)
 
     // Async background promotion (same race-free policy as T=1)
-    promo_layer_block(gp, l, il, W, k_gpu, rp.ids, entries);   // (k_gpu: the fetch's)
+    if (l.spf) {   // (--sparse-fetch: every miss of the window is a candidate, the fetched ones too)
+        std::vector<hy4::CpuEntry> cands;
+        for (int i = 0; i < W * NU; ++i) {
+            const int e = rp.ids[i];
+            if (e >= 0 && e < c.n_expert && l.h_slot[(size_t) e] < 0) cands.push_back({i / NU, e, 0.0f});
+        }
+        promo_layer_block(gp, l, il, W, 0, rp.ids, cands);
+    } else {
+        promo_layer_block(gp, l, il, W, k_gpu, rp.ids, entries);   // (k_gpu: the fetch's)
+    }
 
     finish_add();
 }
@@ -6119,10 +6455,11 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
     if (lg_active()) lg_complete_promos();   // (--lane-graph: the layer's block, at the two points of the window)
     tok_promo_budget_ = (o_.no_promo || (o_.repeatable && o_.promote_async <= 0)) ? 0 : o_.cpol.promo_budget;
     promo_rr_ = c_.n_dense_lead + ((pos0 * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
+    sf_between();   // (--sparse-fetch: the promotions' next phases, the last window's decisions)
     const int ngpu = (int) gpus_.size();
     const bool lg = lg_active();
     const bool graph_ok = o_.use_graph && (active_offload_ == OffloadMode::kGpu || lg) && !any_host_unpinned_ &&
-                          o_.seam_dir.empty();
+                          o_.seam_dir.empty() && !sf_lane_;   // (--sparse-fetch mix: a layer serves the lane)
     const int wi = W - 1;
     bool lg_launched = false;
     lg_rows_ = W;   // (the lane's slots hold this window's rows)
@@ -6174,6 +6511,7 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
     Gpu& gl = gpus_.back();
     set_dev(gl.dev);
     if (mtp_loaded_) k::store_hring(gl.cur, W, c_.n_embd, mtp_.hring, MtpWeights::kRing, pos0, gl.s);
+    sf_after_window(W);
     check_route_and_fault("step_window");
     return gl.logits;
 }
@@ -6517,7 +6855,13 @@ TierStats Model::stats() const {
         st.zero_copy += gp.h_stats[3];
         st.cpu_lane += gp.h_stats[4];
         st.admitted += gp.h_stats[5];
+        st.sf_fetch += gp.h_stats[7];
     }
+    st.sf_lane = sf_lane_exp_;
+    st.sf_lane_bytes = sf_lane_bytes_;
+    st.sf_lane_ms = sf_lane_ms_;
+    st.sf_fetch_bytes = sf_fetch_bytes_;
+    st.sf_fetch_ms = sf_fetch_ms_;
     if (st.cpu_lane == 0) st.cpu_lane = cpu_lane_picks_;
     st.admitted += cpu_admitted_;
     st.ram_fetch = ram_fetch_picks_ + st.copied;
@@ -6565,6 +6909,7 @@ bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<
         err = "vision tower not loaded (pass --mmproj PATH)";
         return false;
     }
+    sf_flush();   // (--sparse-fetch: every promotion to its end first)
     promo_async_switch(true);   // (the loan saves and later restores the slot owners: none may change meanwhile)
     Gpu& g0 = gpus_[0];
     set_dev(g0.dev);
@@ -6650,6 +6995,7 @@ bool Model::vlend(size_t& lent_mib, std::string& err) {
         lent_mib = vision_->max_room_bytes() >> 20;
         return true;
     }
+    sf_flush();   // (--sparse-fetch: every promotion to its end first)
     promo_async_switch(true);   // (the loan saves and later restores the slot owners: none may change meanwhile)
     Gpu& g0 = gpus_[0];
     set_dev(g0.dev);
@@ -6685,6 +7031,7 @@ bool Model::vreclaim(std::string& err) {
     (void) err;
     if (!vlent_) return true;
     promo_async_switch(true);
+    sf_flush();
     Gpu& g0 = gpus_[0];
     set_dev(g0.dev);
     for (const auto& vs : vlend_saved_) {

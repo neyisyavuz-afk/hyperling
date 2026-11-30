@@ -26,6 +26,7 @@
 #include "ling_prof.hpp"
 #include "ling_promo.hpp"
 #include "ling_restore.hpp"
+#include "ling_sparse_fetch.hpp"
 #include "ling_sys.hpp"
 #include "ling_vision.hpp"
 
@@ -109,6 +110,13 @@ struct Options {
     int profile_save_every = 0;      // --profile-save-every N: --profile-out is written after every N serve requests
     bool host_sparse = false;        // --host-sparse: a RAM-tier layer keeps only its experts outside VRAM in RAM
                                      // (plus one spare slot); a VRAM expert that is evicted is copied back from VRAM
+    // --sparse-fetch off|gpu|mix[:k] (part Y, ling_sparse_fetch.hpp): the misses of the --host-sparse layers also over the
+    // GPU fetch from their host slots - gpu: all of them (no lane, decode graph allowed), mix: per layer and window the
+    // k experts with the most rows (k planned from the calibration's ms per expert and --sparse-fetch-dram-gbs, or
+    // fixed), the rest on the lane.  The host promotes those layers (three-phase slot protocol).  off: as before.
+    sfetch::Opt sparse_fetch;
+    bool sparse_fetch_given = false;   // (the option was given, also as off: the STAT line carries the sf_ fields)
+    double sparse_fetch_dram_gbs = 0.0;   // what lane and fetch can draw from DRAM together (0: no limit in the plan)
     int promote_async = 0;           // --promote-async N: a CPU-lane promotion is copied into one of N spare VRAM
                                      // buffers a GPU (the victim stays resident meanwhile) and switched in between
                                      // tokens; also under --repeatable (bit-identical: only where an expert is read
@@ -177,6 +185,10 @@ struct TierStats {
     unsigned long long lane_graph_served = 0;
     unsigned long long lane_graph_timeouts = 0;
     unsigned long long lane_graph_stream_waits = 0;
+    // --sparse-fetch: the host-sparse layers' misses fetched by the GPU / computed by the lane (experts a layer and
+    // window), and the rates measured: the lane's bytes over its time, the sampled fetch copies' bytes over theirs
+    unsigned long long sf_fetch = 0, sf_lane = 0;
+    double sf_lane_bytes = 0.0, sf_lane_ms = 0.0, sf_fetch_bytes = 0.0, sf_fetch_ms = 0.0;
 };
 
 class Model {
@@ -196,6 +208,8 @@ public:
     int output_dev() const { return gpus_.back().dev; }
     cudaStream_t output_stream() const { return gpus_.back().s; }
     bool has_mtp() const { return mtp_loaded_; }
+    // --sparse-fetch: the mode in effect (off when no host-sparse layer takes it, whatever was asked)
+    sfetch::Mode sparse_fetch_mode() const { return sf_on_ ? o_.sparse_fetch.mode : sfetch::Mode::kOff; }
     bool kv_q8() const { return o_.kv_q8; }
     const float* last_h_nextn() const { return gpus_.back().hn; }
     double last_warm_s() const { return last_warm_s_; }
@@ -386,6 +400,11 @@ private:
         std::vector<int> hfree;
         std::vector<unsigned long long> h_hptr;   // the device pointers of the host slots (fl.hptr's host copy)
         unsigned long long hptr_base = 0;
+        // --sparse-fetch (part Y): this host-sparse layer's misses go (partly) over the GPU fetch; its promotion in
+        // flight (ling_sparse_fetch.hpp's three phases) and the events of the two copies and of the table write between
+        bool spf = false;
+        sfetch::Pending sp;
+        cudaEvent_t ev_sp_saved = nullptr, ev_sp_loaded = nullptr, ev_sp_go = nullptr;
         uint8_t* hb(int e) const {
             return host_blobs + (size_t) (sparse ? hslot[(size_t) e] : e) * blob;
         }
@@ -401,6 +420,21 @@ private:
         cudaStream_t s = nullptr;
         cudaStream_t s_copy = nullptr;
         cudaStream_t s_d2h = nullptr;
+        // --sparse-fetch: the promotion copies' stream, the routing ids of the GPU-mode layers after a window (pinned,
+        // (l1 - l0) x kMaxWin x 16, written by the window - a graph too), the table values the host writes (pinned, one
+        // set a layer) and the sampled fetch timing (an event pair around one layer's fetch copy, its copy count)
+        cudaStream_t s_sp = nullptr;
+        cudaEvent_t ev_sp_issue = nullptr, ev_sf_ids = nullptr, ev_fc0 = nullptr, ev_fc1 = nullptr;
+        int* h_sf_ids = nullptr;
+        struct SpVals {
+            unsigned long long hptr;
+            int slot, owner;
+        };
+        SpVals* h_sp_vals = nullptr;
+        unsigned* h_sf_nf = nullptr;
+        int sf_probe_il = -1;
+        bool sf_fc_pending = false;
+        size_t sf_fc_blob = 0;
         cublasHandle_t blas = nullptr;
         cudaEvent_t ev_xfer = nullptr;
         cudaEvent_t ev_route = nullptr;
@@ -625,6 +659,14 @@ private:
     size_t total_ssd_experts_ = 0;
     bool lookahead_on_ = false;
     double base_cpu_ms_per_exp_ = 0.0;
+    // --sparse-fetch: the plan tables, whether a layer of it takes the lane (no decode graph then), the rows of the
+    // last window whose ids wait for the GPU-mode layers' decisions, the calibration's rates and the STAT counters
+    sfetch::KTable sf_tab_;
+    bool sf_on_ = false, sf_lane_ = false;
+    int sf_rows_ = 0;
+    double cal_gpu_ms_ = 0.0, cal_cpu_ms_ = 0.0;
+    unsigned long long sf_lane_exp_ = 0;
+    double sf_lane_bytes_ = 0.0, sf_lane_ms_ = 0.0, sf_fetch_bytes_ = 0.0, sf_fetch_ms_ = 0.0;
     double cpu_ema_ms_per_exp_ = 0.0;
     int busy_pc_shift_ = 0;
     int mtp_done_ = 0;
@@ -705,6 +747,19 @@ private:
     // all on stream st); and the host slot of a promoted expert back to the free list once its copy is done
     void sparse_swap(Gpu& gp, Layer& l, int e, int v, int sl, cudaStream_t st);
     void sparse_release(Layer& l, int e);
+    // --sparse-fetch (part Y): setup after the offload decision; a promotion's issue (at the layer or after the
+    // window), its next phase at a window boundary (wait: until it can), all of them to their end (before a prompt, a
+    // loan, a reset), the boundary's work (the GPU-mode layers' decisions from the last window's ids) and the
+    // window's end (the ids' event)
+    void sf_setup();
+    bool sp_issue(Gpu& gp, Layer& l, int e, int v, int sl);
+    void sp_advance(Gpu& gp, Layer& l, int il, bool wait);
+    void sf_flush();
+    void sf_between();
+    void sf_after_window(int W);
+    bool sf_probe_begin(Gpu& gp, int il);
+    void sf_probe_end(Gpu& gp);
+    bool sf_gpu_layer(const Layer& l) const { return l.spf && o_.sparse_fetch.mode == sfetch::Mode::kGpu; }
     // --promote-async
     bool promo_async_layer(const Layer& l) const;
     bool promo_async_issue(Gpu& gp, Layer& l, int e, int v, int sl);

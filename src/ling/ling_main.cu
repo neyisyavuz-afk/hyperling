@@ -1386,7 +1386,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         "vram_used=%zu vram_slots=%zu ram_used=%zu ram_slots=%zu ssd_slots=%zu "
                         "vram_gb=%.2f ram_gb=%.2f ssd_gb=%.2f kv_gb=%.3f "
                         "draft_rounds=%llu draft_acc=%llu draft_off=%llu draft_ms=%.1f verify_ms=%.1f "
-                        "vision_room=%s graphs=%llu launches=%llu lane_win=%llu lane_srv=%llu lane_to=%llu lane_wait=%s\n",
+                        "vision_room=%s graphs=%llu launches=%llu lane_win=%llu lane_srv=%llu lane_to=%llu lane_wait=%s",
                         dms > 0.0 ? 1000.0 * (double) produced / dms : 0.0,
                         produced > 0 ? dms / (double) produced : 0.0,
                         dp > 0 ? (double) dh / (double) dp : 1.0,
@@ -1397,6 +1397,17 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         model.vision_room(), st.graph_captures, st.launches_per_tok, st.lane_graph_windows,
                         st.lane_graph_served, st.lane_graph_timeouts,
                         st.lane_graph_stream_waits != 0 ? "stream" : "spin");
+            if (model.opts().sparse_fetch_given) {
+                // (--sparse-fetch, part Y: the host-sparse layers' misses a token fetched by the GPU / computed by the
+                //  lane (experts, a layer and window each), the lane's rate and the sampled fetch copies' rate)
+                const double lms = st.sf_lane_ms - st0.sf_lane_ms, fms = st.sf_fetch_ms - st0.sf_fetch_ms;
+                std::printf(" sf_mode=%s sf_gpu=%.2f sf_cpu=%.2f sf_lane_gbs=%.1f sf_fetch_gbs=%.1f",
+                            ling::sfetch::mode_name(model.sparse_fetch_mode()),
+                            (double) (st.sf_fetch - st0.sf_fetch) * per_tok, (double) (st.sf_lane - st0.sf_lane) * per_tok,
+                            lms > 0.0 ? (st.sf_lane_bytes - st0.sf_lane_bytes) / (lms * 1e6) : 0.0,
+                            fms > 0.0 ? (st.sf_fetch_bytes - st0.sf_fetch_bytes) / (fms * 1e6) : 0.0);
+            }
+            std::printf("\n");
             std::fflush(stdout);
         };
 
@@ -1633,6 +1644,7 @@ static void print_usage(FILE* f) {
                  "maya-ling --gguf MODEL.gguf [--prompt-ids ids.txt | --prompt text [--tokenize-bin PATH]] [--serve]\n"
                  "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]]\n"
                  "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8] [--lane-mixed] [--host-sparse]\n"
+                 "          [--sparse-fetch off|gpu|mix[:K] [--sparse-fetch-dram-gbs F]]\n"
                  "          [--kv-reuse-gib F] [--pf-prestream [--pf-prestream-gib F] [--pf-prestream-min N]]\n"
                  "          [--pf-hybrid [--pf-hybrid-max N] [--pf-hybrid-gain F] [--pf-hybrid-rates P,D,L,ROW_US[,CALL_US]]]\n"
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm] [--promote-async N] [--mtp-ram] [--thp]\n"
@@ -1770,6 +1782,12 @@ int main(int argc, char** argv) {
         else if (a == "--lane-mixed") opt.lane_mixed = true;
         else if (a == "--no-promo") opt.no_promo = true;
         else if (a == "--host-sparse") opt.host_sparse = true;
+        else if (a == "--sparse-fetch") {
+            std::string err;
+            if (!ling::sfetch::parse(val("--sparse-fetch"), opt.sparse_fetch, err)) throw std::runtime_error(err);
+            opt.sparse_fetch_given = true;
+        } else if (a == "--sparse-fetch-dram-gbs")
+            opt.sparse_fetch_dram_gbs = std::max(0.0, std::atof(val("--sparse-fetch-dram-gbs").c_str()));
         else if (a == "--promote-async") opt.promote_async = std::max(0, std::min(64, std::atoi(val("--promote-async").c_str())));
         else if (a == "--onepass-cuts") opt.onepass_cuts = true;
         else if (a == "--pf-prestream") opt.pf_prestream = true;
@@ -2222,6 +2240,12 @@ int main(int argc, char** argv) {
                          st.vram_hits, st.picks, 100.0 * (double) st.vram_hits / (double) st.picks, st.copied,
                          st.admitted, st.cpu_lane);
         }
+        if (model.opts().sparse_fetch_given)
+            std::fprintf(stderr, "sparse-fetch (%s): %llu misses fetched, %llu on the lane (experts a layer and window), "
+                                 "lane %.1f GB/s, fetch %.1f GB/s (sampled)\n",
+                         ling::sfetch::mode_name(model.sparse_fetch_mode()), st.sf_fetch, st.sf_lane,
+                         st.sf_lane_ms > 0.0 ? st.sf_lane_bytes / (st.sf_lane_ms * 1e6) : 0.0,
+                         st.sf_fetch_ms > 0.0 ? st.sf_fetch_bytes / (st.sf_fetch_ms * 1e6) : 0.0);
         if (model.opts().promote_async > 0)
             std::fprintf(stderr, "promote-async: %llu started, %llu switched in between tokens, %llu dropped, %llu without a free buffer\n",
                          st.promo_async_issued, st.promo_async_switched, st.promo_async_dropped, st.promo_async_no_buf);

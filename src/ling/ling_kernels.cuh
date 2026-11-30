@@ -9,6 +9,7 @@
 #include "hy4_kernels.cuh"
 #include "ling_lane_graph.hpp"
 #include "ling_sample.hpp"
+#include "ling_sparse_fetch.hpp"
 
 namespace ling::k {
 
@@ -123,6 +124,14 @@ void count_ids(const int* ids, int n, int n_exp, unsigned* cnt, cudaStream_t s);
 /// Immediate O(1) fast-exit when n_miss == 0; single-pass warp-parallel victim selection when n_miss > 0.
 void fetch_resolve_fast(const int* ids, int T, int n_used, const hy4::k::FetchLayer& fl, const hy4::k::FetchScratch& fs,
                         int k_gpu, bool cache, float decay, cudaStream_t s);
+
+/// --sparse-fetch (a --host-sparse layer, ling_sparse_fetch.hpp): the window's distinct non-resident experts ranked by
+/// their rows (more first, the lower id on a tie); the first kt.k[m] of the m are this GPU's with every row of theirs
+/// (copied into staging slots, past fs.n_stage read in place from fl.hptr), the others the CPU lane's (who = 1).  The
+/// slot table is only read (no cache admission: a VRAM expert of such a layer has no RAM copy).  stats[6] += the lane's
+/// experts, stats[7] += the fetched ones.  One block.
+void fetch_resolve_rows(const int* ids, int T, int n_used, const hy4::k::FetchLayer& fl, const hy4::k::FetchScratch& fs,
+                        const ling::sfetch::KTable& kt, cudaStream_t s);
 
 /// Fast 2-stage parallel argmax over n floats (vocab = 157184) -> *out_id (1 int on device).
 /// scratch_val / scratch_idx must hold at least 128 floats / 128 ints.
