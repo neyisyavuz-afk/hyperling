@@ -4,6 +4,35 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## HyperLing v0.1.0 - 2026-11-30 - based on Maya v1.1.84
+
+Ling-3.2-air on one 24 GB card and a 64 GB RAM budget: decode 2.6-5.5x faster from 40k to 250k context
+(47.4 -> 121.9 tokens/s at 40k, 16.5 -> 91.2 at 250k, Maya-L IQ3_S, RTX 3090 Ti, single runs), the whole 262,144-token
+window inside a 54 GiB memory limit, and the same answers. Only `maya-ling`, its tests and tools, and the server's
+forced tool call for Ling change; every new behaviour is an option, off by default. See README.md.
+
+- **One command:** `./hyperling.sh` checks the PC (24 GB card, 64 GB RAM), runs Maya's setup for Ling-3.2-air Maya-L
+  (build, pinned and sha256-checked download, resumable) with HyperLing's recommended profile
+  (`configs/ling-3.2-air-24gb-64gb.json`, laid over the setup's config by the new `--engine-profile`) and starts the
+  server; later runs just start it. `MAYA_BUILD_JOBS=N` limits the compile's jobs.
+
+- **Fix: a conversation restored from RAM keeps its early context (C).** A RAM restore point always carries the MLA
+  layers' rows; without `--restore-dir` a conversation resumed after another request could lose what it read first.
+- **Fix: restore points and RAM figures follow a cgroup v2 limit (B)** (systemd `MemoryMax`, containers), count the
+  RAM a point really holds and credit clean file cache; `--restore-ram-mib` sets the ring's budget.
+- **Fix: prefill host memory (D)** - no host copy of the prompt's hidden states for the drafter, the SSD read stage is
+  given back; `LING_MEMTRACE=1` attributes host memory.
+- **Fix: a promotion writes the slot's device owner (F).**
+- `--host-sparse` (A): the RAM tier holds only the experts that are not in VRAM - 38.8 instead of 51.3 GiB for Maya-L.
+- `--sampling gpu` (E), `--promote-async N` (F), `--mtp-ram` and `--thp` (G).
+- MLA decode: `LING_MLA_DEC=2`, a one-pass tensor-core kernel, 4.08x at 140k (I); `--mtp-catchup kv`, `--mtp-window`
+  (J); `--onepass-cuts` (K).
+- The VRAM expert cache's rules as options and `tools/ling_cache_sim.py` (L); `--lane-mixed` (N); a fused prefill MLA
+  kernel `LING_MLA_PF=2` and `--kv-reuse-gib` (O); `--pf-prestream` and `--pf-hybrid` (P).
+- **Server (R):** a forced tool call keeps the free request's prompt for Ling, so an agent's notes turn after a 60k
+  conversation reads 2 s from the cache instead of 30 s again.
+- **Credits:** Project Maya (MIT), Strata (MIT) for the promotion margin and the graph launch design.
+
 ## v1.1.84 - 2026-11-28
 
 Hy4-Flash decodes about 9% faster and Ling-3.2-air keeps its decode speed deep into long contexts, both with the same answers; and 15 community changes for Hy4-Flash, Inkling 2 Mini, GLM-5.3 and DeepSeek.

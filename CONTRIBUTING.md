@@ -14,7 +14,7 @@ Open an issue with:
   - model and context length;
   - the engine log's `glm fast:`, `glm split`, `glm stat:` and `glm spec:` lines.
 
-  For numbers comparable with the README's [speed tables](README.md#how-fast-is-it), measure the way `--bench` does: three questions of 256 tokens,
+  For numbers comparable with the README's [speed tables](README.maya.md#how-fast-is-it), measure the way `--bench` does: three questions of 256 tokens,
   greedy, thinking off, one short warm-up first; prefill (reading the prompt) at 2048 and 8192 tokens.
 - **Several conversations at once** (agents, `--parallel`): `--bench` measures one request at a time. Add runs of
   `tools/agent_bench.py` against your running server ([docs/AGENT_BENCH.md](docs/AGENT_BENCH.md)): a scripted agent

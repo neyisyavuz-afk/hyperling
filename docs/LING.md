@@ -123,7 +123,7 @@ rules live in `src/ling/ling_cache_policy.hpp`; every default is the engine as i
   renamed), not only when it stops.
 
 `--no-promo` turns warm and promotions off whatever these say; `--repeatable` keeps promotions off (unless
-`--promote-async`). `tools/ling_cache_sim.py` replays a routing trace (`LING_TRACE`) or a synthetic session against
+`--promote-async`). `tools/ling_cache_sim.py` replays a routing trace (`LING_TRACE`, from HyperLing v0.2.0) or a synthetic session against
 these rules and prints hit rate, promotions, PCIe and RAM bytes per token for each setting.
 
 ## 5. Defaults, template, thinking, tools
