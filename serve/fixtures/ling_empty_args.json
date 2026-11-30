@@ -1,0 +1,92 @@
+[
+ {
+  "job": "E01",
+  "msg": 34,
+  "name": "mcp__employee_job__calculator_calculate",
+  "arguments": {
+   "expression": "",
+   "kalender": {
+    "operation": "wochentag",
+    "datum": "03.12.2026"
+   },
+   "rechnungen": "",
+   "inputs": {}
+  }
+ },
+ {
+  "job": "E01",
+  "msg": 37,
+  "name": "mcp__employee_job__calculator_calculate",
+  "arguments": {
+   "expression": "",
+   "inputs": {},
+   "kalender": {
+    "datum": "03.12.2026",
+    "operation": "wochentag"
+   },
+   "rechnungen": null
+  }
+ },
+ {
+  "job": "P09",
+  "msg": 19,
+  "name": "mcp__employee_job__accounting_documents_list",
+  "arguments": {
+   "after_record_id": "",
+   "input_limit": 50,
+   "input_offset": 0,
+   "profile_id": "",
+   "profile_offset": ""
+  }
+ },
+ {
+  "job": "P09",
+  "msg": 19,
+  "name": "mcp__employee_job__calculator_calculate",
+  "arguments": {
+   "expression": "",
+   "inputs": null,
+   "kalender": {
+    "datum": "29.09.2026",
+    "operation": "datum_plus",
+    "tage": 30
+   },
+   "rechnungen": null
+  }
+ },
+ {
+  "job": "P09",
+  "msg": 23,
+  "name": "mcp__employee_job__accounting_documents_list",
+  "arguments": {
+   "after_record_id": "",
+   "input_limit": 50,
+   "input_offset": 0,
+   "profile_id": "",
+   "profile_offset": 0
+  }
+ },
+ {
+  "job": "P09",
+  "msg": 26,
+  "name": "mcp__employee_job__accounting_documents_list",
+  "arguments": {
+   "after_record_id": "",
+   "input_limit": 50,
+   "input_offset": 0,
+   "profile_id": "",
+   "profile_offset": ""
+  }
+ },
+ {
+  "job": "P09",
+  "msg": 29,
+  "name": "mcp__employee_job__accounting_documents_list",
+  "arguments": {
+   "after_record_id": "",
+   "input_limit": 50,
+   "input_offset": 0,
+   "profile_id": ""
+  }
+ }
+]

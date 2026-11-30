@@ -994,13 +994,23 @@ class MalformedToolCall(ValueError):
         self.body = body
 
 
-def parse_tool_call(body: str, schema: dict | None = None, unions: bool = False) -> ToolCall:
+def empty_absent(value: str, schema) -> bool:
+    """Ling-3.2-air with MAYA_LING_EMPTY_ARGS=drop: an empty `<arg_value></arg_value>` for a parameter whose schema
+    admits no string (an integer, an object, an array ...) is no value of its type - the model left the optional
+    parameter out (measured: profile_offset "", rechnungen "", each a rejected call).  A declared, optional parameter
+    only: a required one keeps its "" (the tool's own error then names it)."""
+    return value == "" and isinstance(schema, dict) and bool(schema) and not may_be_string(schema)
+
+
+def parse_tool_call(body: str, schema: dict | None = None, unions: bool = False,
+                    drop_empty: bool = False) -> ToolCall:
     """A call body -> ToolCall, in GLM's form (`NAME<arg_key>K</arg_key><arg_value>V</arg_value>...`, what GLM-5.x
     writes: issue #5) or Qwen's (`<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>...</function>`).  Values are
     JSON-decoded when the tool's schema says the parameter is not a string (or, without a schema, when they parse as
     JSON objects/arrays/numbers/booleans)."""
     body = body.strip()
     props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+    required = set(((schema or {}).get("parameters") or {}).get("required") or ())
     if not body.startswith(FUNC_START):
         name = call_name(body)
         rest = body[len(body.split("<", 1)[0]):]
@@ -1020,6 +1030,8 @@ def parse_tool_call(body: str, schema: dict | None = None, unions: bool = False)
             end = rest.find(ARG_VAL_END)
             value = rest[:end] if end >= 0 else rest
             rest = rest[end + len(ARG_VAL_END):] if end >= 0 else ""
+            if drop_empty and key not in required and empty_absent(value, props.get(key)):
+                continue
             args[key] = _arg_value(value, _declared_type(props.get(key), unions))
         return ToolCall(name=name, arguments=args)
     if ">" not in body:
@@ -1641,14 +1653,72 @@ class InklingRewriter:
                 "".join(ARG_KEY + k + ARG_KEY_END + ARG_VAL + val(v) + ARG_VAL_END for k, v in args.items()) + CALL_END)
 
 
+class LingCallTokens:
+    """Ling-3.2-air: a tool call's structure read from its token ids before the text reaches OutputParser.
+
+    Ling writes a call as `<tool_call>NAME\\n<arg_key>K</arg_key>\\n<arg_value>V</arg_value>...</tool_call>`, and every
+    one of those tags is a token of its own (special ids of the vocabulary).  Text a value carries - JSON that quotes
+    "<arg_key>", code that talks about the format - is tokenized as ordinary BPE pieces, never as the tag's id.  So
+    the <arg_key> id (or </tool_call>) arriving while a value is still open is structure: the value has ended there,
+    the model only left out its </arg_value> (measured on Ling: after a JSON container, `}}}` / `}]`, it went straight
+    on with `\\n<arg_key>`; the text parser then read the next argument as part of the value and the call failed -
+    `fields (json_syntax_invalid)` - and the broken value, replayed in the history, was written again).  push() puts
+    the missing </arg_value> in front of that id; the newline(s) the model wrote between the value and the tag are
+    held while a value is open and go out after the close, as the template writes them (`</arg_value>\\n<arg_key>`).
+    A value closed by its own </arg_value> passes unchanged; outside a call nothing is touched."""
+
+    def __init__(self, special_tokens: dict):
+        sp = special_tokens or {}
+        self.key = sp.get(ARG_KEY)
+        self.val, self.val_end = sp.get(ARG_VAL), sp.get(ARG_VAL_END)
+        self.call, self.call_end = sp.get(CALL_START), sp.get(CALL_END)
+        self.ok = None not in (self.key, self.val, self.val_end, self.call, self.call_end)
+        self.in_call = self.open = False
+        self.held = ""
+        self.repaired = 0            # values closed here (the server logs them)
+
+    def push(self, t: int, text: str) -> str:
+        if not self.ok:
+            return text
+        if t == self.call:
+            self.in_call, self.open = True, False
+        elif t == self.val and self.in_call:
+            self.open = True
+        elif t == self.val_end:
+            self.open = False
+        elif self.open and (t == self.key or t == self.call_end):
+            self.open = False
+            self.repaired += 1
+            if t == self.call_end:
+                self.in_call = False
+            text, self.held = ARG_VAL_END + self.held + text, ""
+            return text
+        elif t == self.call_end:
+            self.in_call = False
+        elif self.open and text and not text.strip("\n"):
+            self.held += text        # (a newline inside a value, or the one before a missing </arg_value>)
+            return ""
+        text, self.held = self.held + text, ""
+        return text
+
+    def flush(self) -> str:
+        """What is still held (the answer ended inside a value)."""
+        text, self.held = self.held, ""
+        return text
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
-                 token_only_end: bool = False, unions: bool = False, inkling: bool = False):
+                 token_only_end: bool = False, unions: bool = False, inkling: bool = False,
+                 drop_empty: bool = False):
         self.state = "reasoning" if thinking else "content"
+        # (Ling-3.2-air, MAYA_LING_EMPTY_ARGS=drop: an empty value of a parameter that admits no string is left out -
+        # empty_absent; the streamed key then waits for its value)
+        self.drop_empty = drop_empty
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
         # the server's own code, would have its reasoning cut there and spill into the answer).  The server closes it
@@ -1725,6 +1795,7 @@ class OutputParser:
         self.sdeclared = {}
         self.glm = False             # the call is in GLM's form (NAME<arg_key>..), not Qwen's (<function=NAME>..)
         self.vend = "</parameter>"   # what ends the value being streamed
+        self.skey, self.sprops = None, {}
 
     def _start_call(self, name: str, out: list, args) -> None:
         self.scall = ToolCall(name=name, arguments={})
@@ -1732,6 +1803,9 @@ class OutputParser:
             self.scall.namespace = name.split("::", 1)[0]
         props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
         self.sdeclared = {k: _declared_type(v, self.unions) for k, v in props.items()}
+        self.sprops = props
+        self.srequired = set(((self.schemas.get(name) or {}).get("parameters") or {}).get("required") or ())
+        self.skey = None             # (drop_empty: the key of a non-string value, sent with its value)
         out.append(Event("tool_start", call=self.scall))
         args("{")
 
@@ -1777,9 +1851,15 @@ class OutputParser:
                 if not after[v0:].startswith(ARG_VAL):
                     return out
                 pname = stripped[len(ARG_KEY):k1].strip()
+                self.sp += (len(rest) - len(stripped)) + k1 + len(ARG_KEY_END) + v0 + len(ARG_VAL)
+                if self.drop_empty and pname not in self.srequired and self.sdeclared.get(pname) != "string" and \
+                        self.dsml is None and \
+                        isinstance(self.sprops.get(pname), dict) and self.sprops.get(pname) and \
+                        not may_be_string(self.sprops.get(pname)):
+                    self.skey, self.ss = pname, "raw"   # (its key goes out with its value - or not at all)
+                    continue
                 args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                 self.sfirst = False
-                self.sp += (len(rest) - len(stripped)) + k1 + len(ARG_KEY_END) + v0 + len(ARG_VAL)
                 if self.sdeclared.get(pname) == "string":
                     args('"')
                     self.ss, self.sval_started = "str", True     # GLM's values are written as they are
@@ -1866,9 +1946,15 @@ class OutputParser:
                     v = json.loads(value)
                 except ValueError:
                     v = value
-                args(json.dumps(v, ensure_ascii=False))
                 self.sp += end + len(self.vend)
                 self.ss = "between"
+                if self.skey is not None:
+                    key, self.skey = self.skey, None
+                    if value == "":
+                        continue                     # (drop_empty: the parameter left out)
+                    args(("" if self.sfirst else ",") + json.dumps(key) + ":")
+                    self.sfirst = False
+                args(json.dumps(v, ensure_ascii=False))
             else:
                 return out
 
@@ -1881,6 +1967,9 @@ class OutputParser:
         if self.ss == "str" or (self.ss == "jstr" and self.sval_started):
             tail += '"'
         elif self.ss in ("raw", "jstr"):
+            if self.ss == "raw" and self.skey is not None:   # (drop_empty: its key still to go)
+                tail += ("" if self.sfirst else ",") + json.dumps(self.skey) + ":"
+                self.skey = None
             tail += json.dumps(self.buf[self.sp:].strip("\n"))
         tail += "}"
         out.append(Event("tool_args", tail, call=self.scall))
@@ -2015,7 +2104,7 @@ class OutputParser:
                 body = self.buf[:i]
                 self.buf = self.buf[i + len(CALL_END):]
                 try:
-                    call = parse_tool_call(body, self.schemas.get(call_name(body)), self.unions)
+                    call = parse_tool_call(body, self.schemas.get(call_name(body)), self.unions, self.drop_empty)
                 except MalformedToolCall as e:
                     # a call that does not parse never fails the whole answer (#613: 24K tokens lost to one): one
                     # already announced goes out as written so far, marked incomplete (as one the output ended

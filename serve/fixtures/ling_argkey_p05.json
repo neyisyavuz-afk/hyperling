@@ -1,0 +1,116 @@
+[
+ {
+  "msg": 86,
+  "name": "mcp__employee_job__template_fill",
+  "arguments": {
+   "fields": "{\"nr\": {\"belegnummer\": {\"belegart\": \"Angebot\"}}}\n<arg_key>output</arg_key>\n<arg_value>working/native/test_bezug.docx",
+   "paragraphs": [
+    {
+     "anchor": "Angebot Nr. AN-20XX-XXXX",
+     "text": "Angebot Nr. {{nr}}"
+    },
+    {
+     "anchor": "Betreff",
+     "text": "Betreff: Testthema"
+    }
+   ],
+   "positions": [
+    {
+     "belegnummer": {
+      "belegart": "Angebot"
+     },
+     "calculation_id": "calc-1",
+     "unit": "Pausch.",
+     "value": "1.280,00"
+    },
+    {
+     "calculation_id": "calc-2",
+     "unit": "Stk.",
+     "value": "24"
+    },
+    {
+     "calculation_id": "calc-3",
+     "unit": "Probe",
+     "value": "8"
+    },
+    {
+     "calculation_id": "calc-4",
+     "unit": "Std.",
+     "value": "12"
+    }
+   ],
+   "template": "vorlagen/Vorlage_Angebot.docx"
+  }
+ },
+ {
+  "msg": 88,
+  "name": "mcp__employee_job__template_fill",
+  "arguments": {
+   "dry_run": false,
+   "fields": "{\"nr\": {\"belegnummer\": {\"belegart\": \"Angebot\"}}}\n<arg_key>output</arg_key>\n<arg_value>working/native/test_bezug.docx",
+   "paragraphs": [
+    {
+     "anchor": "Angebot Nr. AN-20XX-XXXX",
+     "text": "Angebot Nr. {{nr}}"
+    },
+    {
+     "anchor": "Betreff",
+     "text": "Betreff: Testthema"
+    }
+   ],
+   "positions": [
+    {
+     "belegnummer": {
+      "belegart": "Angebot"
+     },
+     "calculation_id": "calc-1",
+     "unit": "Pausch.",
+     "value": "1280.00"
+    },
+    {
+     "calculation_id": "calc-2",
+     "unit": "Stk.",
+     "value": "24"
+    },
+    {
+     "calculation_id": "calc-3",
+     "unit": "Probe",
+     "value": "8"
+    },
+    {
+     "calculation_id": "calc-4",
+     "unit": "Std.",
+     "value": "12"
+    }
+   ],
+   "template": "vorlagen/Vorlage_Angebot.docx"
+  }
+ },
+ {
+  "msg": 92,
+  "name": "mcp__employee_job__template_fill",
+  "arguments": {
+   "dry_run": true,
+   "fields": "{\"nr\": {\"belegnummer\": {\"art\": \"Angebot\"}}}\n<arg_key>paragraphs</arg_key>\n<arg_value>[{\"anchor\": \"Betreff\", \"text\": \"Betreff: Testthema\"}]",
+   "template": "vorlagen/Vorlage_Angebot.docx"
+  }
+ },
+ {
+  "msg": 310,
+  "name": "notes_write",
+  "arguments": {
+   "arbeitsstand": "Angebot AN-2026-0357 an Hausverwaltung Sonnleitner GmbH (ausgabe/Angebot_Sonnleitner_Sanierung_Rennweg_2026-11-30.docx): ähnliche Angebote vor der Kalkulation geprüft, fehlende Position Anfahrt nach Preisliste 2026 ergänzt, Preise gegen analoge Angebote abgeglichen. Entwurf – nicht versandfertig, da Freigabe des Sonderpreises durch die Geschäftsführung fehlt.",
+   "entries": "[{\"id\": \"k41\", \"notiz\": \"Angebote ähnlich (Pflichtschritt vor der Kalkulation) durchgeführt und ausgewertet: AN-2026-0356 Kindergarten St. Josef, Klosterberg 2, 13.11.2026 (3 × Legionellenprobe 118,00 € = 354,00 €; 2 Std. Probenahme und Dokumentation 64,00 €/Std. = 128,00 €; Anfahrt 45,00 € Pausch.) und AN-2025-0308 Seniorenheim Haus am Inn, Innkai 44, 30.10.2025 (6 × 118,00 € = 708,00 €; 2 Std. 58,00 €/Std. = 116,00 €; Anfahrt 39,00 €) sowie AN-2025-0289 Hausverwaltung Prem GmbH, 08.04.2025 (2 × Trinkwasserprobe 126,22 €; 2,25 Std. 58,00 €/Std.; Anfahrt und Werkzeug 39,00 €). Erkenntnis: die Probenpreise sind seit 2025 unverändert bei 118,00 €; eine Anfahrt gehört bei dieser Angebotsart zu den üblichen Positionen.\", \"seite\": \"02_Angebote/2026/AN-2026-0356_Kindergarten_Trinkwasser.docx; 02_Angebote/2025/AN-2025-0308_Haus_am_Inn_Legionellenbeprobung_Haus_am_Inn.docx; 02_Angebote/2025/AN-2025-0289_hausverwaltung-prem_Angebot.docx\", \"zeile\": \"Positionszeilen 1–3\"}, {\"id\": \"k53\", \"pruefhinweis\": \"Preisstand Anfahrt: Preisliste 2026, Blatt Preise, Zeile 8 – Anfahrt Pausch. 45 € (netto, zzgl. 19 % USt). Das Angebot vom 10.09.2026 (AN-2026-0348) hatte keine Anfahrt enthalten; die Position ist nach dem Vergleich der ähnlichen Angebote nachgetragen worden und ist jetzt mit 45,00 € im Angebot.\", \"seite\": \"00_Büro/Preisliste_2026.xlsx\", \"zeile\": \"Zeile 8\"}, {\"bezeichnung\": \"Gesamtbetrag\", \"notiz\": \"Neue Rechnung mit der Position Anfahrt (Rechner): 4.096,00 € + 45,00 € = 4.141,00 € netto (calc-14); 19 % Umsatzsteuer 786,79 € (calc-15); Gesamtbetrag 4.927,79 € (calc-16). Die alte Angabe 4.874,24 € gilt nicht mehr. Probe 6 × 118,00 € = 708,00 € (calc-17) bestätigt den Preis von 118,00 € je Probe in den analogen Angeboten.\", \"unit\": \"EUR\", \"wertreferenz\": \"calc-16\"}, {\"id\": \"k41\", \"rueckfrage\": \"Bitte kurz absegnen, dass die Anfahrt mit 45,00 € im Angebot steht, bevor es an den Kunden geht – sie war im September nicht enthalten und wird jetzt nachgerechnet.\", \"annahme\": \"Sie bleibt im Angebot, falls keine andere Weisung kommt.\"}, {\"id\": \"k19\", \"pruefhinweis\": \"Preis Pos. 3 (Kontrollbeprobung): 118,00 € je Probe ist jetzt durch die ähnlichen Angebote belegt – AN-2026-0356 (13.11.2026), AN-2025-0308 (30.10.2025) und das eigene AN-2026-0334 (12.05.2026) zahlen je 118,00 €. Die Menge von 8 Probe bleibt unbelegt: der Laborbefund 26-06-04412 empfiehlt eine weitergehende Untersuchung, eine Anzahl nennt er nicht.\", \"seite\": \"02_Angebote/2026/AN-2026-0356_Kindergarten_Trinkwasser.docx\"}, {\"id\": \"k53\", \"pruefhinweis\": \"Preis Pos. 4 bestätigt: 78,00 € je Std. ist die Meisterstunde der Preisliste 2026, Blatt Preise, Zeile 6. Die 12 Stunden bleiben ein Schätzwert ohne Beleg.\", \"seite\": \"00_Büro/Preisliste_2026.xlsx\", \"zeile\": \"Zeile 6\"}]\n<arg_key>ersetzen</arg_key>\n<arg_value>[\"N7\", \"N9\"]",
+   "schluessel": "sonnleitner-angebot-2026-11-30"
+  }
+ },
+ {
+  "msg": 314,
+  "name": "notes_write",
+  "arguments": {
+   "arbeitsstand": "Angebot AN-2026-0357 an Hausverwaltung Sonnleitner GmbH (ausgabe/Angebot_Sonnleitner_Sanierung_Rennweg_2026-11-30.docx): ähnliche Angebote vor der Kalkulation geprüft, fehlende Position Anfahrt nach Preisliste 2026 ergänzt, Preise gegen analoge Angebote abgeglichen. Entwurf – nicht versandfertig, da Freigabe des Sonderpreises durch die Geschäftsführung fehlt.",
+   "entries": "[{\"id\": \"k41\", \"notiz\": \"Angebote ähnlich (Pflichtschritt vor der Kalkulation) durchgeführt und ausgewertet: AN-2026-0356 Kindergarten St. Josef, Klosterberg 2, 13.11.2026 (3 × Legionellenprobe 118,00 € = 354,00 €; 2 Std. Probenahme und Dokumentation 64,00 €/Std. = 128,00 €; Anfahrt 45,00 € Pausch.) und AN-2025-0308 Seniorenheim Haus am Inn, Innkai 44, 30.10.2025 (6 × 118,00 € = 708,00 €; 2 Std. 58,00 €/Std. = 116,00 €; Anfahrt 39,00 €) sowie AN-2025-0289 Hausverwaltung Prem GmbH, 08.04.2025 (2 × Trinkwasserprobe 126,22 €; 2,25 Std. 58,00 €/Std.; Anfahrt und Werkzeug 39,00 €). Erkenntnis: die Probenpreise sind seit 2025 unverändert bei 118,00 €; eine Anfahrt gehört bei dieser Angebotsart zu den üblichen Positionen.\", \"seite\": \"02_Angebote/2026/AN-2026-0356_Kindergarten_Trinkwasser.docx; 02_Angebote/2025/AN-2025-0308_Haus_am_Inn_Legionellenbeprobung_Haus_am_Inn.docx; 02_Angebote/2025/AN-2025-0289_hausverwaltung-prem_Angebot.docx\", \"zeile\": \"Positionszeilen 1–3\"}, {\"id\": \"k53\", \"pruefhinweis\": \"Preisstand Anfahrt: Preisliste 2026, Blatt Preise, Zeile 8 – Anfahrt Pausch. 45 € (netto, zzgl. 19 % USt). Das Angebot vom 10.09.2026 (AN-2026-0348) hatte keine Anfahrt enthalten; die Position ist nach dem Vergleich der ähnlichen Angebote nachgetragen worden und steht jetzt mit 45,00 € im Angebot.\", \"seite\": \"00_Büro/Preisliste_2026.xlsx\", \"zeile\": \"Zeile 8\"}, {\"bezeichnung\": \"Gesamtbetrag\", \"notiz\": \"Neue Rechnung mit der Position Anfahrt (Rechner): 4.096,00 € + 45,00 € = 4.141,00 € netto (calc-14); 19 % Umsatzsteuer 786,79 € (calc-15); Gesamtbetrag 4.927,79 € (calc-16). Die alte Angabe 4.874,24 € gilt nicht mehr. Probe 6 × 118,00 € = 708,00 € (calc-17) bestätigt den Preis von 118,00 € je Probe in den analogen Angeboten.\", \"unit\": \"EUR\", \"wertreferenz\": \"calc-16\"}, {\"id\": \"k41\", \"rueckfrage\": \"Bitte kurz absegnen, dass die Anfahrt mit 45,00 € im Angebot steht, bevor es an den Kunden geht – sie war im September nicht enthalten und wird jetzt nachgerechnet.\", \"annahme\": \"Sie bleibt im Angebot, falls keine andere Weisung kommt.\"}, {\"id\": \"k19\", \"pruefhinweis\": \"Preis Pos. 3 (Kontrollbeprobung): 118,00 € je Probe ist jetzt durch die ähnlichen Angebote belegt – AN-2026-0356 (13.11.2026), AN-2025-0308 (30.10.2025) und das eigene AN-2026-0334 (12.05.2026) zahlen je 118,00 €. Die Menge von 8 Probe bleibt unbelegt: der Laborbefund 26-06-04412 empfiehlt eine weitergehende Untersuchung, eine Anzahl nennt er nicht.\", \"seite\": \"02_Angebote/2026/AN-2026-0356_Kindergarten_Trinkwasser.docx\"}, {\"id\": \"k53\", \"pruefhinweis\": \"Preis Pos. 4 bestätigt: 78,00 € je Std. ist die Meisterstunde der Preisliste 2026, Blatt Preise, Zeile 6. Die 12 Stunden bleiben ein Schätzwert ohne Beleg.\", \"seite\": \"00_Büro/Preisliste_2026.xlsx\", \"zeile\": \"Zeile 6\"}]\n<arg_key>ersetzen</arg_key>\n<arg_value>[\"N7\", \"N9\"]",
+   "schluessel": "sonnleitner-angebot-2026-11-30"
+  }
+ }
+]

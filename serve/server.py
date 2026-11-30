@@ -163,7 +163,7 @@ from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Even
                             deepseek_images,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
-                            unmark_literals, LiteralMemo, TemplateError)
+                            unmark_literals, LiteralMemo, LingCallTokens, TemplateError)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -3006,6 +3006,30 @@ class Detokenizer:
         return delta
 
 
+def ling_drop_empty() -> bool:
+    """MAYA_LING_EMPTY_ARGS=drop (Ling-3.2-air only, default off): an empty value of a tool parameter whose schema
+    admits no string is left out of the call (frontend.empty_absent) instead of going out as "" - its type's error."""
+    return os.environ.get("MAYA_LING_EMPTY_ARGS", "") == "drop"
+
+
+class LingDetokenizer(Detokenizer):
+    """Ling-3.2-air (its template only, Service.new_detok): the text as Detokenizer makes it, with the tool call's
+    structure read from the token ids (frontend.LingCallTokens) - a value the model left without its </arg_value>
+    ends at the next <arg_key> / </tool_call> token instead of swallowing the next argument."""
+
+    def __init__(self, tok):
+        super().__init__(tok)
+        self.calls = LingCallTokens(getattr(tok, "special_tokens", None) or {})
+
+    def push(self, t: int) -> str:
+        n = self.calls.repaired
+        text = self.calls.push(t, super().push(t))
+        if self.calls.repaired != n:
+            print("[maya] ling: a tool call's value had no </arg_value> - closed at the next "
+                  f"{'</tool_call>' if t == self.calls.call_end else '<arg_key>'} token", flush=True)
+        return text
+
+
 def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
     """The drafters an engine runs with, for the Monitor's Speculation: DSpark (DeepSeek's server says, MiniMax's engine
     itself), DFlash2 or MTP (GLM's INFO dflash= / mtp=: its DFlash decode takes the request first, else MTP; CYBER-FROST's
@@ -4835,6 +4859,13 @@ class Service:
         own = (sampling or {}).get("loop_guard")
         return own if isinstance(own, bool) else bool(self.loop_guard)
 
+    def new_detok(self):
+        """The detokenizer of one engine call's answer: Ling-3.2-air's template reads its call structure from the token
+        ids (LingDetokenizer); every other model's is the plain Detokenizer, as before."""
+        if getattr(self.template, "ling", False):
+            return LingDetokenizer(self.tok)
+        return Detokenizer(self.tok)
+
     def _guard_piece(self):
         """The text of a token for the loop guard's tool-call markers: incremental (a character split across tokens
         whole), and a tokenizer without bytes decodes the token alone (no decode of the whole answer a token)."""
@@ -5148,7 +5179,8 @@ class Service:
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
                                 strict_tools=responses, single_tool=single_tool,
-                                unions=getattr(self.template, "glm_dsa", False))
+                                unions=getattr(self.template, "glm_dsa", False),
+                                drop_empty=getattr(self.template, "ling", False) and ling_drop_empty())
         parser = new_parser()
         # calls the loop guard blocks in this answer (prepare, _block_suffixes): {(name, args): (ToolRepeat, ids)}.
         # While there are any, the answer's calls are held back (`pending`) until it ends; one that ends it alone
@@ -5167,7 +5199,7 @@ class Service:
         seg = {"prompt": ids, "ids": [], "next": None}   # this engine call's prompt and tokens; the next one's
         prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         pre_events = parser.feed(prefill) if prefill else []
-        detok, n, finish = Detokenizer(self.tok), 0, "length"
+        detok, n, finish = self.new_detok(), 0, "length"
         reasoning_tokens = 0
         held = ""                                       # text that may be the start of a stop marker (stop_texts)
         # the client's own stop strings (OpenAI "stop", Anthropic "stop_sequences"): the answer ends before one.  They
@@ -5457,7 +5489,7 @@ class Service:
                             seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                             # (reason_said stays: the restarts are one continuous thinking, and a call the model
                             # wrote in it is what the salvage at the end reads out)
-                            parser, detok, held, said[:] = new_parser(thinks), Detokenizer(self.tok), "", []
+                            parser, detok, held, said[:] = new_parser(thinks), self.new_detok(), "", []
                             in_think = thinks and bool(thinking) and self.think_end_id is not None
                             if last:
                                 # this engine call's tail is the thinking's own (the continuation above re-reads
@@ -5494,7 +5526,7 @@ class Service:
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                                 sampling = loop_guard.block_sampling(sampling, kept)
                                 parser, detok, held, said[:], reason_said[:] = \
-                                    new_parser(thinks), Detokenizer(self.tok), "", [], []
+                                    new_parser(thinks), self.new_detok(), "", [], []
                                 in_think = thinks and bool(thinking) and self.think_end_id is not None
                                 continue
                             if key is None:
@@ -5510,7 +5542,7 @@ class Service:
                             steer = self.tok.encode(loop_guard.block_steer(rep, key[1], tries[key])) if thinks else []
                             seg["next"] = list(seg["prompt"]) + seg["ids"] + suffix + steer
                             sampling = loop_guard.block_sampling(sampling, tries[key])
-                            parser, detok, held, said[:], reason_said[:] = new_parser(), Detokenizer(self.tok), "", [], []
+                            parser, detok, held, said[:], reason_said[:] = new_parser(), self.new_detok(), "", [], []
                             in_think = bool(thinking) and self.think_end_id is not None
                             continue
                         seg["ids"].append(t)
@@ -7816,7 +7848,7 @@ class Server(ThreadingHTTPServer):
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
               "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
-              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE") + RESPONSE_ENV_KEYS + \
+              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_LING_EMPTY_ARGS") + RESPONSE_ENV_KEYS + \
     tuple(maya_names.read_as(k) for k in ("MAYA_DS4_RESTORE_POINTS", "MAYA_DS4_RESTORE_TAIL"))
 
 
