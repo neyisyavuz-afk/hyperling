@@ -39,6 +39,7 @@
 #include "ling_cuts.hpp"
 #include "ling_spec_helpers.hpp"
 #include "ling_cache_policy.hpp"
+#include "ling_prof.hpp"
 
 static int g_fail = 0;
 #define EXPECT(cond, msg, ...)                                                                    \
@@ -1803,6 +1804,170 @@ static void test_cache_policy() {
 }
 
 
+// ------------------------------ part H: the phase profiler's aggregator ------------------------------
+// What the call sites of ling_model.cu / ling_main.cu feed it, and the line it prints: ms per window and per
+// token per phase, drafts by source, promotions per token, the per-layer hit list.
+static void test_prof_aggregator() {
+    ling::prof::Profiler p;
+    p.begin(7);
+    EXPECT(p.windows() == 0 && p.tokens() == 0, "a fresh request has no windows");
+    // three windows, 1 + 2 + 1 = 4 tokens, as the serve loop counts them
+    p.add_window(1);
+    p.add_window(2);
+    p.add_window(1);
+    EXPECT(p.windows() == 3 && p.tokens() == 4, "windows %llu tokens %llu", (unsigned long long) p.windows(),
+           (unsigned long long) p.tokens());
+    // 30 ms of a single-token step, 60 ms of a two-token window
+    p.add_ns(ling::prof::Ph::Step, 30000000ull);
+    p.add_ns(ling::prof::Ph::StepWin, 60000000ull);
+    p.add_ns(ling::prof::Ph::StepWin, 0ull);   // a phase may be counted with 0 ns and still counted
+    EXPECT(p.count(ling::prof::Ph::Step) == 1 && p.count(ling::prof::Ph::StepWin) == 2, "phase counts");
+    p.add_ns(ling::prof::Ph::LaneCpu, 12000000ull);
+    p.add_gpu_ms(ling::prof::Ph::AttnMla, 2.5);
+    p.add_gpu_ms(ling::prof::Ph::AttnMla, 3.5);
+    EXPECT(p.gpu_ns(ling::prof::Ph::AttnMla) == 6000000ull, "gpu ms add up (%llu ns)",
+           (unsigned long long) p.gpu_ns(ling::prof::Ph::AttnMla));
+    p.add_bytes(ling::prof::Ph::PfStream, 123456789ull);
+    EXPECT(p.bytes(ling::prof::Ph::PfStream) == 123456789ull, "stream bytes");
+    p.add_promo();
+    p.add_promo();
+    EXPECT(p.promos() == 2, "promotions");
+    p.add_draft(false, 2, 1);   // MTP: 2 offered, 1 taken
+    p.add_draft(false, 2, 2);
+    p.add_draft(true, 3, 0);    // lookup: 3 offered, none taken
+    EXPECT(p.offers(false) == 4 && p.taken(false) == 3, "mtp offers %llu taken %llu",
+           (unsigned long long) p.offers(false), (unsigned long long) p.taken(false));
+    EXPECT(p.offers(true) == 3 && p.taken(true) == 0, "lookup offers %llu taken %llu",
+           (unsigned long long) p.offers(true), (unsigned long long) p.taken(true));
+    EXPECT(p.draft_windows() == 3, "three drafting windows");
+    p.add_layer_pick(0, 8, 8);
+    p.add_layer_pick(1, 6, 8);
+    p.add_layer_pick(2, 0, 0);   // (a dense layer of the same model: no routing picks)
+    EXPECT(p.layers_seen() == 3, "three layers reported (got %zu)", p.layers_seen());
+    EXPECT(p.layer_hits(1) == 6 && p.layer_picks(1) == 8, "layer 1 hits");
+
+    const std::string line = p.line();
+    EXPECT(line.rfind("ling prof: req=7 win=3 tok=4 tok/win=1.33", 0) == 0, "the line's head: %s", line.c_str());
+    EXPECT(line.find("win_ms=30.00 tok_ms=22.50") != std::string::npos, "window/token wall: %s", line.c_str());
+    EXPECT(line.find("step=10.00,7.50") != std::string::npos, "a host phase is ms/win,ms/tok: %s", line.c_str());
+    EXPECT(line.find("attn_mla(gpu)=2.00,1.50") != std::string::npos, "a GPU phase is marked: %s", line.c_str());
+    EXPECT(line.find("lane_cpu=4.00,3.00") != std::string::npos, "lane_cpu: %s", line.c_str());
+    EXPECT(line.find("draft: win=3 acc=3 off=7 (mtp 3/4, lookup 0/3)") != std::string::npos, "drafts by source: %s",
+           line.c_str());
+    EXPECT(line.find("promo/tok=0.500") != std::string::npos, "promotions per token: %s", line.c_str());
+    EXPECT(line.find("hits:100,75,-") != std::string::npos, "hits per layer, a dense one as '-': %s", line.c_str());
+    EXPECT(line.find("pf_stream") == std::string::npos, "a phase that never ran is left out: %s", line.c_str());
+
+    // a fresh begin() clears every bucket: the next request starts from zero
+    p.begin(8);
+    EXPECT(p.windows() == 0 && p.count(ling::prof::Ph::Step) == 0 && p.promos() == 0 && p.layers_seen() == 0,
+           "begin() resets");
+    EXPECT(p.line().find("req=8 win=0 tok=0") != std::string::npos, "reset line");
+    std::printf("PASS test_prof_aggregator (buckets, line, drafts by source, per-layer hits)\n");
+}
+
+// ------------------------------ part H: the routing trace, round trip ------------------------------
+static void test_prof_trace_roundtrip() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const long long stamp = (long long) std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path td = fs::temp_directory_path(ec) / ("ling_prof_trace_" + std::to_string(stamp));
+    fs::remove_all(td, ec);
+    fs::create_directories(td, ec);
+    const std::string path = (td / "trace.bin").string();
+
+    constexpr uint32_t NL = 4, ND = 2, NE = 16, NU = 8;
+    const std::vector<int32_t> slots{5, 3, 0, 7};
+    const std::vector<uint32_t> blobs{2350000u, 2400000u, 2450000u, 2730000u};
+    ling::prof::Trace tr;
+    std::string err;
+    EXPECT(tr.open(path, 64u << 20, NL, ND, NE, NU, slots, blobs, &err), "open: %s", err.c_str());
+    EXPECT(tr.on() && tr.record_bytes() == 8 + NL * (2 * NU + 2), "record size %zu", tr.record_bytes());
+
+    // three rows: a prefill position, a decode position, a draft position
+    const uint8_t phases[3] = {ling::prof::kTrPrefill, ling::prof::kTrDecode, ling::prof::kTrDraft};
+    const uint8_t accs[3] = {ling::prof::kAccNa, ling::prof::kAccYes, ling::prof::kAccNo};
+    std::vector<uint16_t> ids((size_t) NL * NU), mask(NL);
+    for (int r = 0; r < 3; ++r) {
+        for (uint32_t l = 0; l < NL; ++l) {
+            for (uint32_t j = 0; j < NU; ++j) ids[(size_t) l * NU + j] = (uint16_t) (r * 100 + l * 10 + j);
+            mask[l] = (uint16_t) ((r == 1) ? 0x00ffu : (l == 0 ? 0x0003u : 0x0000u));
+        }
+        tr.row((uint32_t) (1000 + r), (uint16_t) (9 + r), phases[r], accs[r], ids.data(), mask.data());
+    }
+    // a row with no routing data at all (a fully resident layer, or an MTP step) reads back as 0xffff
+    const uint16_t* none = nullptr;
+    tr.row(2000, 40, ling::prof::kTrDecode, ling::prof::kAccYes, none, none);
+    tr.flush();
+    EXPECT(tr.rows_written() == 4, "rows written %llu", (unsigned long long) tr.rows_written());
+    tr.close();
+
+    ling::prof::TraceReader rd;
+    EXPECT(rd.open(path, &err), "reader open: %s", err.c_str());
+    EXPECT(rd.head().version == ling::prof::Trace::kVersion && rd.head().n_layers == NL && rd.head().n_used == NU &&
+               rd.head().n_dense_lead == ND && rd.head().n_expert == NE,
+           "header fields");
+    EXPECT(rd.head().record_bytes == tr.record_bytes(), "header record size");
+    EXPECT(rd.head().slots == slots, "header slots");
+    EXPECT(rd.head().blob_bytes == blobs, "header blob bytes");
+    ling::prof::TraceRow row;
+    for (int r = 0; r < 3; ++r) {
+        EXPECT(rd.next(row), "row %d", r);
+        EXPECT(row.pos == (uint32_t) (1000 + r) && row.win == (uint16_t) (9 + r) && row.phase == phases[r] &&
+                   row.accepted == accs[r],
+               "row %d fields (pos %u win %u phase %u acc %u)", r, row.pos, row.win, row.phase, row.accepted);
+        bool ids_ok = row.ids.size() == (size_t) NL * NU && row.mask.size() == NL;
+        for (uint32_t l = 0; l < NL && ids_ok; ++l) {
+            for (uint32_t j = 0; j < NU; ++j)
+                if (row.ids[(size_t) l * NU + j] != (uint16_t) (r * 100 + l * 10 + j)) ids_ok = false;
+            if (row.mask[l] != ((r == 1) ? 0x00ffu : (l == 0 ? 0x0003u : 0x0000u))) ids_ok = false;
+        }
+        EXPECT(ids_ok, "row %d expert ids and resident bits", r);
+    }
+    EXPECT(rd.next(row) && row.pos == 2000u, "the fourth row");
+    bool all_ff = true;
+    for (uint16_t v : row.ids) all_ff = all_ff && v == 0xffffu;
+    EXPECT(all_ff && row.mask.size() == NL, "a row without routing reads back as 0xffff");
+    for (uint32_t l = 0; l < NL; ++l) EXPECT(row.mask[l] == 0, "no resident bits in an empty row");
+    EXPECT(!rd.next(row), "the file ends after its records");
+    rd.close();
+
+    // a shorter file than the header promises (a torn write) is refused, not read as garbage
+    const std::string bad = (td / "bad.bin").string();
+    {
+        std::ofstream of(bad, std::ios::binary);
+        of.write("LNGTRC01", 8);
+        const uint32_t zeros[10] = {0};
+        of.write((const char*) zeros, sizeof zeros);
+    }
+    ling::prof::TraceReader rd2;
+    EXPECT(!rd2.open(bad, &err), "a broken header is refused");
+    EXPECT(!err.empty(), "and says why: %s", err.c_str());
+
+    // rotation: a 4 KiB cap keeps the file small, moves the full one to <path>.1 and starts a new header
+    const std::string rot = (td / "rot.bin").string();
+    ling::prof::Trace tr2;
+    EXPECT(tr2.open(rot, 4096, NL, ND, NE, NU, slots, blobs, &err), "rot open: %s", err.c_str());
+    for (int r = 0; r < 200; ++r) {
+        tr2.row((uint32_t) r, 1, ling::prof::kTrDecode, ling::prof::kAccYes, ids.data(), mask.data());
+        if ((r % 16) == 0) tr2.flush();
+    }
+    tr2.close();
+    EXPECT(tr2.rotations() > 0, "the capped file rotated (%u times)", tr2.rotations());
+    EXPECT(fs::exists(rot + ".1"), "the previous file is kept as .1");
+    EXPECT(fs::file_size(rot, ec) < (1u << 20), "the new file holds one cap at most (%llu B)",
+           (unsigned long long) fs::file_size(rot, ec));
+    ling::prof::TraceReader rd3;
+    EXPECT(rd3.open(rot, &err), "the rotated file is still a trace: %s", err.c_str());
+    uint64_t n = 0;
+    while (rd3.next(row)) ++n;
+    EXPECT(n > 0 && n <= 200 && rd3.head().n_layers == NL, "its rows read back (%llu)", (unsigned long long) n);
+
+    fs::remove_all(td, ec);
+    std::printf("PASS test_prof_trace_roundtrip (header, rows, resident bits, rotation, broken header)\n");
+}
+
+
 int main() {
     test_expert_slot_order_regression();
     test_ram_snapshot_restore_decision();
@@ -1826,6 +1991,8 @@ int main() {
     test_onepass_cut_plan();
     test_spec_helpers();
     test_cache_policy();
+    test_prof_aggregator();
+    test_prof_trace_roundtrip();
     if (g_fail != 0) {
         std::fprintf(stderr, "ling_unit_test: %d failure(s)\n", g_fail);
         return 1;
