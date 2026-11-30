@@ -505,6 +505,28 @@ static void test_os_layer() {
         }
         EXPECT(ling::sys::alloc_nohuge(0) == nullptr, "alloc_nohuge(0) is nullptr");
     }
+    {   // the same arena asking for huge pages (--thp): page-aligned, prefaulted, writable, freed; the report answers
+        const size_t bytes = (size_t) 4 << 20;
+        auto* a = (uint8_t*) ling::sys::alloc_arena(bytes, ling::sys::ArenaPages::kHuge);
+        EXPECT(a != nullptr, "alloc_arena(4 MiB, kHuge)");
+        if (a != nullptr) {
+            EXPECT(((uintptr_t) a & 4095u) == 0, "the huge-page arena is page-aligned");
+            ling::sys::prefault_arena(a, bytes, 4);
+            std::memset(a + 7, 0x3c, 1024);
+            EXPECT(a[7] == 0x3c && a[7 + 1023] == 0x3c, "a prefaulted arena takes its bytes");
+            const uint64_t huge = ling::sys::huge_pages_bytes(a, bytes);
+            EXPECT(huge <= (uint64_t) bytes, "huge_pages_bytes stays within the arena (%llu of %zu)",
+                   (unsigned long long) huge, bytes);
+            std::printf("  (THP mode %s: %llu KiB of the 4 MiB test arena in huge pages)\n", ling::sys::thp_mode(),
+                        (unsigned long long) (huge >> 10));
+            ling::sys::free_nohuge(a, bytes);
+        }
+        EXPECT(std::strcmp(ling::sys::thp_mode(), "") != 0, "thp_mode names a mode");
+        auto* b = (uint8_t*) ling::sys::alloc_arena(bytes, ling::sys::ArenaPages::kSmall);
+        EXPECT(b != nullptr, "alloc_arena(4 MiB, kSmall)");
+        if (b != nullptr) ling::sys::free_nohuge(b, bytes);
+        EXPECT(ling::sys::alloc_arena(0, ling::sys::ArenaPages::kHuge) == nullptr, "alloc_arena(0) is nullptr");
+    }
 
     const fs::path p = fs::temp_directory_path() / ("ling_os_test_" + std::to_string(::getpid()) + ".bin");
     constexpr size_t N = 4u << 20;

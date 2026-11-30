@@ -802,6 +802,51 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         }
     }
 
+    // ---- The draft block's expert geometry, before any VRAM is handed out ----
+    // (its expert blob is larger than the trunk's - the block keeps the file's Q4_K where the trunk runs IQ - so
+    //  the fetch stage is sized with it, and a --mtp-ram plan knows what its expert tier would have asked for)
+    size_t mtp_blob = 0, mtp_exp_bytes = 0;
+    bool mtp_experts = false;
+    if (o_.load_mtp && c.n_nextn >= 1 && !mtp_want.empty()) {
+        const maya::TensorInfo& tg = *mtp_want.at(mtp_prefix + "ffn_gate_exps.weight");
+        const maya::TensorInfo& tu = *mtp_want.at(mtp_prefix + "ffn_up_exps.weight");
+        const maya::TensorInfo& td = *mtp_want.at(mtp_prefix + "ffn_down_exps.weight");
+        expect_shape(tg, {E, FE, c.n_expert});
+        expect_shape(tu, {E, FE, c.n_expert});
+        expect_shape(td, {FE, E, c.n_expert});
+        if (!iq::expert_supported((int) tg.type) || !iq::expert_supported((int) tu.type) ||
+            !iq::down_supported((int) td.type))
+            throw std::runtime_error("GGUF: " + mtp_prefix + "expert type not supported");
+        if (tg.type != tu.type) {   // (as the trunk's layers: two passes on the GPU, never the CPU lane)
+            if (FE > E)
+                throw std::runtime_error("GGUF: " + mtp_prefix + "gate and up expert types differ (n_ff > n_embd)");
+            quant_mix += mtp_prefix + std::to_string((int) tu.type) + ";";
+        }
+        Layer& m = mtp_.layer;
+        m.etg = (int) tg.type;
+        m.etu = (int) tu.type;
+        m.etd = (int) td.type;
+        m.eg_ld = iq::row_bytes(m.etg, E);
+        m.eu_ld = iq::row_bytes(m.etu, E);
+        m.ed_ld = iq::row_bytes(m.etd, FE);
+        m.eg_stride = m.eg_ld * (size_t) FE;
+        m.eu_stride = m.eu_ld * (size_t) FE;
+        m.ed_stride = m.ed_ld * (size_t) E;
+        m.gate_file_off = gf.tensor_file_offset(tg);
+        m.up_file_off = gf.tensor_file_offset(tu);
+        m.down_file_off = gf.tensor_file_offset(td);
+        m.gate_file = gf.file_of(tg);
+        m.up_file = gf.file_of(tu);
+        m.down_file = gf.file_of(td);
+        m.tr[0] = 0;
+        m.tr[1] = align256(m.eg_stride);
+        m.tr[2] = align256(m.tr[1] + m.eu_stride);
+        m.blob = align256(m.tr[2] + m.ed_stride);
+        mtp_blob = m.blob;
+        mtp_exp_bytes = m.blob * (size_t) c.n_expert;
+        mtp_experts = true;
+    }
+
     // Allocate trunk decode + window + prefill scratch BEFORE MTP load so trunk plan is 100% invariant to --mtp!
     const size_t reserve_b = o_.reserve_gb > 0.0 ? (size_t) (o_.reserve_gb * (double) (1ULL << 30)) : 0u;
     int P = std::max(1, std::min(o_.prefill_chunk, o_.ctx));
@@ -917,7 +962,9 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         gp.fxs.dst = (unsigned long long*) dev_alloc(gp, (size_t) Wcap * 16 * sizeof(unsigned long long));
         gp.fxs.nf = (unsigned*) dev_alloc(gp, sizeof(unsigned));
         gp.fxs.n_stage = std::max(c.n_used * 2, 16);
-        gp.fxs.stage = (uint8_t*) dev_alloc(gp, (size_t) gp.fxs.n_stage * max_blob_);
+        // (one stage slot per expert blob: the draft block's blob is larger than the trunk's, and a stage slot
+        //  must hold it whole - the slots are laid out at fl.blob's stride, not at the trunk's)
+        gp.fxs.stage = (uint8_t*) dev_alloc(gp, (size_t) gp.fxs.n_stage * std::max(max_blob_, mtp_blob));
         gp.fxs.stats = (unsigned long long*) dev_alloc(gp, 8 * sizeof(unsigned long long));
         CK(cudaMemsetAsync(gp.fxs.stats, 0, 8 * sizeof(unsigned long long), gp.s));
         if (o_.promote_async > 0) {   // (before the expert pool is sized: the pool takes what is left)
@@ -1001,6 +1048,28 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     const size_t kda_per_layer = ((size_t) 3 * (size_t) (c.d_conv - 1) * (size_t) DI +
                                   (size_t) H * (size_t) c.kda_head * (size_t) c.kda_head) *
                                  sizeof(float);
+    // (--mtp-ram: what the draft block still loads into VRAM - every tensor of its block except the three expert
+    //  tensors, plus its one MLA layer of KV - and a 0.25 GiB margin. Its expert tier gets no VRAM then, and the
+    //  difference to the 1.25 GiB headroom is handed to the trunk below.)
+    double mtp_ram_headroom = 1.25 * (double) (1ULL << 30);
+    if (o_.mtp_ram && mtp_experts) {
+        const std::string ge = mtp_prefix + "ffn_gate_exps.weight";
+        const std::string ue = mtp_prefix + "ffn_up_exps.weight";
+        const std::string de = mtp_prefix + "ffn_down_exps.weight";
+        uint64_t mtp_dense = 0;
+        for (const auto& tv : mtp_want) {
+            if (tv.first == ge || tv.first == ue || tv.first == de) continue;
+            mtp_dense += tensor_bytes(*tv.second);
+        }
+        mtp_dense += kv_per_mla;   // (this block's one MLA layer: lat + k_pe, as load_layer_weights allocates them)
+        mtp_ram_headroom = (double) mtp_dense + 0.25 * (double) (1ULL << 30);
+        std::fprintf(stderr,
+                     "ling mtp: --mtp-ram: experts (%.2f GiB) out of VRAM, %.2f GiB of the 1.25 GiB headroom stays "
+                     "for the trunk (dense+KV %.2f GiB, margin 0.25 GiB)\n",
+                     (double) mtp_exp_bytes / (double) (1ULL << 30),
+                     (1.25 * (double) (1ULL << 30) - mtp_ram_headroom) / (double) (1ULL << 30),
+                     (double) mtp_dense / (double) (1ULL << 30));
+    }
     std::vector<size_t> gpu_vram_used((size_t) ngpu, 0);
     size_t total_vram_experts = 0, total_experts = 0;
     double total_kv_b = 0.0;
@@ -1023,7 +1092,11 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                      gp.dev, used_before_gib, eff_free_gib, o_.reserve_gb, o_.ctx, kv_gib);
 
         // Leave 1.25 GiB headroom (includes optional MTP dense+KV ~0.35 GiB on last GPU so MTP never changes trunk plan!)
-        const double headroom = 1.25 * (double) (1ULL << 30);
+        // (--mtp-ram: the draft block keeps only its dense tensors and its KV in VRAM - what the file's tensor
+        //  sizes bound from above, the conversions to Q8_0 only shrink them - plus a small margin. The headroom
+        //  that would have held its expert pool becomes trunk slots on this GPU; an explicit choice, not the
+        //  default, so a plan without the flag stays what it always was.)
+        const double headroom = (o_.mtp_ram && mtp_experts) ? mtp_ram_headroom : 1.25 * (double) (1ULL << 30);
         double budget = o_.expert_vram_gib >= 0.0 ? o_.expert_vram_gib * (double) (1ULL << 30)
                                                   : std::max(0.0, (double) eff_free_b - headroom);
         size_t gpu_moe_bytes = 0;
@@ -1060,6 +1133,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     if (o_.load_mtp && c.n_nextn >= 1 && !mtp_want.empty()) {
         Gpu& glast = gpus_.back();
         set_dev(glast.dev);
+        size_t mtp_free0 = 0, mtp_total0 = 0;   // (--mtp-ram: what the block's dense side really costs, against the plan)
+        if (o_.mtp_ram) CK(cudaMemGetInfo(&mtp_free0, &mtp_total0));
         auto at = [&](const std::string& n) -> const maya::TensorInfo& { return *mtp_want.at(n); };
         auto dev_copy = [&](const maya::TensorInfo& t) -> const uint8_t* {
             void* p = dev_alloc(glast, tensor_bytes(t));
@@ -1086,50 +1161,38 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         mtp_.layer.dev_idx = ngpu - 1;
         mtp_.layer.kda = false;
         load_layer_weights(mtp_.layer, c.n_layers, glast, gf, mtp_want);
-        const maya::TensorInfo& tg = at(mtp_prefix + "ffn_gate_exps.weight");
-        const maya::TensorInfo& tu = at(mtp_prefix + "ffn_up_exps.weight");
-        const maya::TensorInfo& td = at(mtp_prefix + "ffn_down_exps.weight");
-        if (tg.type != tu.type) {   // (as the trunk's layers: two passes on the GPU, never the CPU lane)
-            if (!iq::expert_supported((int) tg.type) || !iq::expert_supported((int) tu.type) || FE > E)
-                throw std::runtime_error("GGUF: " + mtp_prefix + "gate and up expert types differ (not supported)");
-            quant_mix += mtp_prefix + std::to_string((int) tu.type) + ";";
-        }
-        mtp_.layer.etg = (int) tg.type;
-        mtp_.layer.etu = (int) tu.type;
-        mtp_.layer.etd = (int) td.type;
-        mtp_.layer.eg_ld = iq::row_bytes(mtp_.layer.etg, E);
-        mtp_.layer.eu_ld = iq::row_bytes(mtp_.layer.etu, E);
-        mtp_.layer.ed_ld = iq::row_bytes(mtp_.layer.etd, FE);
-        mtp_.layer.eg_stride = mtp_.layer.eg_ld * (size_t) FE;
-        mtp_.layer.eu_stride = mtp_.layer.eu_ld * (size_t) FE;
-        mtp_.layer.ed_stride = mtp_.layer.ed_ld * (size_t) E;
-        mtp_.layer.gate_file_off = gf.tensor_file_offset(tg);
-        mtp_.layer.up_file_off = gf.tensor_file_offset(tu);
-        mtp_.layer.down_file_off = gf.tensor_file_offset(td);
-        mtp_.layer.gate_file = gf.file_of(tg);
-        mtp_.layer.up_file = gf.file_of(tu);
-        mtp_.layer.down_file = gf.file_of(td);
-        mtp_.layer.tr[0] = 0;
-        mtp_.layer.tr[1] = align256(mtp_.layer.eg_stride);
-        mtp_.layer.tr[2] = align256(mtp_.layer.tr[1] + mtp_.layer.eu_stride);
-        mtp_.layer.blob = align256(mtp_.layer.tr[2] + mtp_.layer.ed_stride);
-        max_blob_ = std::max(max_blob_, mtp_.layer.blob);
+        // (the expert geometry - types, strides, tr, blob - is set above, before the scratch and the trunk pool)
         mtp_.emb_buf = (float*) dev_alloc(glast, (size_t) E * 4);
         mtp_.eh_q = (int8_t*) dev_alloc(glast, (size_t) 2 * E);
         mtp_.eh_d = (float*) dev_alloc(glast, (size_t) (2 * E / 32) * 4);
         mtp_.hring = (float*) dev_alloc(glast, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float));
         CK(cudaMemsetAsync(mtp_.hring, 0, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float), glast.s));
         mtp_.h_tmp = (float*) dev_alloc(glast, (size_t) E * sizeof(float));
-        size_t fb = 0, tb = 0;
-        CK(cudaMemGetInfo(&fb, &tb));
-        const size_t eff_fb = fb > reserve_b ? fb - reserve_b : 0u;
-        const double mtp_headroom = 0.75 * (double) (1ULL << 30);
-        const double mtp_budget = std::max(0.0, (double) eff_fb - mtp_headroom);
-        int mnr = std::min(c.n_expert, (int) std::floor(mtp_budget / (double) mtp_.layer.blob));
-        mtp_.layer.n_res = std::max(0, mnr);
-        if (mtp_.layer.n_res > 0) {
-            mtp_.layer.fl.vram = (uint8_t*) dev_alloc(glast, (size_t) mtp_.layer.n_res * mtp_.layer.blob);
-            mtp_.layer.vram_pool_off = 0;
+        if (o_.mtp_ram) {
+            // (--mtp-ram: no expert pool in VRAM at all. The block's experts are packed into the host arena below
+            //  like the trunk's non-resident ones - the CPU lane computes them, or the fetch stage copies them
+            //  from pinned RAM - and the VRAM they would have taken is in this GPU's trunk slots already.)
+            mtp_.layer.n_res = 0;
+            size_t free1 = 0, total1 = 0;
+            CK(cudaMemGetInfo(&free1, &total1));
+            std::fprintf(stderr,
+                         "ling mtp: --mtp-ram: no VRAM expert pool for the block (%d experts, %.2f GiB, packed "
+                         "into the host tier below); its dense side took %.2f GiB, the plan kept %.2f GiB\n",
+                         c.n_expert, (double) mtp_exp_bytes / (double) (1ULL << 30),
+                         (double) (mtp_free0 > free1 ? mtp_free0 - free1 : 0) / (double) (1ULL << 30),
+                         (1.25 * (double) (1ULL << 30) - mtp_ram_headroom) / (double) (1ULL << 30));
+        } else {
+            size_t fb = 0, tb = 0;
+            CK(cudaMemGetInfo(&fb, &tb));
+            const size_t eff_fb = fb > reserve_b ? fb - reserve_b : 0u;
+            const double mtp_headroom = 0.75 * (double) (1ULL << 30);
+            const double mtp_budget = std::max(0.0, (double) eff_fb - mtp_headroom);
+            int mnr = std::min(c.n_expert, (int) std::floor(mtp_budget / (double) mtp_.layer.blob));
+            mtp_.layer.n_res = std::max(0, mnr);
+            if (mtp_.layer.n_res > 0) {
+                mtp_.layer.fl.vram = (uint8_t*) dev_alloc(glast, (size_t) mtp_.layer.n_res * mtp_.layer.blob);
+                mtp_.layer.vram_pool_off = 0;
+            }
         }
         CK(cudaStreamSynchronize(glast.s));
         mtp_loaded_ = true;
@@ -1250,6 +1313,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     // --host-sparse: a layer whose VRAM experts lie outside the pool's tail (the part the prompt's macro-block and a
     // picture may borrow, restored from RAM) keeps only its other experts in RAM, plus one spare slot for an eviction.
     const size_t sparse_tail_keep = (size_t) 1280 << 20;
+    size_t arena_bytes = 0;   // (the host arena as a whole, for the huge-page report after the pinning below)
+    const sys::ArenaPages arena_pages = o_.thp ? sys::ArenaPages::kHuge : sys::ArenaPages::kSmall;
     for (size_t idx : file_order) {
         Layer& l = *tasks[idx].l;
         if (l.n_res == c.n_expert) continue;
@@ -1264,15 +1329,20 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const size_t non_vram = (size_t) (c.n_expert - l.n_res);
         if (planned_ram_bytes + bytes <= ram_budget_bytes) {
             l.host_bytes = bytes;
-            l.host_blobs = (uint8_t*) sys::alloc_nohuge(bytes);
+            l.host_blobs = (uint8_t*) sys::alloc_arena(bytes, arena_pages);
             if (l.host_blobs != nullptr) {
+                // (--thp: every page present while the arena is still private and unpinned - after the pin below
+                //  a 2 MiB page cannot be formed any more, ling_sys.hpp's prefault_arena)
+                if (o_.thp) sys::prefault_arena(l.host_blobs, bytes, o_.cpu_threads);
                 if (cpu_topo_.numa_nodes > 1 && gpus_[(size_t) l.dev_idx].numa_node >= 0) {
                     (void) hy4::Lane::move_to_node(l.host_blobs, bytes, gpus_[(size_t) l.dev_idx].numa_node);
                 }
-                l.host_nohuge = true;
+                l.host_arena = true;
+                l.host_huge = o_.thp;
                 l.ssd_backed = false;
                 planned_ram_bytes += bytes;
                 ram_slots_cnt += non_vram;
+                arena_bytes += bytes;
                 continue;
             }
         }
@@ -1372,8 +1442,12 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     size_t pin_bytes = 0, page_bytes = 0;
     for (size_t idx : file_order) {
         Layer& l = *tasks[idx].l;
+        // (--mtp-ram: the draft block's experts are the one tier that may stay pageable without moving the whole
+        //  engine to the CPU lane - a pageable block runs on the CPU lane by itself (use_lane: !host_pinned), and
+        //  a failed pin of its 1.7 GiB must not take the trunk's pinned fetch away)
+        const bool mtp_tier = o_.mtp_ram && mtp_loaded_ && &l == &mtp_.layer;
         if (l.host_blobs == nullptr) {
-            if (l.n_res < c.n_expert) any_host_unpinned_ = true;
+            if (l.n_res < c.n_expert && !mtp_tier) any_host_unpinned_ = true;
             continue;
         }
         // (a layer whose gate and up are of different types is pinned whatever the mode and the budget: its experts
@@ -1388,12 +1462,22 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             } else {
                 cudaGetLastError();
                 pin_budget = 0.0;
-                any_host_unpinned_ = true;
+                if (!mtp_tier) any_host_unpinned_ = true;
                 page_bytes += l.host_bytes;
             }
         } else {
-            any_host_unpinned_ = true;
+            if (!mtp_tier) any_host_unpinned_ = true;
             page_bytes += l.host_bytes;
+        }
+    }
+
+    // (--thp: what the arena's huge pages hold now - khugepaged and the fault path do the forming, the pack and
+    //  the pin above only see the result; a run reports it, the measurement decides whether it was worth it)
+    size_t arena_huge_bytes = 0;
+    if (o_.thp && arena_bytes > 0) {
+        for (const auto& t : tasks) {
+            if (t.l->host_blobs != nullptr && t.l->host_huge)
+                arena_huge_bytes += (size_t) sys::huge_pages_bytes(t.l->host_blobs, t.l->host_bytes);
         }
     }
 
@@ -1640,6 +1724,24 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     std::fprintf(stderr, "ling ram: planned=%.2f GiB (pinned=%.2f pageable=%.2f) rss=%.2f GiB ssd=%.2f GiB\n",
                  total_ram_gb_, (double) pin_bytes / (double) (1ULL << 30), (double) page_bytes / (double) (1ULL << 30),
                  (double) rss_now / (double) (1ULL << 30), total_ssd_gb_);
+    if (o_.thp && arena_bytes > 0) {
+        std::fprintf(stderr, "ling ram: THP %s: %.2f of %.2f GiB of the expert arena in huge pages (%s)\n",
+                     sys::thp_mode(), (double) arena_huge_bytes / (double) (1ULL << 30),
+                     (double) arena_bytes / (double) (1ULL << 30),
+                     arena_huge_bytes == 0 ? "none formed: the kernel's THP mode, the alignment or the pin refused them"
+                                           : "formed at fault time or by khugepaged before the pin");
+    }
+    if (o_.mtp_ram && mtp_experts) {
+        const char* where = mtp_.layer.host_blobs != nullptr ? "host RAM" : (mtp_.layer.ssd_backed ? "the SSD" : "nowhere");
+        std::fprintf(stderr,
+                     "ling mtp: --mtp-ram: %d experts (%.2f GiB) in %s, none in VRAM; trunk slots %zu/%zu%s\n",
+                     c.n_expert, (double) mtp_exp_bytes / (double) (1ULL << 30), where, total_vram_experts,
+                     total_experts,
+                     mtp_.layer.ssd_backed ? " - the block's tier did not fit the RAM budget (--ram-cap-gib, "
+                                             "--pin-ram-gib), and a block read from the SSD drafts slowly" : "");
+    } else if (o_.mtp_ram) {
+        std::fprintf(stderr, "ling mtp: --mtp-ram without a draft block in the file: ignored\n");
+    }
 
     char buf[512];
     std::snprintf(buf, sizeof buf,
@@ -1689,7 +1791,7 @@ Model::~Model() {
             set_dev(gpus_[(size_t) l.dev_idx].dev);
             cudaHostUnregister(l.host_blobs);
         }
-        if (l.host_nohuge) {
+        if (l.host_arena) {
             sys::free_nohuge(l.host_blobs, l.host_bytes);
         } else if (l.host_pinned && !l.host_registered) {
             cudaFreeHost(l.host_blobs);

@@ -102,6 +102,8 @@ struct Options {
                                      // tokens; also under --repeatable (bit-identical: only where an expert is read
                                      // from changes). 0: off (the single-slot promotion as before)
     bool load_mtp = false;           // also load blk.<n_layers> MTP block
+    bool mtp_ram = false;            // --mtp-ram: the MTP block's experts in host RAM, their VRAM for the trunk slots
+    bool thp = false;                // --thp: the host expert arena in transparent huge pages (MADV_HUGEPAGE)
     bool repeatable = false;         // --repeatable only: same answers for 1 or N GPUs and any VRAM/CPU expert split (Q8_K lane parity, no fused cross-layer norm); a normal run can differ in the last digit between 1 and N GPUs
     bool lane_parity = false;        // CPU = GPU Q8_K per-256 rounding & exact warp-lane reduction
     int lookahead = -1;              // -1: auto (measure & keep if faster), 0: off, 1: on
@@ -297,7 +299,8 @@ private:
         size_t host_bytes = 0;
         bool host_pinned = false;
         bool host_registered = false;
-        bool host_nohuge = false;
+        bool host_arena = false;   // (allocated by ling_sys.hpp's arena: munmap, not cudaFreeHost)
+        bool host_huge = false;    // (that arena asked for transparent huge pages: --thp)
         int n_res = 0;
         size_t vram_pool_off = 0;
         hy4::k::FetchLayer fl;

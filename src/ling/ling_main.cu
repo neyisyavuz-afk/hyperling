@@ -1588,7 +1588,7 @@ static void print_usage(FILE* f) {
                  "maya-ling --gguf MODEL.gguf [--prompt-ids ids.txt | --prompt text [--tokenize-bin PATH]] [--serve]\n"
                  "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]]\n"
                  "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8]\n"
-                 "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm] [--promote-async N]\n"
+                 "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm] [--promote-async N] [--mtp-ram] [--thp]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop] [--sampling host|gpu]\n"
                  "          [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
@@ -1641,6 +1641,8 @@ int main(int argc, char** argv) {
         else if (a == "--ep") opt.ep_prefill = true;
         else if (a == "--expert-vram-gib") opt.expert_vram_gib = std::atof(val("--expert-vram-gib").c_str());
         else if (a == "--pin-ram-gib") opt.pin_ram_gib = std::atof(val("--pin-ram-gib").c_str());
+        else if (a == "--mtp-ram") opt.mtp_ram = true;
+        else if (a == "--thp") opt.thp = true;
         else if (a == "--gpus" || a == "--device") opt.gpus = parse_ints(val(a.c_str()));
         else if (a == "--offload") {
             const std::string m = val("--offload");

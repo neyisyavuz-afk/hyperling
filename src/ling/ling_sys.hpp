@@ -37,22 +37,34 @@
 
 namespace ling::sys {
 
-// ---- MADV_NOHUGEPAGE anonymous arena (never uses transparent huge pages) ----
-// (Windows: VirtualAlloc's committed pages, as maya-ds4's RAM copies - page-aligned, the alignment
-//  cudaHostRegister pins whole pages of; Windows gives a process large pages only when asked)
-inline void* alloc_nohuge(size_t bytes) {
+// ---- The host expert arena: anonymous, page-aligned, out of the huge pages unless they are asked for ----
+// (cudaHostRegister pins whole pages of it, so the alignment matters. The default keeps it out of transparent
+//  huge pages - every expert is one 2.6-3.3 MB blob read in its own rows, and a page that holds several experts
+//  would make one expert's read wait for another's page. --thp asks for huge pages instead: fewer page-table
+//  entries to walk on the CPU lane and a pin that covers 2 MiB at a time. An arena can only be collapsed while
+//  it is private and unpinned, so prefault_arena() touches it before it is packed and pinned.)
+enum class ArenaPages { kSmall, kHuge };
+
+inline void* alloc_arena(size_t bytes, ArenaPages pages) {
     if (bytes == 0) return nullptr;
 #if defined(_WIN32)
+    (void) pages;   // (VirtualAlloc's committed pages, as maya-ds4's RAM copies - large pages need a privilege
+                    //  the engine does not ask for)
     return maya::ds4::os::anon_alloc(bytes, -1, 1, false);
 #else
     void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return nullptr;
-#if defined(MADV_NOHUGEPAGE)
-    ::madvise(p, bytes, MADV_NOHUGEPAGE);
+#if defined(MADV_HUGEPAGE)
+    ::madvise(p, bytes, pages == ArenaPages::kHuge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+#elif defined(MADV_NOHUGEPAGE)
+    if (pages == ArenaPages::kSmall) ::madvise(p, bytes, MADV_NOHUGEPAGE);
 #endif
     return p;
 #endif
 }
+
+// (the arena as it always was: MADV_NOHUGEPAGE)
+inline void* alloc_nohuge(size_t bytes) { return alloc_arena(bytes, ArenaPages::kSmall); }
 
 inline void free_nohuge(void* p, size_t bytes) {
     if (p == nullptr || bytes == 0) return;
@@ -60,6 +72,84 @@ inline void free_nohuge(void* p, size_t bytes) {
     maya::ds4::os::anon_free(p, bytes);
 #else
     ::munmap(p, bytes);
+#endif
+}
+
+// ---- Make every page of a fresh arena present while it is still private and unpinned ----
+// (a 2 MiB page can only be formed out of present pages nobody else holds: khugepaged's collapse and the fault
+//  path's large anonymous folios both stop at a pin, so the arena is touched once before cudaHostRegister sees
+//  it. The touch writes the zero the page already holds - the pack's own bytes come after it. threads <= 1: one.)
+inline void prefault_arena(void* p, size_t bytes, int threads) {
+    if (p == nullptr || bytes == 0) return;
+#if defined(_WIN32)
+    const size_t ps = 4096;
+#else
+    const long psv = ::sysconf(_SC_PAGESIZE);
+    const size_t ps = psv > 0 ? (size_t) psv : 4096u;
+#endif
+    auto* b = (uint8_t*) p;
+    const int nt = std::max(1, std::min(threads, 32));
+    if (nt == 1) {
+        for (size_t off = 0; off < bytes; off += ps) ((volatile uint8_t*) b)[off] = 0;
+        return;
+    }
+    const size_t chunk = (bytes / (size_t) nt + ps - 1) / ps * ps;   // (page-aligned per thread)
+    std::vector<std::thread> th;
+    th.reserve((size_t) nt);
+    for (int i = 0; i < nt; ++i) {
+        const size_t o0 = (size_t) i * chunk;
+        const size_t o1 = std::min(bytes, o0 + chunk);
+        if (o0 >= o1) break;
+        th.emplace_back([b, o0, o1, ps] {
+            for (size_t off = o0; off < o1; off += ps) ((volatile uint8_t*) b)[off] = 0;
+        });
+    }
+    for (auto& t : th) t.join();
+}
+
+// ---- The kernel's transparent-hugepage mode: "always" | "madvise" | "never" ("unknown": it cannot be read) ----
+inline const char* thp_mode() {
+#if defined(__linux__)
+    std::ifstream f("/sys/kernel/mm/transparent_hugepage/enabled");
+    std::string line;
+    if (std::getline(f, line)) {
+        if (line.find("[always]") != std::string::npos) return "always";
+        if (line.find("[madvise]") != std::string::npos) return "madvise";
+        if (line.find("[never]") != std::string::npos) return "never";
+    }
+    return "unknown";
+#else
+    return "n/a";
+#endif
+}
+
+// ---- The huge-page bytes of the mappings that hold [p, p+bytes) (Linux smaps' AnonHugePages; 0 elsewhere) ----
+inline uint64_t huge_pages_bytes(const void* p, size_t bytes) {
+#if defined(__linux__)
+    if (p == nullptr || bytes == 0) return 0;
+    std::ifstream f("/proc/self/smaps");
+    if (!f) return 0;
+    const uintptr_t lo = (uintptr_t) p;
+    const uintptr_t hi = lo + (uintptr_t) bytes;
+    uint64_t sum = 0;
+    bool inside = false;
+    std::string line;
+    while (std::getline(f, line)) {
+        unsigned long s = 0, e = 0;
+        if (line.size() > 2 && std::sscanf(line.c_str(), "%lx-%lx", &s, &e) == 2 && line.find(' ') != std::string::npos &&
+            e > s) {
+            inside = (uintptr_t) s < hi && (uintptr_t) e > lo;   // (a mapping's header line)
+            continue;
+        }
+        if (!inside) continue;
+        if (line.compare(0, 14, "AnonHugePages:") != 0) continue;
+        sum += (uint64_t) std::strtoull(line.c_str() + 14, nullptr, 10) << 10;
+    }
+    return sum;
+#else
+    (void) p;
+    (void) bytes;
+    return 0;
 #endif
 }
 

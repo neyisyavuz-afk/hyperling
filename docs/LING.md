@@ -80,6 +80,25 @@ Nothing here is a fixed number for one machine: the setup reads the PC, and the 
 - **The cache format**: FP16 rows by default. `--kv q8` in the config's arguments halves the cache (8-bit rows); the
   engine has no measured choice between the two yet.
 
+### The host tier's pages, and the draft block's experts
+
+Two flags are off by default and change only where the model's bytes sit:
+
+- `--thp`: the RAM expert arena asks the kernel for transparent huge pages (`madvise(MADV_HUGEPAGE)`; without the
+  flag it asks for `MADV_NOHUGEPAGE`) and is faulted in once before it is pinned - after a pin a 2 MiB page can no
+  longer be formed. The start line reports what came of it (`ling ram: THP madvise: 31.42 of 37.05 GiB of the
+  expert arena in huge pages`); with the kernel's THP mode `never` nothing changes. The bytes are the same; the
+  CPU lane's and a pinned fetch's page-table walk gets shorter.
+- `--mtp-ram`: the draft block's experts stay out of VRAM. They are packed into the host arena like the trunk's
+  non-resident experts (the CPU lane computes them; with a pinned arena the fetch stage copies them from RAM), and
+  the VRAM their pool would have taken goes to the trunk layers' slots in the plan. It costs draft speed, never
+  answer quality - a draft is verified before it is accepted - and it needs room in the RAM tier (1.7 GB for
+  Maya-L). `ling mtp: --mtp-ram: ...` and `ling mtp: experts in host RAM ...` say how much of the headroom the
+  plan kept and what the block's dense side really took.
+
+Without either flag a plan is what it was, `--mtp` loaded or not: the trunk's KV and its VRAM slots stay
+independent of the draft block (`tools/ling_fit.py`'s invariant).
+
 ## 5. Defaults, template, thinking, tools
 
 - **Sampling**: the model's own `generation_config.json` - temperature 1.0, top-p 0.95, top-k 20; no min-p and no
