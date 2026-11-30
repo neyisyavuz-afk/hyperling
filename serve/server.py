@@ -1330,6 +1330,13 @@ class StrataEngine:
             return True
         return False
 
+    def issues_url(self) -> str:
+        """Where to report an engine fault: maya-ling's own changes are HyperLing's (this fork), the rest Maya's."""
+        exe = str((getattr(self, "spawn", None) or ("",))[0])
+        if (getattr(self, "info", None) or {}).get("engine_kind") == "ling" or Path(exe).stem.lower() == "maya-ling":
+            return "github.com/neyisyavuz-afk/hyperling/issues"
+        return "github.com/mw00/project-maya/issues"
+
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), a GPU's fault it
         caught after a request (exit 3), a signal from outside, an abort (a failed check, its log line), else RAM."""
@@ -1341,15 +1348,16 @@ class StrataEngine:
                 tail = f.read().decode("utf-8", "replace")
         except (OSError, TypeError):
             pass
+        issues = self.issues_url()
         for line in reversed(tail.splitlines()):
             if "issue #29" in line:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
-                        "line: " + line.strip() + " - please report it at github.com/mw00/project-maya/issues.")
+                        "line: " + line.strip() + f" - please report it at {issues}.")
             if "a GPU's state is unknown" in line:
                 return ("The engine stopped itself because a GPU took a fault inside a kernel (an illegal address or "
                         "the like), after which that GPU's state is lost; a fresh engine starts with the next request. "
                         "Its log line: " + line.strip() + " - the lines above it name the GPU and the error; please "
-                        "report it at github.com/mw00/project-maya/issues.")
+                        f"report it at {issues}.")
         rc = getattr(getattr(self, "proc", None), "returncode", None)
         if rc in (-2, -15):   # (#539: read as a lack of RAM)
             return ("A signal from outside ended it (SIGINT or SIGTERM: Ctrl+C, kill, a service manager), not a lack "
@@ -1360,7 +1368,7 @@ class StrataEngine:
             return ("The engine aborted (SIGABRT): a check inside it or inside a library it calls (the GPU's runtime) "
                     "failed - not a lack of RAM; a fresh engine starts with the next request. "
                     + (f"Its log line: {hit[:600]} - please" if hit else "The lines above in its log name it; please")
-                    + " report it at github.com/mw00/project-maya/issues.")
+                    + f" report it at {issues}.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")

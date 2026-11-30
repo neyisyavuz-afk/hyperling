@@ -3342,6 +3342,16 @@ class EngineEndTests(unittest.TestCase):
         self.assertIn("the engine ends (exit 3)", n)
         self.assertNotIn("RAM", n)
 
+    def test_a_ling_engine_fault_is_reported_to_hyperling(self):
+        e = StrataEngine.__new__(StrataEngine)
+        e.info = {"engine_kind": "ling"}
+        self.assertIn("hyperling/issues", e.issues_url())
+        e.info, e.spawn = {}, ("/opt/maya/build/maya-ling", [], None, None, None)
+        self.assertIn("hyperling/issues", e.issues_url())
+        e.info, e.spawn = {"engine_kind": "ds4"}, ("/opt/maya/build/maya-ds4", [], None, None, None)
+        self.assertIn("mw00/project-maya/issues", e.issues_url())
+        self.assertIn("mw00/project-maya/issues", self.note("watchdog: no progress (issue #29)\n"))
+
     def test_an_abort_names_its_failed_check_not_ram(self):
         # #1007: a libstdc++ bounds check failed (SIGABRT, exit -6) and the note said RAM
         line = ("/usr/include/c++/16.1.1/bits/stl_vector.h:1253: std::vector<_Tp, _Alloc>::reference std::vector<_Tp, "
