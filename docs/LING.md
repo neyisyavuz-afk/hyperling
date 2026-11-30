@@ -151,8 +151,13 @@ takes over - instead of hanging the card; the card's own bound is `LING_LANE_SPI
 forces the spin kernel, `=stream` insists on the stream wait. `STAT`'s `lane_win=` counts the windows that ran this
 way, `lane_srv=` the doorbells answered, `lane_to=` the ones given up on, and `lane_wait=` names the wait.
 
-The flag needs one card, `--no-graph` off, and neither `--lane-parity`/`--repeatable` nor `--host-sparse`; it says
-which of those it met and keeps the plain path otherwise. Quality is untouched: the same kernels read the same bytes
+The flag needs one card, `--no-graph` off, and neither `--lane-parity` nor `--repeatable`; it says which of those it
+met and keeps the plain path otherwise. It works with `--host-sparse` and `--lane-mixed` (whose mixed gate/up layers
+get a doorbell like the others): a host-sparse layer's RAM slots move only between windows, and the one copy that
+writes a RAM slot the lane may read next - a promotion's victim being saved from VRAM - is ordered before the next
+window's doorbells. By default the card's stream waits for the copies of the previous window's promotions ahead of the
+launch (`LING_LANE_PROMO_WAIT=host` makes the host wait instead, as before); the lane checks the victim's copy itself
+before it reads it, and `STAT`'s `lane_svw=` counts the times it found one still running (0 in a healthy run). Quality is untouched: the same kernels read the same bytes
 in the same order, and the lane's rows enter the sum where they entered it before.
 
 ## 5. Defaults, template, thinking, tools

@@ -1386,7 +1386,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         "vram_used=%zu vram_slots=%zu ram_used=%zu ram_slots=%zu ssd_slots=%zu "
                         "vram_gb=%.2f ram_gb=%.2f ssd_gb=%.2f kv_gb=%.3f "
                         "draft_rounds=%llu draft_acc=%llu draft_off=%llu draft_ms=%.1f verify_ms=%.1f "
-                        "vision_room=%s graphs=%llu launches=%llu lane_win=%llu lane_srv=%llu lane_to=%llu lane_wait=%s",
+                        "vision_room=%s graphs=%llu launches=%llu lane_win=%llu lane_srv=%llu lane_to=%llu lane_wait=%s lane_svw=%llu",
                         dms > 0.0 ? 1000.0 * (double) produced / dms : 0.0,
                         produced > 0 ? dms / (double) produced : 0.0,
                         dp > 0 ? (double) dh / (double) dp : 1.0,
@@ -1396,7 +1396,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         d_rounds, d_acc, d_off, draft_ms_tot, verify_ms_tot,
                         model.vision_room(), st.graph_captures, st.launches_per_tok, st.lane_graph_windows,
                         st.lane_graph_served, st.lane_graph_timeouts,
-                        st.lane_graph_stream_waits != 0 ? "stream" : "spin");
+                        st.lane_graph_stream_waits != 0 ? "stream" : "spin", st.lane_graph_save_waits);
             if (model.opts().sparse_fetch_given) {
                 // (--sparse-fetch, part Y: the host-sparse layers' misses a token fetched by the GPU / computed by the
                 //  lane (experts, a layer and window each), the lane's rate and the sampled fetch copies' rate)

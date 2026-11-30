@@ -8,8 +8,11 @@
 // GPU's bounded wait end with rows = 0 instead of hanging, and the timeout path is taken when nothing releases it).
 #include "ling_lane_graph.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -387,6 +390,207 @@ void test_abort_drain_m1() {
     check(!done && ms >= 25 && ms < 2000, "the drain is bounded");
 }
 
+// ---------------------------------------------------------------- X: lane_layer and --lane-mixed
+// The one rule "this layer goes over the CPU lane": a mixed gate/up layer only where the lane has its format
+// (--lane-mixed) and never under --lane-parity; all-resident layers never; with a lane mode (cpu/mix) or unpinned RAM.
+void test_lane_layer_x() {
+    using ling::laneg::lane_layer_rule;
+    using ling::laneg::lane_ok_rule;
+    check(lane_ok_rule(false, false, false) && lane_ok_rule(false, false, true), "one gate/up type: the lane's format");
+    check(!lane_ok_rule(true, false, false), "a mixed layer without --lane-mixed: no lane (GPU fetch)");
+    check(lane_ok_rule(true, true, false), "a mixed layer with --lane-mixed: a lane layer (part N)");
+    check(!lane_ok_rule(true, true, true), "--lane-parity: no mixed lane");
+    // the F2 configuration: offload cpu (host-sparse forces it), pinned RAM
+    check(lane_layer_rule(false, lane_ok_rule(true, true, false), true, false, true),
+          "--lane-mixed in F2: layers 8-11 get a doorbell");
+    check(!lane_layer_rule(false, lane_ok_rule(true, false, false), true, false, true),
+          "without --lane-mixed they stay on the GPU fetch (no doorbell)");
+    check(!lane_layer_rule(true, true, true, false, true), "an all-resident layer has no lane");
+    check(lane_layer_rule(false, true, false, true, true), "kMix: lane");
+    check(!lane_layer_rule(false, true, false, false, true), "kGpu with pinned RAM: no lane");
+    check(lane_layer_rule(false, true, false, false, false), "kGpu with pageable RAM: lane");
+}
+
+// ---------------------------------------------------------------- X: --host-sparse, a victim saved across windows
+// One host-sparse layer, modelled as the engine moves it: VRAM slots, RAM slots (`hslot`, `hfree`, one spare), the
+// copy stream s_copy as a FIFO thread (each op slow), a "card" thread that runs the window (an optional stream wait
+// on the copies' event, then the layer's publish and the wait for the ack), and the test's thread as the lane.
+//
+// Window 0's end promotes expert 3 into VRAM slot 0, whose expert 0 has no RAM copy: s_copy saves slot 0 into the
+// spare RAM slot (D2H), then loads expert 3 over it (H2D).  Window 1 is posted while that is still running, and its
+// routing sends expert 0 - now a miss - to the lane, which reads it from the RAM slot the save is writing.
+//   stream wait on  (PromoWait::kStream): the card publishes only after the copies - the lane reads the saved bytes,
+//                                         its guard never waits.
+//   stream wait off, guard on:            the card publishes early; the lane's own guard waits for the copy.
+//   both off:                             the lane reads the slot before its save (the hazard part M stayed off for).
+// Then the RAM slot freed at window 1's start (expert 3's, which the H2D may still be reading) is the next victim
+// save's target at window 1's end: the FIFO keeps the read before the overwrite.
+struct CopyFifo {
+    struct Op {
+        uint8_t* dst;
+        const uint8_t* src;
+        size_t n;
+        std::atomic<bool>* done;   // (set after this op: the event recorded behind it)
+    };
+    std::vector<Op> q;
+    std::mutex m;
+    std::condition_variable cv;
+    bool stop = false;
+    int delay_ms = 0;
+    std::thread th;
+    void start() {
+        th = std::thread([this] {
+            for (;;) {
+                Op op{};
+                {
+                    std::unique_lock<std::mutex> lk(m);
+                    cv.wait(lk, [&] { return stop || !q.empty(); });
+                    if (q.empty()) return;
+                    op = q.front();
+                    q.erase(q.begin());
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+                std::memcpy(op.dst, op.src, op.n);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (op.done != nullptr) op.done->store(true);
+            }
+        });
+    }
+    void push(Op op) {
+        std::lock_guard<std::mutex> lk(m);
+        q.push_back(op);
+        cv.notify_one();
+    }
+    void finish() {
+        {
+            std::lock_guard<std::mutex> lk(m);
+            stop = true;
+            cv.notify_one();
+        }
+        th.join();
+    }
+};
+
+void test_sparse_save_x() {
+    const int NE = 8, NRES = 3;
+    const size_t B = 512;
+    const int HCAP = NE - NRES + 1;   // (the layer's host_cap: one spare RAM slot)
+    auto pat = [](int e) { return (uint8_t) (0x10 + e); };
+    for (int variant = 0; variant < 3; ++variant) {   // 0: stream wait + guard, 1: guard only, 2: neither
+        const bool stream_wait = variant == 0, guard_on = variant != 2;
+        std::vector<std::vector<uint8_t>> vram((size_t) NRES, std::vector<uint8_t>(B));
+        std::vector<std::vector<uint8_t>> host((size_t) HCAP, std::vector<uint8_t>(B, 0xEE));   // (0xEE: never written)
+        std::vector<int> vslot((size_t) NE, -1), hslot((size_t) NE, -1), hfree;
+        for (int e = 0; e < NRES; ++e) {
+            vslot[(size_t) e] = e;
+            std::fill(vram[(size_t) e].begin(), vram[(size_t) e].end(), pat(e));
+        }
+        for (int e = NRES; e < NE; ++e) {
+            hslot[(size_t) e] = e - NRES;
+            std::fill(host[(size_t) (e - NRES)].begin(), host[(size_t) (e - NRES)].end(), pat(e));
+        }
+        hfree.push_back(HCAP - 1);
+        CopyFifo cp;
+        cp.delay_ms = 40;
+        cp.start();
+        std::atomic<bool> ev_promo{false};
+        struct Pending { int e = -1, v = -1, sl = -1, a = -1; } pend;
+        // sparse_swap + the promotion's bookkeeping (lg_issue_promos at a window's end)
+        auto issue = [&](int best, int victim, int sl) {
+            ev_promo = false;
+            const int a = hslot[(size_t) best];
+            vslot[(size_t) victim] = -1;   // (the victim's slot = -1 on s, before s_copy overwrites it)
+            if (hslot[(size_t) victim] < 0) {
+                const int b = hfree.back();
+                hfree.pop_back();
+                cp.push({host[(size_t) b].data(), vram[(size_t) sl].data(), B, nullptr});   // the save, D2H
+                hslot[(size_t) victim] = b;
+            }
+            cp.push({vram[(size_t) sl].data(), host[(size_t) a].data(), B, &ev_promo});     // the load, H2D
+            pend = Pending{best, victim, sl, a};
+        };
+        ling::laneg::SaveGuard guard;
+        // lg_complete_promo at the next window's start (the host's half; the card's half is the stream wait)
+        auto complete = [&] {
+            guard.clear();
+            if (pend.e < 0) return;
+            if (guard_on) guard.arm(pend.v);
+            vslot[(size_t) pend.e] = pend.sl;
+            const int a = hslot[(size_t) pend.e];   // sparse_release
+            hslot[(size_t) pend.e] = -1;
+            hfree.push_back(a);
+            pend = Pending{};
+        };
+        // one window: the card's publish (behind the optional stream wait) and the lane's serve of the routed misses
+        unsigned long long waits = 0;
+        bool read_ok = true;
+        auto window = [&](const std::vector<int>& routed) {
+            Doorbell db{};
+            std::vector<Slot> lane;
+            lane.emplace_back(&db);
+            std::atomic<bool> card_done{false};
+            std::thread card([&] {
+                if (stream_wait)
+                    while (!ev_promo.load()) std::this_thread::yield();   // (cudaStreamWaitEvent ahead of the launch)
+                uint32_t ctr = 0;
+                Slot pub(&db);
+                pub.publish(ctr);
+                Card c{&db, ctr};
+                (void) c.wait(ling::laneg::kAcked, 3000);
+                card_done = true;
+            });
+            Deadline dl(5000);
+            while (!card_done && !dl.expired()) {
+                ling::laneg::serve_pending(lane, [&](size_t, uint32_t) -> int {
+                    int rows = 0;
+                    for (int e : routed) {
+                        if (vslot[(size_t) e] >= 0) continue;   // (the card's table: resident, not the lane's)
+                        if (guard.covers(e) &&
+                            guard.settle([&] { return ev_promo.load(); },
+                                         [&] { while (!ev_promo.load()) std::this_thread::yield(); }))
+                            ++waits;
+                        const int hs = hslot[(size_t) e];
+                        const uint8_t* p = hs >= 0 ? host[(size_t) hs].data() : nullptr;
+                        bool ok = p != nullptr;
+                        for (size_t i = 0; ok && i < B; ++i) ok = p[i] == pat(e);
+                        read_ok = read_ok && ok;
+                        ++rows;
+                    }
+                    return rows;
+                });
+                ling::laneg::pause_spin(nullptr);
+            }
+            card.join();
+        };
+        // window 0 ran; its end promotes 3 into slot 0 (victim 0, no RAM copy: saved into the spare slot)
+        issue(3, 0, 0);
+        const int freed_a = hslot[3];
+        // window 1 is posted while the save is in flight; expert 0 is routed to the lane
+        complete();
+        window({0, 5});
+        // window 1's end: the next promotion's victim (1) is saved into the RAM slot just freed (expert 3's)
+        issue(4, 1, 1);
+        const bool reuse = hslot[1] == freed_a;
+        complete();
+        window({1});
+        while (!ev_promo.load()) std::this_thread::yield();
+        cp.finish();
+        bool vram_ok = true;
+        for (size_t i = 0; i < B; ++i) vram_ok = vram_ok && vram[0][i] == pat(3) && vram[1][i] == pat(4);
+        if (variant == 0) {
+            check(read_ok, "stream wait: the lane reads the victim's saved bytes");
+            check(waits == 0, "stream wait: the lane's guard never has to wait (lane_svw=0)");
+        } else if (variant == 1) {
+            check(read_ok, "guard only: the lane still reads the saved bytes");
+            check(waits >= 1, "guard only: the guard caught the early publish");
+        } else {
+            check(!read_ok, "neither: the lane reads the slot before its save (the hazard, shown)");
+        }
+        check(reuse, "the freed RAM slot is the next victim's save target");
+        check(vram_ok, "the FIFO keeps the H2D's read of a freed slot before its next save");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -398,10 +602,12 @@ int main() {
     test_promo_kgpu_m0();
     test_capture_sig_m2();
     test_abort_drain_m1();
+    test_lane_layer_x();
+    test_sparse_save_x();
     if (g_fail != 0) {
         std::fprintf(stderr, "ling_lane_graph_test: %d check(s) failed\n", g_fail);
         return 1;
     }
-    std::printf("ling_lane_graph_test: all checks passed (sequence, overflow, abort, window, pause, M0 k_gpu, M2 capture sig, M1 drain)\n");
+    std::printf("ling_lane_graph_test: all checks passed (sequence, overflow, abort, window, pause, M0 k_gpu, M2 capture sig, M1 drain, X lane layer, X sparse save)\n");
     return 0;
 }

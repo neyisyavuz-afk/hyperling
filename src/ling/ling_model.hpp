@@ -189,6 +189,7 @@ struct TierStats {
     // window), and the rates measured: the lane's bytes over its time, the sampled fetch copies' bytes over theirs
     unsigned long long sf_fetch = 0, sf_lane = 0;
     double sf_lane_bytes = 0.0, sf_lane_ms = 0.0, sf_fetch_bytes = 0.0, sf_fetch_ms = 0.0;
+    unsigned long long lane_graph_save_waits = 0;   // (part X) the lane waited for a victim's RAM save (should be 0)
 };
 
 class Model {
@@ -391,6 +392,7 @@ private:
         int promo_pending_v = -1;
         int promo_pending_sl = -1;
         int promo_pending_hs = -1;           // (host_sparse) the promoted expert's host slot, freed when the copy is done
+        laneg::SaveGuard lg_save;            // (--lane-graph + host_sparse) the victim whose RAM save may be in flight
         promo::Pending apromo;               // (--promote-async) the promotion in flight, switched in between tokens
         cudaEvent_t ev_promo = nullptr;
         // host_sparse: host_blobs holds host_cap slots; hslot[e] = the slot of expert e (-1: in VRAM only)
@@ -636,6 +638,10 @@ private:
     int lg_rows_ = 1;                                  // the window's rows (1..4) the lane serves
     unsigned long long lg_wait_ns_ = 0, lg_host_ms_ = 0;   // the card's wait bound and the host's window bound
     unsigned long long lg_windows_ = 0, lg_served_ = 0, lg_timeouts_ = 0, lg_recaptures_ = 0;
+    // part X: how a window's start completes the promotions (LING_LANE_PROMO_WAIT), and how often the lane found a
+    // victim's RAM save still running when it came to read it (a protocol check: 0 with the stream wait)
+    laneg::PromoWait lg_promo_wait_ = laneg::PromoWait::kStream;
+    unsigned long long lg_save_waits_ = 0;
     // what the lane kept of a layer for the window's promotions (the decision inputs, in layer order)
     struct LgStore {
         bool valid = false;
@@ -766,7 +772,7 @@ private:
     void promo_async_switch(bool wait);   // between tokens: switch in the finished copies (wait: all of them)
     // (a layer's experts that are not in VRAM run on the CPU lane: one format for gate and up, or --lane-mixed with one
     //  for each; the parity path compares one type with the GPU's rows, so a mixed layer stays on the GPU fetch there)
-    bool lane_ok(const Layer& l) const { return !l.mixed_gu() || (l.cex.mixed_gu() && !o_.lane_parity); }
+    bool lane_ok(const Layer& l) const { return laneg::lane_ok_rule(l.mixed_gu(), l.cex.mixed_gu(), o_.lane_parity); }
     void run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries, const float* x, int T, float* out);
     // --lane-graph (part M, ling_lane_graph.hpp): the slots and the launch thread, the lane's serve loop of one
     // window (the doorbells, then the promotions at its end), and the layer's wait-and-add inside the graph

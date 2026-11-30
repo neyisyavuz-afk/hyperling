@@ -2865,6 +2865,25 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
                 mapped.push_back({ce.t, hs, ce.w});
             }
             if (wait_victim) CK(cudaEventSynchronize(l.ev_promo));
+            // (--lane-graph, part X: a victim whose save the window's start ordered before the card - settled here
+            //  before its host slot is read; a wait counts as a protocol miss, lane_svw=)
+            if (l.lg_save.armed()) {
+                bool reads_victim = false;
+                for (const auto& ce : entries) reads_victim = reads_victim || l.lg_save.covers(ce.e);
+                if (reads_victim &&
+                    l.lg_save.settle(
+                        [&] {
+                            const cudaError_t q = cudaEventQuery(l.ev_promo);
+                            if (q == cudaErrorNotReady) {
+                                (void) cudaGetLastError();
+                                return false;
+                            }
+                            CK(q);
+                            return true;
+                        },
+                        [&] { CK(cudaEventSynchronize(l.ev_promo)); }))
+                    ++lg_save_waits_;
+            }
             hy4::cpu_experts(*lane_, l.cex, mapped, x, T, out);
             if (o_.sparse_fetch_given) {   // (--sparse-fetch's STAT: the lane's distinct experts, bytes and time)
                 int n_uniq = 0;
@@ -3175,8 +3194,8 @@ bool Model::lane_layer(const Layer& l) const {
     if (l.spf) return o_.sparse_fetch.mode == sfetch::Mode::kMix && l.n_res < c_.n_expert;
     // (the same test ffn_moe_decode / ffn_moe_decode_win make: --lane-graph must not see a different set of lanes)
     // (lane_ok: a mixed gate/up layer only with --lane-mixed, part N)
-    return (l.n_res < c_.n_expert) && lane_ok(l) && (active_offload_ == OffloadMode::kCpu ||
-                                                     active_offload_ == OffloadMode::kMix || !l.host_pinned);
+    return laneg::lane_layer_rule(l.n_res >= c_.n_expert, lane_ok(l), active_offload_ == OffloadMode::kCpu,
+                                  active_offload_ == OffloadMode::kMix, l.host_pinned);
 }
 
 int Model::k_gpu_for(const Layer& l) const {
@@ -3196,9 +3215,14 @@ void Model::lg_init() {
                                        "only");
     if (o_.lane_parity) return off("--lane-parity/--repeatable sums the lane's rows in order on the card (its own "
                                    "path, not this one)");
-    if (o_.host_sparse) return off("--host-sparse moves host slots while the lane reads them; its wait would be a "
-                                   "host sync inside the window");
+    // (--host-sparse, part X: no longer a reason to stay off.  Its host slots move only between windows - the
+    //  completion before the launch, the promotion after the graph is done - and a victim's RAM save, the one copy
+    //  that writes a host slot the lane may read next, is ordered before the window's publishes (PromoWait) and
+    //  checked by the lane itself (Layer::lg_save).  See lg_complete_promo.)
     if (active_offload_ == OffloadMode::kGpu) return off("--offload gpu: no layer takes the CPU lane");
+    // (F3 integration: --sparse-fetch moves the host-sparse layers' misses through its own slot protocol and split
+    //  (part Y); the lane graph's doorbells and promotion ordering (part X) were built and checked without it)
+    if (sf_on_) return off("--sparse-fetch: the host-sparse layers take Y's fetch/lane split, not the lane graph");
     if (c_.n_embd % 4 != 0) return off("n_embd is not a multiple of 4 (the mapped regions' alignment)");
     // (the decode's graph is off in these two, so the doorbells would never be recorded - said here, not silently)
     if (any_host_unpinned_) return off("a layer's experts sit in pageable (unpinned) host memory: the decode takes no "
@@ -3279,12 +3303,21 @@ void Model::lg_init() {
     lg_host_ms_ = menv != nullptr ? (unsigned long long) std::max(1, std::atoi(menv)) : 20000ull;
     const char* senv = std::getenv("LING_LANE_SPIN_MS");
     lg_wait_ns_ = (senv != nullptr ? (unsigned long long) std::max(0, std::atoi(senv)) : 60000ull) * 1000000ull;
+    lg_promo_wait_ = laneg::promo_wait_mode(std::getenv("LING_LANE_PROMO_WAIT"));
+    int n_sparse = 0, n_mixed = 0;
+    for (int il = gp.l0; il < gp.l1; ++il) {
+        const Layer& ly = layers_[(size_t) il];
+        if (!lane_layer(ly)) continue;
+        n_sparse += ly.sparse ? 1 : 0;
+        n_mixed += ly.mixed_gu() ? 1 : 0;
+    }
     lg_store_.assign((size_t) c_.n_layers, LgStore{});
     lg_launch_ = std::make_unique<LaneLauncher>(gp.dev, gp.s);
     lg_on_ = true;
-    std::fprintf(stderr, "ling lane-graph: one graph a window (%d doorbells, lane = the decode thread, wait = %s, "
-                         "bounds %llu ms host / %llu ms card)\n",
-                 n_slots, lg_wait_stream_ ? "captured cuStreamWaitValue32" : "one-thread spin kernel",
+    std::fprintf(stderr, "ling lane-graph: one graph a window (%d doorbells, %d host-sparse, %d mixed gate/up, "
+                         "lane = the decode thread, wait = %s, promotions = %s, bounds %llu ms host / %llu ms card)\n",
+                 n_slots, n_sparse, n_mixed, lg_wait_stream_ ? "captured cuStreamWaitValue32" : "one-thread spin kernel",
+                 lg_promo_wait_ == laneg::PromoWait::kStream ? "stream wait" : "host wait",
                  (unsigned long long) lg_host_ms_, (unsigned long long) (lg_wait_ns_ / 1000000ull));
 }
 
@@ -3404,6 +3437,9 @@ void Model::lg_abort(const std::string& why) {
             std::fprintf(stderr, "ling lane-graph: the failed window's graph did not finish within 5 s of the abort - "
                                  "the card may still wait on one of its doorbells\n");
     }
+    // (part X: the window's save guards end with it.  The plain path from here reads a lane layer's experts only
+    //  after its route pack's D2H on gp.s, which is behind the window start's stream wait on the copies)
+    for (auto& ly : layers_) ly.lg_save.clear();
     std::fprintf(stderr, "ling lane-graph: %s - the plain lane path from here\n", why.c_str());
     throw std::runtime_error(why);
 }
@@ -3411,10 +3447,26 @@ void Model::lg_abort(const std::string& why) {
 // The completion of a layer's pending promotion (ffn_moe_decode's block, moved to the window's start).  It waits
 // for the copy: lg_issue_promos issued it microseconds ago at the previous window's end, so a query would nearly
 // always find it in flight and switch the expert in one window later than the plain path does (whose copy has a
-// whole token to land before the layer asks again).  The wait is one blob's H2D at most per layer.
+// whole token to land before the layer asks again).  The wait is one blob's H2D at most per layer (host-sparse: the
+// victim's D2H save before it, on the same stream).
+//
+// Who waits (part X, laneg::PromoWait): by default the decode stream - cudaStreamWaitEvent ahead of the window's
+// launch, so the host goes on to post the launch and the card starts the window once the copies are in.  Everything
+// below that is enqueued on gp.s (the slot table, the owner) and the whole window come after the copy in stream order.
+// --host-sparse's host bookkeeping follows at once, and is safe there:
+//  * sparse_release frees the promoted expert's RAM slot while the H2D may still read it.  Its next writer is a later
+//    victim save - on s_copy (FIFO behind this H2D) after the window, or on gp.s in a prefill's commit (behind the
+//    stream wait) - and the lane never reads it for this expert again: card and host tables both say VRAM.
+//  * the victim's save lands in a host slot the lane may read in this window (the victim is a miss now).  Every
+//    publish of the window is behind the stream wait, so the lane is not asked before the save is done;
+//    Layer::lg_save makes the lane check it anyway (an event query, run_cpu_entries) - for the plain lane path that
+//    a first token or an aborted window takes, and as the protocol's guard.
 void Model::lg_complete_promo(Gpu& gp, Layer& l) {
+    l.lg_save.clear();   // (a guard is one window's: from this start to the window's end)
     if (l.promo_pending_e < 0) return;
-    CK(cudaEventSynchronize(l.ev_promo));
+    if (lg_promo_wait_ == laneg::PromoWait::kHost) CK(cudaEventSynchronize(l.ev_promo));
+    else CK(cudaStreamWaitEvent(gp.s, l.ev_promo, 0));
+    if (l.sparse && l.promo_pending_v >= 0) l.lg_save.arm(l.promo_pending_v);
     const int pe = l.promo_pending_e, psl = l.promo_pending_sl;
     l.h_slot[(size_t) pe] = psl;
     l.h_owner[(size_t) psl] = pe;
@@ -3569,6 +3621,9 @@ void Model::lg_issue_promos() {
     for (auto& gp : gpus_) {
         set_dev(gp.dev);
         for (int il = gp.l0; il < gp.l1; ++il) {
+            // (the window's graph is done - lg_serve_window saw its launch's event - and it ran behind the copies'
+            // stream wait: every victim save of the window's start has landed)
+            layers_[(size_t) il].lg_save.clear();
             LgStore& st = lg_store_[(size_t) il];
             if (!st.valid) continue;
             // (the k_gpu the graph that just ran was recorded with - not k_gpu_for now: the lane's run_cpu_entries
@@ -6876,6 +6931,7 @@ TierStats Model::stats() const {
     st.lane_graph_served = lg_served_;
     st.lane_graph_timeouts = lg_timeouts_;
     st.lane_graph_stream_waits = lg_wait_stream_ ? 1 : 0;
+    st.lane_graph_save_waits = lg_save_waits_;
     return st;
 }
 

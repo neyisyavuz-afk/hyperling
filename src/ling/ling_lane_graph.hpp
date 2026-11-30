@@ -189,6 +189,58 @@ constexpr bool promo_host_gate(bool repeatable, bool promote_async_layer, int k_
     return (!repeatable || promote_async_layer) && k_gpu == 0;
 }
 
+/// The CPU lane has a format for the layer: one gate/up type, or (--lane-mixed, part N) a mixed pair the lane's
+/// experts were set up for - never under --lane-parity (its row-wise sum has no mixed path).
+constexpr bool lane_ok_rule(bool mixed_gu, bool cex_mixed_gu, bool lane_parity) {
+    return !mixed_gu || (cex_mixed_gu && !lane_parity);
+}
+
+/// "This layer goes over the CPU lane" - the one definition ffn_moe_decode, ffn_moe_decode_win, lg_init and the
+/// window's promotions share (part X: built on lane_ok_rule, so --lane-mixed's layers get a doorbell like any other).
+constexpr bool lane_layer_rule(bool all_resident, bool lane_ok, bool offload_cpu, bool offload_mix, bool host_pinned) {
+    return !all_resident && lane_ok && (offload_cpu || offload_mix || !host_pinned);
+}
+
+/// How a window's start completes the promotions the previous window's end issued (part X).
+///  kStream: the decode stream waits for each copy's event ahead of the launch (cudaStreamWaitEvent) - the host does
+///           not block; every publish of the window comes after the copies in stream order, so the lane is never
+///           handed an expert whose host slot a copy is still writing.
+///  kHost:   the host waits (cudaEventSynchronize) before it launches - part M's d0f8796c, kept for the A/B
+///           (LING_LANE_PROMO_WAIT=host).
+/// Both switch the promoted expert in at the same window, so the placement is the same.
+enum class PromoWait { kStream, kHost };
+inline PromoWait promo_wait_mode(const char* env) {
+    return (env != nullptr && env[0] == 'h') ? PromoWait::kHost : PromoWait::kStream;
+}
+
+/// --host-sparse (part X): the victim of a promotion has no RAM copy until its VRAM slot is saved - a D2H copy into a
+/// free host slot, issued at the previous window's end and possibly still in flight while the next window is posted.
+/// The lane may compute that expert in the next window (it is a miss now) and must read the saved bytes, not the
+/// slot's old content.  The guard is the lane's own check of that one copy: `arm` at the window's start (the
+/// completion), and before the lane reads the victim's host slot, `settle` asks the copy's event (`query`: true when
+/// done) and waits for it (`wait`) if it is still running.  With PromoWait::kStream the card cannot have published
+/// before the copy was done, so `settle` never waits - its count of waits is a protocol check, 0 in a healthy run;
+/// it is also what keeps a lane served outside the graph (the first token, the plain path after an abort) right.
+class SaveGuard {
+public:
+    void arm(int victim) { v_ = victim; }
+    void clear() { v_ = -1; }
+    bool armed() const { return v_ >= 0; }
+    bool covers(int e) const { return v_ >= 0 && e == v_; }
+    /// True when the copy was still running and had to be waited for.  Disarms: the copy is done afterwards.
+    template <class Query, class Wait>
+    bool settle(Query&& query, Wait&& wait) {
+        if (v_ < 0) return false;
+        const bool done = query();
+        if (!done) wait();
+        v_ = -1;
+        return !done;
+    }
+
+private:
+    int v_ = -1;
+};
+
 /// What a recorded window graph baked in from the host's placement state: each layer's `k_gpu` at the capture
 /// (index il - l0).  A graph replays that value whatever the host's state is now, so (a) the promotions after the
 /// window must be decided with the captured value, not a fresh k_gpu_rule, and (b) a graph whose values differ from
