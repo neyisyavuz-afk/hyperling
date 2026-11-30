@@ -447,7 +447,8 @@ static void log_env_settings() {
     // serve/test_ling_shared.py checks that every name here is read.
     static const char* kVars[] = {
         "CUDA_VISIBLE_DEVICES", "LING_PROFILE", "LING_CAL_FILE", "LING_SEAM_DIR",
-        "LING_WATCHDOG_S", "LING_PYTHON", "LING_SAMPLE_CHECK", "LING_PROF", "LING_TRACE", "LING_TRACE_MAX_MB"
+        "LING_WATCHDOG_S", "LING_PYTHON", "LING_SAMPLE_CHECK", "LING_PROF", "LING_TRACE", "LING_TRACE_MAX_MB",
+        "LING_PROMPT_SPLIT"
     };
     std::ostringstream os;
     os << "ling env:";
@@ -868,8 +869,46 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                      (double) model.kda_snapshot_bytes() / 1048576.0, model.max_ctx(),
                      (double) snap_full_est / 1048576.0);
     }
-    std::deque<ling::Model::KdaSnapshot> snaps;
-    auto ram_of = [&](const ling::Model::KdaSnapshot& s) { return ling::sys::restore_snapshot_ram_bytes(s); };
+    bool dedup = model.opts().restore_dedup;   // --restore-dedup: the MLA rows as shared blocks, the ring weighed
+    // (the ring's blocks: one copy of the rows the points share - the model copies them in and out, never this)
+    ling::snap::Store blocks(ling::snap::MlaGeom{rex.n_mla_layers, rex.mla_lat_row_bytes, rex.mla_kpe_row_bytes});
+    if (dedup && !blocks.on()) {
+        std::fprintf(stderr,
+                     "ling restore: --restore-dedup needs MLA layers to share - the ring copies its rows as before\n");
+        dedup = false;
+    }
+    if (dedup) {
+        std::fprintf(stderr,
+                     "ling restore: dedup on (the MLA rows of %d layers as blocks of %u tokens, keyed by the token prefix, "
+                     "the pictures before its end, the rotary offset and the KV format; the budget counts unique bytes, the "
+                     "shared point of every system+tool prefix and the longest live prefix are spared)\n",
+                     (int) rex.n_mla_layers, (unsigned) ling::snap::kBlockTokens);
+    }
+    // One restore point of the ring: its KDA state and the prompt it covers, and - with --restore-dedup - the blocks its
+    // MLA rows live in (instead of a copy of the rows per point).
+    struct RingPoint {
+        ling::Model::KdaSnapshot snap;
+        std::vector<ling::snap::BlockRef> blocks;
+        ling::snap::Kind kind = ling::snap::Kind::kFinal;
+        uint64_t shared_key = 0;
+    };
+    std::deque<RingPoint> snaps;
+    auto ram_of = [&](const RingPoint& s) { return ling::sys::restore_snapshot_ram_bytes(s.snap); };
+    // (the ring's bytes: every block once - a disk-loaded point's own rows are its own, its block list is empty)
+    auto ring_unique = [&]() -> uint64_t {
+        uint64_t n = dedup ? blocks.bytes() : 0;
+        for (const auto& s : snaps) n += ram_of(s);
+        return n;
+    };
+    auto ring_logical = [&]() -> uint64_t {
+        uint64_t n = 0;
+        for (const auto& s : snaps) {
+            n += ram_of(s);
+            for (const auto& b : s.blocks) n += b.bytes;
+        }
+        return n;
+    };
+    uint64_t ring_blocks = 0;
     auto common_prefix = [](const std::vector<int>& a, const std::vector<int>& b) -> size_t {
         const size_t m = std::min(a.size(), b.size());
         size_t n = 0;
@@ -882,14 +921,22 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         for (const auto& s : snaps) {
             ling::snap::Point p;
             p.bytes = ram_of(s);
-            p.tokens = s.tokens.size();
-            p.live_prefix = !live.empty() && common_prefix(s.tokens, live) == s.tokens.size();
-            ring.push_back(p);
+            p.tokens = s.snap.tokens.size();
+            p.live_prefix = !live.empty() && common_prefix(s.snap.tokens, live) == s.snap.tokens.size();
+            p.kind = s.kind;
+            p.shared_key = s.shared_key;
+            p.blocks = s.blocks;
+            p.toks = &s.snap.tokens;   // (stable: the ring is a deque)
+            ring.push_back(std::move(p));
         }
         return ring;
     };
-    auto drop_points = [&](const std::vector<size_t>& idx) {
-        for (auto it = idx.rbegin(); it != idx.rend(); ++it) snaps.erase(snaps.begin() + (ptrdiff_t) *it);
+    auto drop_points = [&](std::vector<size_t> idx) {
+        std::sort(idx.begin(), idx.end());   // (the plans hand them out ascending; erased from the back)
+        for (auto it = idx.rbegin(); it != idx.rend(); ++it) {
+            for (const auto& b : snaps[(size_t) *it].blocks) blocks.release(b.key);
+            snaps.erase(snaps.begin() + (ptrdiff_t) *it);
+        }
     };
     const ling::snap::Limits snap_limits{snap_budget, 24};
     if (!rdir.empty()) {
@@ -898,7 +945,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         (void) model.load_restore_disk(rdir, disk_snaps, &skipped);
         for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
         // (load_restore_dir hands them newest first; the ring keeps its points oldest first, as every push appends)
-        for (auto it = disk_snaps.rbegin(); it != disk_snaps.rend(); ++it) snaps.push_back(std::move(*it));
+        for (auto it = disk_snaps.rbegin(); it != disk_snaps.rend(); ++it)
+            snaps.push_back(RingPoint{std::move(*it), {}, ling::snap::Kind::kFinal, 0});
         uint64_t loaded_b = 0;
         for (const auto& s : snaps) loaded_b += ram_of(s);
         std::fprintf(stderr, "ling restore: disk restore points enabled at %s (cap %zu MiB, loaded %zu, %.0f MiB in RAM)\n",
@@ -911,6 +959,28 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     }
     std::vector<int> live_tokens;
     std::vector<std::pair<int64_t, uint64_t>> live_pics;
+    // (--restore-dedup: which blocks the card's rows are, so a point shares only its own lineage's rows - exact)
+    ling::snap::DeviceRows dev_rows;
+    uint64_t key_salt = 0;
+    // LING_PROMPT_SPLIT=1 (or LING_PROF): one stderr line per request splitting the prompt clock (part H5-I)
+    static const bool prompt_split = [] {
+        const char* e = std::getenv("LING_PROMPT_SPLIT");
+        return (e != nullptr && e[0] != '\0' && e[0] != '0') || ling::prof::enabled();
+    }();
+    struct SnapAcct {
+        double ms = 0.0;
+        uint64_t d2h = 0;   // MLA row bytes copied off the card
+        int pushes = 0;
+    } acct;
+    // (--restore-dedup: which kind of point served a request - a shared hit is the rebuild's: system+tools, no prefill)
+    uint64_t hits[5] = {0, 0, 0, 0, 0};
+    auto hits_line = [&]() {
+        return "hits_final=" + std::to_string(hits[(size_t) ling::snap::Kind::kFinal]) +
+               " hits_shared=" + std::to_string(hits[(size_t) ling::snap::Kind::kShared]) +
+               " hits_tail=" + std::to_string(hits[(size_t) ling::snap::Kind::kTail]) +
+               " hits_mark=" + std::to_string(hits[(size_t) ling::snap::Kind::kMark]) +
+               " hits_periodic=" + std::to_string(hits[(size_t) ling::snap::Kind::kPeriodic]);
+    };
 
     auto pics_match_prefix = [](const std::vector<std::pair<int64_t, uint64_t>>& a,
                                 const std::vector<std::pair<int64_t, uint64_t>>& b, size_t prefix_len) -> bool {
@@ -922,37 +992,97 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
 
     // `cap`: the KDA states were copied out during a one-pass prefill (--onepass-cuts) instead of being read now
     auto push_snap = [&](const std::vector<int>& toks, const std::vector<std::pair<int64_t, uint64_t>>& pics,
-                         bool persist_disk, ling::Model::CutCapture* cap = nullptr) {
+                         ling::snap::Kind kind, bool persist_disk, ling::Model::CutCapture* cap = nullptr) {
         if (toks.size() < 8) return;
         LING_PROF_SCOPE(PfSnap);
+        struct AcctEnd {   // (every return below counts: the point's time, refused or kept)
+            SnapAcct& a;
+            std::chrono::steady_clock::time_point t0;
+            ~AcctEnd() {
+                a.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+        } acct_end{acct, std::chrono::steady_clock::now()};
+        ++acct.pushes;
         for (const auto& s : snaps) {
-            if (s.tokens.size() == toks.size() && s.tokens == toks && s.pics == pics) return;
+            if (s.snap.tokens.size() == toks.size() && s.snap.tokens == toks && s.snap.pics == pics) return;
         }
-        const bool with_mla = true;   // (a restore point always carries its MLA rows)
         const bool to_disk = persist_disk && !rdir.empty();
+        const int rope_delta = cap != nullptr ? cap->rope_delta : model.rope_delta();
         ling::snap::Point pt;
         pt.tokens = toks.size();
+        pt.kind = kind;
+        std::vector<uint64_t> raw_keys;
+        if (dedup) {
+            pt.blocks = blocks.refs_for(toks, pics, rope_delta, model.opts().kv_q8);
+            raw_keys = ling::snap::exact_keys(pt.blocks, dev_rows, model.rows_epoch(), blocks, key_salt);
+            if (kind == ling::snap::Kind::kShared)   // (the system+tool prefix's identity, for the newest-one rule)
+                pt.shared_key = ling::snap::block_key(toks, pics, rope_delta, model.opts().kv_q8, (uint32_t) toks.size());
+        }
         bool admitted = false;
-        if (snap_budget > 0 && ling::sys::restore_snapshot_ram_estimate(rex, pt.tokens, pics.size(), with_mla, pt.bytes)) {
-            const ling::snap::Plan plan = ling::snap::plan_push(ring_points(toks), pt, snap_limits);
+        if (snap_budget > 0 && ling::sys::restore_snapshot_ram_estimate(rex, pt.tokens, pics.size(), !dedup, pt.bytes)) {
+            const std::vector<ling::snap::Point> ring = ring_points(toks);
+            const ling::snap::Plan plan = dedup ? ling::snap::plan_push_dedup(ring, pt, snap_limits)
+                                                : ling::snap::plan_push(ring, pt, snap_limits);
             admitted = !plan.refuse_incoming;
             if (!admitted) {
+                const uint64_t need = dedup ? ling::snap::own_bytes(pt) : pt.bytes;
                 std::fprintf(stderr, "ling restore: a restore point of %.0f MiB (%zu tokens) is over the %llu MiB RAM budget\n",
-                             (double) pt.bytes / 1048576.0, toks.size(), (unsigned long long) (snap_budget >> 20));
+                             (double) need / 1048576.0, toks.size(), (unsigned long long) (snap_budget >> 20));
             } else if (!plan.drop.empty()) {
+                if (dedup) {
+                    std::fprintf(stderr, "ling restore: %zu restore point(s) make way (%s; the ring %.0f MiB unique, "
+                                         "%.0f MiB if nothing were shared)\n",
+                                 plan.drop.size(), kind_name(kind), (double) ring_unique() / 1048576.0,
+                                 (double) ring_logical() / 1048576.0);
+                }
                 drop_points(plan.drop);
             }
         }
         if (!admitted && !to_disk) return;
         ling::Model::KdaSnapshot sp;
-        model.save_kda_snapshot(sp, toks, pics, cap);   // (always with the MLA rows)
+        // (the KDA state always; with --restore-dedup the rows are the blocks, only a disk file needs them stitched)
+        model.save_kda_snapshot(sp, toks, pics, cap, /*with_mla=*/!(dedup && admitted));
+        if (!(dedup && admitted)) acct.d2h += (uint64_t) toks.size() * rex.n_mla_layers * (rex.mla_lat_row_bytes + rex.mla_kpe_row_bytes);
+        std::vector<ling::snap::BlockRef> got;
+        if (dedup && admitted) {
+            const std::vector<std::pair<uint32_t, uint32_t>> span = ling::snap::Store::spans((uint32_t) toks.size());
+            for (size_t i = 0; i < pt.blocks.size(); ++i) {
+                if (blocks.retain(pt.blocks[i].key)) continue;   // (a point of the ring holds that block already)
+                ling::snap::Block* b = blocks.add(pt.blocks[i].key, span[i].first, span[i].second);
+                if (b == nullptr) {   // (cannot happen: the key is not held, the span not empty - but never take the engine down)
+                    std::fprintf(stderr, "ling restore: dedup cannot add a block of [%u, %u) - the rows stay uncopied\n",
+                                 span[i].first, span[i].second);
+                    continue;
+                }
+                model.copy_mla_rows(b->lat, b->kpe, b->t0, b->t1);   // (copied once for every point that shares it)
+                acct.d2h += (uint64_t) (b->t1 - b->t0) * rex.n_mla_layers * (rex.mla_lat_row_bytes + rex.mla_kpe_row_bytes);
+            }
+            ring_blocks = blocks.size();
+            got = std::move(pt.blocks);
+            {   // (the card's rows are now exactly these blocks)
+                std::vector<uint64_t> fin(got.size());
+                for (size_t i = 0; i < got.size(); ++i) fin[i] = got[i].key;
+                dev_rows.set(std::move(raw_keys), std::move(fin), model.rows_epoch());
+            }
+        }
         if (to_disk) {
             std::string serr;
-            if (!model.save_restore_disk(sp, rdir, serr) && !serr.empty()) {
+            if (dedup && admitted) {
+                std::string aerr;
+                if (!blocks.assemble(got, (uint32_t) toks.size(), sp.mla_lat, sp.mla_kpe, aerr)) {
+                    std::fprintf(stderr, "ling restore: skipping save: %s\n", aerr.c_str());
+                } else if (!model.save_restore_disk(sp, rdir, serr) && !serr.empty()) {
+                    std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
+                }
+                sp.mla_lat.clear();
+                sp.mla_lat.shrink_to_fit();
+                sp.mla_kpe.clear();
+                sp.mla_kpe.shrink_to_fit();
+            } else if (!model.save_restore_disk(sp, rdir, serr) && !serr.empty()) {
                 std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
             }
         }
-        if (admitted) snaps.push_back(std::move(sp));
+        if (admitted) snaps.push_back(RingPoint{std::move(sp), std::move(got), kind, pt.shared_key});
     };
 
     std::vector<float> h_logits((size_t) c.vocab);
@@ -983,22 +1113,23 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         return e != nullptr && e[0] != '0';
     }();
     auto snaps_bytes = [&]() -> size_t {
-        size_t b = 0;
+        size_t b = (size_t) (dedup ? blocks.bytes() : 0);
         for (const auto& s : snaps) {
-            b += s.tokens.size() * sizeof(int);
-            for (const auto& v : s.states) b += v.size() * sizeof(float);
-            for (const auto& v : s.convs) b += v.size() * sizeof(float);
-            for (const auto& v : s.mla_lat) b += v.size();
-            for (const auto& v : s.mla_kpe) b += v.size() * sizeof(uint16_t);
+            b += s.snap.tokens.size() * sizeof(int);
+            for (const auto& v : s.snap.states) b += v.size() * sizeof(float);
+            for (const auto& v : s.snap.convs) b += v.size() * sizeof(float);
+            for (const auto& v : s.snap.mla_lat) b += v.size();
+            for (const auto& v : s.snap.mla_kpe) b += v.size() * sizeof(uint16_t);
         }
         return b;
     };
     auto trace_mem = [&](const char* at) {
         if (!memtrace) return;
         std::fprintf(stderr,
-                     "ling mem: %s rss=%.2fGiB restore_points=%zu:%.2fGiB prompt_host=%.1fMiB live_tokens=%zu\n", at,
-                     (double) ling::sys::process_rss_bytes() / (double) (1ULL << 30), snaps.size(),
-                     (double) snaps_bytes() / (double) (1ULL << 30),
+                     "ling mem: %s rss=%.2fGiB restore_points=%zu:%.2fGiB restore_logical=%.2fGiB prompt_host=%.1fMiB "
+                     "live_tokens=%zu\n",
+                     at, (double) ling::sys::process_rss_bytes() / (double) (1ULL << 30), snaps.size(),
+                     (double) snaps_bytes() / (double) (1ULL << 30), (double) ring_logical() / (double) (1ULL << 30),
                      (double) model.prompt_host_bytes() / (double) (1ULL << 20), live_tokens.size());
     };
 
@@ -1078,6 +1209,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
 
         const double t0 = now_ms();
         const bool prof_req = ling::prof::enabled();
+        acct = SnapAcct{};
+        uint64_t restore_h2d = 0;
+        double t_sel = 0.0, t_rest = 0.0, t_cuts = 0.0, seg_ms = 0.0;
         if (prof_req) ling::prof::g().begin(req_counter + 1);   // (part H: one line per request)
         size_t reused = 0;
         const bool can_reuse_live =
@@ -1086,30 +1220,71 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             pics_match_prefix(live_pics, req_pic_sig, live_tokens.size());
         if (can_reuse_live) {
             reused = live_tokens.size();
+            t_sel = now_ms();
         } else {
             int best_snap = -1;
             size_t best_len = 0;
             for (int si = 0; si < (int) snaps.size(); ++si) {
-                const auto& sp = snaps[(size_t) si];
+                const auto& sp = snaps[(size_t) si].snap;
                 std::string reason;
-                if (sp.tokens.size() < r.ids.size() && sp.tokens.size() > best_len &&
+                const bool ok = dedup && !snaps[(size_t) si].blocks.empty()
+                                    ? ling::sys::validate_snapshot_kda(sp, model.restore_expect(), reason)
+                                    : ling::sys::validate_snapshot_against_expect(sp, model.restore_expect(), reason);
+                // (--restore-dedup: the point's rows are the blocks it references - a block missing, no restore)
+                bool rows_there = true;
+                if (ok && dedup && !snaps[(size_t) si].blocks.empty())
+                    for (const auto& b : snaps[(size_t) si].blocks)
+                        if (blocks.find(b.key) == nullptr) rows_there = false;
+                if (ok && rows_there && sp.tokens.size() < r.ids.size() && sp.tokens.size() > best_len &&
                     std::equal(sp.tokens.begin(), sp.tokens.end(), r.ids.begin()) &&
-                    pics_match_prefix(sp.pics, req_pic_sig, sp.tokens.size()) &&
-                    ling::sys::validate_snapshot_against_expect(sp, model.restore_expect(), reason)) {
+                    pics_match_prefix(sp.pics, req_pic_sig, sp.tokens.size())) {
                     best_len = sp.tokens.size();
                     best_snap = si;
                 }
             }
+            t_sel = now_ms();
             if (best_snap >= 0) {
-                beat("restore");
-                model.restore_kda_snapshot(snaps[(size_t) best_snap]);
-                reused = best_len;
+                const RingPoint& rp = snaps[(size_t) best_snap];
+                std::vector<ling::Model::MlaRowSpan> rows;
+                bool rows_ok = true;
+                if (dedup && !rp.blocks.empty()) {
+                    const std::vector<std::pair<uint32_t, uint32_t>> span =
+                        ling::snap::Store::spans((uint32_t) rp.snap.tokens.size());
+                    rows.reserve(rp.blocks.size());
+                    for (size_t i = 0; i < rp.blocks.size() && rows_ok; ++i) {
+                        const ling::snap::Block* b = i < span.size() ? blocks.find(rp.blocks[i].key) : nullptr;
+                        if (b == nullptr) rows_ok = false;   // (the selection saw them all: a ring changed under it)
+                        else rows.push_back(ling::Model::MlaRowSpan{b->t0, b->t1, &b->lat, &b->kpe});
+                    }
+                }
+                if (!rows_ok) {
+                    model.reset();
+                    reused = 0;
+                } else {
+                    beat("restore");
+                    if (dedup && !rp.blocks.empty()) {
+                        model.restore_kda_snapshot_blocks(rp.snap, rows);
+                        std::vector<ling::snap::BlockRef> raw =
+                            blocks.refs_for(rp.snap.tokens, rp.snap.pics, rp.snap.rope_delta, rp.snap.kv_q8);
+                        std::vector<uint64_t> rk(raw.size()), fin(rp.blocks.size());
+                        for (size_t i = 0; i < raw.size(); ++i) rk[i] = raw[i].key;
+                        for (size_t i = 0; i < rp.blocks.size(); ++i) fin[i] = rp.blocks[i].key;
+                        dev_rows.set(std::move(rk), std::move(fin), model.rows_epoch());
+                    } else {
+                        model.restore_kda_snapshot(rp.snap);
+                    }
+                    restore_h2d = (uint64_t) rp.snap.tokens.size() * rex.n_mla_layers *
+                                  (rex.mla_lat_row_bytes + rex.mla_kpe_row_bytes);
+                    ++hits[(size_t) rp.kind];
+                    reused = best_len;
+                }
             } else {
                 model.reset();
                 reused = 0;
             }
         }
 
+        t_rest = now_ms();
         std::vector<ling::Model::Image> mimgs;
         if (!cli_pics.empty()) {
             beat("vision_encode");
@@ -1149,6 +1324,13 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             return seg_end == r.shared_mark || seg_end == r.tail_mark || (seg_end % 16384 == 0) ||
                    std::find(r.marks.begin(), r.marks.end(), seg_end) != r.marks.end();
         };
+        // (what a cut's restore point is, for --restore-dedup's order: the shared start and the last user turn first)
+        auto cut_kind = [&](size_t seg_end) {
+            if (seg_end == r.shared_mark) return ling::snap::Kind::kShared;
+            if (seg_end == r.tail_mark) return ling::snap::Kind::kTail;
+            if (std::find(r.marks.begin(), r.marks.end(), seg_end) != r.marks.end()) return ling::snap::Kind::kMark;
+            return ling::snap::Kind::kPeriodic;
+        };
         auto pics_before = [&](size_t seg_end) {
             std::vector<std::pair<int64_t, uint64_t>> pp_out;
             for (const auto& pp : req_pic_sig) if ((size_t) pp.first < seg_end) pp_out.push_back(pp);
@@ -1157,6 +1339,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         // --onepass-cuts: the new tokens in one prefill call, the restore points copied out inside it
         const bool onepass = model.opts().onepass_cuts && !inner_cuts.empty() && model.prefill_cuts_ok();
 
+        t_cuts = now_ms();
         bool cancelled = false;
         bool fatal_gpu = false;
         const float* logits = nullptr;
@@ -1183,15 +1366,20 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     ling::Model::CutCapture cc;
                     cc.rel = (int) (cp - reused);
                     uint64_t est = 0;
-                    const bool est_ok = ling::sys::restore_snapshot_ram_estimate(rex, cp, pics_before(cp).size(), true, est);
+                    bool est_ok = ling::sys::restore_snapshot_ram_estimate(rex, cp, pics_before(cp).size(), !dedup, est);
+                    if (est_ok && dedup)   // (with --restore-dedup a point holds its KDA state and the rows' blocks)
+                        for (const auto& sp : ling::snap::Store::spans((uint32_t) cp))
+                            est += blocks.span_bytes(sp.first, sp.second);
                     cc.want = ling::cuts::want_capture(est_ok, est, snap_budget, persist_cut(cp) && !rdir.empty());
                     caps.push_back(std::move(cc));
                 }
                 if (prof_req) ling::prof::g().add_prompt_tokens((uint64_t) (r.ids.size() - reused));   // (the prefill buckets' scale)
                 beat("prefill");
                 LING_PROF_SCOPE(Segment);
+                const double seg_t0 = now_ms();
                 logits = model.prefill(r.ids.data() + reused, (int) (r.ids.size() - reused), (int) reused, nullptr,
                                        on_pp, &in.stop, &caps);
+                seg_ms += now_ms() - seg_t0;
                 if (cancelled || in.stop.load() || g_sig_quit.load() || logits == nullptr) {
                     cancelled = true;
                 } else {
@@ -1200,7 +1388,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         if (!caps[k].taken) continue;
                         const size_t seg_end = inner_cuts[k];
                         std::vector<int> pref(r.ids.begin(), r.ids.begin() + (ptrdiff_t) seg_end);
-                        push_snap(pref, pics_before(seg_end), persist_cut(seg_end), &caps[k]);
+                        push_snap(pref, pics_before(seg_end), cut_kind(seg_end), persist_cut(seg_end), &caps[k]);
                         caps[k].states.clear();
                         caps[k].states.shrink_to_fit();
                         caps[k].convs.clear();
@@ -1214,7 +1402,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     if (prof_req) ling::prof::g().add_prompt_tokens((uint64_t) seg_n);   // (the prefill buckets' scale)
                     beat("prefill");
                     LING_PROF_SCOPE(Segment);
+                    const double seg_t0 = now_ms();
                     logits = model.prefill(r.ids.data() + cur_pos, seg_n, (int) cur_pos, nullptr, on_pp, &in.stop);
+                    seg_ms += now_ms() - seg_t0;
                     if (in.stop.load() || g_sig_quit.load() || logits == nullptr) {
                         cancelled = true;
                         break;
@@ -1223,7 +1413,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     if (seg_end < r.ids.size()) {
                         // Save intermediate restore point (shared start / last user turn / every 16K), persisted to disk if configured
                         std::vector<int> pref(r.ids.begin(), r.ids.begin() + (ptrdiff_t) seg_end);
-                        push_snap(pref, pics_before(seg_end), persist_cut(seg_end));
+                        push_snap(pref, pics_before(seg_end), cut_kind(seg_end), persist_cut(seg_end));
                     }
                 }
             }
@@ -1271,7 +1461,28 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
 
         live_tokens = r.ids;
         live_pics = req_pic_sig;
-        push_snap(live_tokens, live_pics, !rdir.empty());
+        const SnapAcct acct_in = acct;
+        push_snap(live_tokens, live_pics, ling::snap::Kind::kFinal, !rdir.empty());
+        if (prompt_split) {
+            // (prompt_ms = select + restore + vision/cuts + prefill calls + inner points + rest; the final point is
+            // taken after the prompt clock, on the way to the first token - its own field)
+            const double inner = acct_in.ms;
+            const double rest = prompt_ms - (t_sel - t0) - (t_rest - t_sel) - (t_cuts - t_rest) - seg_ms - inner;
+            std::fprintf(stderr,
+                         "ling prompt-split: req=%llu n=%zu reused=%zu prompt_ms=%.1f select=%.1f restore=%.1f "
+                         "restore_mib=%.0f vision_cuts=%.1f prefill=%.1f snap_inner=%.1f snap_inner_n=%d "
+                         "snap_inner_mib=%.0f rest=%.1f snap_final=%.1f snap_final_mib=%.0f dedup=%d\n",
+                         (unsigned long long) (req_counter + 1), r.ids.size(), reused, prompt_ms, t_sel - t0,
+                         t_rest - t_sel, (double) restore_h2d / 1048576.0, t_cuts - t_rest, seg_ms, inner,
+                         acct_in.pushes, (double) acct_in.d2h / 1048576.0, rest, acct.ms - acct_in.ms,
+                         (double) (acct.d2h - acct_in.d2h) / 1048576.0, dedup ? 1 : 0);
+        }
+        if (dedup) {
+            std::printf("RING points=%zu blocks=%llu unique_mib=%.0f logical_mib=%.0f %s\n", snaps.size(),
+                        (unsigned long long) ring_blocks, (double) ring_unique() / 1048576.0,
+                        (double) ring_logical() / 1048576.0, hits_line().c_str());
+            std::fflush(stdout);
+        }
         trace_mem("prompt");
 
         const ling::TierStats st0 = model.stats();
@@ -1600,7 +1811,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         }
 
         if (produced > 0 && (produced & 7) != 0) emit_stat();
-        push_snap(live_tokens, live_pics, false);
+        push_snap(live_tokens, live_pics, ling::snap::Kind::kFinal, false);
         trace_mem("end");
 
         const double decode_ms = now_ms() - t1;
@@ -1653,7 +1864,7 @@ static void print_usage(FILE* f) {
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop] [--sampling host|gpu]\n"
                  "          [--mtp-catchup full|kv] [--mtp-window N] [--lookup-min-gram 2..8] [--lookup-gate on|off] [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
-                 "          [--restore-dir DIR [--restore-dir-max-mb N]] [--restore-ram-mib N] [--onepass-cuts] [--lane-graph]\n"
+                 "          [--restore-dir DIR [--restore-dir-max-mb N]] [--restore-ram-mib N] [--restore-dedup] [--onepass-cuts] [--lane-graph]\n"
                  "(docs/LING.md: setting it up and its options)\n");
 }
 
@@ -1853,6 +2064,7 @@ int main(int argc, char** argv) {
         else if (a == "--restore-dir") opt.restore_dir = val("--restore-dir");
         else if (a == "--restore-dir-max-mb") opt.restore_dir_max_mb = (size_t) std::max(0, std::atoi(val("--restore-dir-max-mb").c_str()));
         else if (a == "--restore-ram-mib") opt.restore_ram_mib = (size_t) std::max(0, std::atoi(val("--restore-ram-mib").c_str()));
+        else if (a == "--restore-dedup") opt.restore_dedup = true;
         else if (a == "--lookahead") {
             const std::string v = val("--lookahead");
             opt.lookahead = (v == "on" || v == "1") ? 1 : (v == "off" || v == "0" ? 0 : -1);

@@ -197,9 +197,42 @@ tighter of `/proc/meminfo`'s `MemAvailable` and the cgroup v2 `memory.max` less 
 inactive file cache credited (a service or container limit is in no meminfo), less a headroom of max(4 GiB, a tenth
 of the RAM); the start line `ling restore: in-RAM restore points ...` names what it came to.
 
+`LING_PROMPT_SPLIT=1` (also on with `LING_PROF`) prints one line per request that splits the prompt clock:
+`ling prompt-split: ... prompt_ms= select= restore= restore_mib= vision_cuts= prefill= snap_inner= snap_inner_n=
+snap_inner_mib= rest= snap_final= snap_final_mib= dedup=` - the restore point search, the restore, the prefill calls,
+the restore points taken inside the prompt clock (count and MLA MiB copied off the card), the rest, and the final
+point, which is taken after the prompt clock on the way to the first token.
+
 Restore points on disk are off by default. `--restore-dir <folder>` in the config's arguments turns them on
 (`--restore-dir-max-mb`, default 2048, caps the folder; the oldest files go first; the points loaded at a start count
 against `--restore-ram-mib` too). The files hold the conversation's tokens in plain form.
+
+`--restore-dedup` (default off) stores the points' MLA rows as blocks of 4096 tokens instead of one copy per point.
+The points of a conversation are prefixes of the same prompt, so row i is the same row in every point that covers it -
+a 200k conversation's 13 points held the same 4.9 KiB a token thirteen times (about 7 GiB). A block is keyed by the
+hash of the token ids 0..its end, the pictures that start before that end, the rotary offset and the KV format; saving
+a point copies only the blocks no point holds yet, and a block is freed with its last reference. A point keeps its KDA
+state, its tokens and the list of blocks. What follows from that:
+
+- The budget (`--restore-ram-mib`) counts *unique* bytes, so a ring of the same cap holds several times the points
+  (a 150k conversation: 9 points instead of 3 under the 2 GiB default) - or the same points in a fifth of the RAM.
+- The points make way by worth, not by age alone: the longest live prefix and the newest shared point of every
+  distinct system+tool prefix stay (a compaction's rebuild passes exactly that prefix), the intermediate marks that a
+  longer point of the same conversation covers go first, then the oldest, as before.
+- The start line names the mode, and every request prints `RING points=... blocks=... unique_mib=... logical_mib=...
+  hits_shared=... ...` - the ring's RAM against what the same points would cost unshared, and how often which kind of
+  point served a request. `LING_MEMTRACE=1` adds `restore_logical` to its line.
+- The states restored are the same bytes, only stored differently: a block is copied in row range by row range, so
+  the cache a restore fills is the one the unshared copy filled.
+- A point shares only blocks that are the card's own rows (the engine follows which blocks the cache holds since the
+  last reset or restore). The same token prefix computed again - a cold rebuild, a side request continued from an
+  earlier point - gives rows that agree only to rounding; such a point gets its own copy instead of an older
+  computation's block, so every point holds exactly the bytes the unshared ring would hold.
+- What it saves on the way to the first token: without it every restore point copies all its rows off the card
+  (a 150k point 0.7 GiB, about 0.25 s per GiB; a warm turn takes one or two plus the final one), with it only the
+  rows no point holds yet (the new tokens and at most one partial block).
+- A point loaded from `--restore-dir` keeps its own rows (its block list is empty) until it is dropped; a disk save
+  under dedup stitches the point's rows once, for the file only.
 
 ## 8. Not there yet
 

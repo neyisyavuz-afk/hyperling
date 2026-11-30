@@ -244,8 +244,9 @@ inline uint64_t restore_snapshot_ram_bytes(const RestoreSnapshotData& snap) {
     return n;
 }
 
-inline bool validate_snapshot_against_expect(const RestoreSnapshotData& snap, const RestoreExpect& ex,
-                                             std::string& reason) {
+/// The part of a point every ring carries: its tokens, pictures and KDA state (--restore-dedup's points hold their MLA
+/// rows as shared blocks, so the rows are not part of the check - `validate_snapshot_against_expect` adds them).
+inline bool validate_snapshot_kda(const RestoreSnapshotData& snap, const RestoreExpect& ex, std::string& reason) {
     if (snap.tokens.empty() || snap.tokens.size() >= (size_t) ex.key.ctx) {
         reason = "token count " + std::to_string(snap.tokens.size()) + " out of range (0, " +
                  std::to_string(ex.key.ctx) + ")";
@@ -282,6 +283,12 @@ inline bool validate_snapshot_against_expect(const RestoreSnapshotData& snap, co
             return false;
         }
     }
+    return true;
+}
+
+inline bool validate_snapshot_against_expect(const RestoreSnapshotData& snap, const RestoreExpect& ex,
+                                             std::string& reason) {
+    if (!validate_snapshot_kda(snap, ex, reason)) return false;
     if (snap.mla_lat.size() != ex.n_mla_layers || snap.mla_kpe.size() != ex.n_mla_layers) {
         reason = "MLA layer count mismatch";
         return false;

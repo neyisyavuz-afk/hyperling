@@ -157,6 +157,9 @@ struct Options {
     std::string restore_dir;         // opt-in directory for persistent disk restore points (empty = OFF by default)
     size_t restore_dir_max_mb = 2048; // total disk cap for restore_dir in MiB (oldest .lingrp evicted)
     size_t restore_ram_mib = 2048;   // hard RAM cap for the in-memory restore points in MiB (0: off; oldest dropped first)
+    bool restore_dedup = false;      // --restore-dedup: the ring's MLA rows as content-keyed blocks (ling_snapblocks.hpp),
+                                     // shared by the points that cover them; the budget counts unique bytes and the
+                                     // points are weighed (shared start and longest prefix spared, covered marks first)
     std::string seam_dir;
     std::string mmproj_path;
     bool lane_graph = false;         // --lane-graph: a window's whole layer run is ONE graph, and a layer's CPU lane
@@ -277,10 +280,29 @@ public:
     };
     // Whether the next prefill can take cuts: the batched path, no image in it and no M-RoPE offset
     bool prefill_cuts_ok() const;
-    // With `from`: the KDA states are taken (moved) from a capture instead of read from the live layers
+    // With `from`: the KDA states are taken (moved) from a capture instead of read from the live layers.  With
+    // `with_mla` false (--restore-dedup) the MLA rows are left to copy_mla_rows, which copies only the blocks the ring
+    // does not hold yet.
     void save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
-                           const std::vector<std::pair<int64_t, uint64_t>>& pics, CutCapture* from = nullptr) const;
+                           const std::vector<std::pair<int64_t, uint64_t>>& pics, CutCapture* from = nullptr,
+                           bool with_mla = true) const;
+    // The MLA rows of the tokens [t0, t1) of every MLA layer, into buffers cut to that range (--restore-dedup's blocks)
+    void copy_mla_rows(std::vector<std::vector<uint8_t>>& lat, std::vector<std::vector<uint16_t>>& kpe, size_t t0,
+                       size_t t1) const;
     void restore_kda_snapshot(const KdaSnapshot& snap);
+    // A span of one point's rows as its blocks hold them (per MLA layer, (t1 - t0) rows)
+    struct MlaRowSpan {
+        size_t t0 = 0, t1 = 0;
+        const std::vector<std::vector<uint8_t>>* lat = nullptr;
+        const std::vector<std::vector<uint16_t>>* kpe = nullptr;
+    };
+    // restore_kda_snapshot for a point whose MLA rows are the given spans, in token order (--restore-dedup): every
+    // layer's cache gets the same bytes at the same offsets, block by block, without assembling one host buffer first
+    void restore_kda_snapshot_blocks(const KdaSnapshot& snap, const std::vector<MlaRowSpan>& spans);
+    // Moves whenever the cache's MLA rows below the live end may stop being the bytes they were (reset, a restore):
+    // a host copy of rows [0, n) taken at epoch e is byte-identical to the card's rows [0, n) while the epoch is still e
+    // (prefill and decode only ever write at or past their first position).  --restore-dedup shares blocks by it.
+    uint64_t rows_epoch() const { return rows_epoch_; }
     bool save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const;
     bool load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& out,
                            std::vector<std::string>* skipped_logs = nullptr) const;
@@ -682,6 +704,7 @@ private:
     std::unique_ptr<VisionTower> vision_;
     std::vector<Image> images_;
     int rope_delta_ = 0;
+    uint64_t rows_epoch_ = 0;   // (rows_epoch())
     bool vlent_ = false;
     std::vector<VlendSaved> vlend_saved_;
     std::thread warmup_thread_;

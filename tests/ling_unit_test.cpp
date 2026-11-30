@@ -2802,12 +2802,523 @@ static void test_sparse_fetch_protocol_threads() {
                 done_promos, reads.load(), flushes, drops);
 }
 
+// --restore-dedup: the ring's MLA rows as content-keyed blocks (ling_snapblocks.hpp) and the ring's weighed order
+// (ling_snapring.hpp).  The byte copies are the model's, so the rows are built here; what is tested is the split into
+// blocks, the keys, the references, the bytes a restore assembles (against the rows one unshared point would hold),
+// and the order the points make way in.
+// --restore-dedup exact (part H5-I): a point shares only blocks that are the card's own rows.  A simulated card whose
+// rows depend on the computation ("lineage"), as recomputed rows agree only to rounding: every point's rows must be the
+// card's bytes at its push (what the copying ring stores), shared blocks still save the copies of a continued prompt.
+static void test_restore_dedup_exact_lineage() {
+    using ling::snap::BlockRef;
+    using ling::snap::DeviceRows;
+    using ling::snap::Store;
+    const ling::snap::MlaGeom geo{2, 4, 2};   // (2 MLA layers, 4 B latent + 2 B rotary a token)
+    const uint32_t B = ling::snap::kBlockTokens;
+    const std::vector<std::pair<int64_t, uint64_t>> no_pics;
+    std::vector<int> toks((size_t) 5 * B);
+    for (size_t i = 0; i < toks.size(); ++i) toks[i] = (int) ((i * 7919) % 1000) + 3;
+
+    // the card: per layer rows; prefill(t0, t1, lineage) writes rows [t0, t1) of that computation
+    std::vector<std::vector<uint8_t>> dlat(2, std::vector<uint8_t>((size_t) 5 * B * 4));
+    std::vector<std::vector<uint16_t>> dkpe(2, std::vector<uint16_t>((size_t) 5 * B));
+    uint64_t epoch = 0;
+    auto prefill = [&](uint32_t t0, uint32_t t1, uint32_t lineage) {
+        for (uint32_t l = 0; l < 2; ++l)
+            for (uint32_t t = t0; t < t1; ++t) {
+                for (uint32_t b = 0; b < 4; ++b) dlat[l][(size_t) t * 4 + b] = (uint8_t) ((t * 31 + b + l * 5) ^ (lineage * 97));
+                dkpe[l][t] = (uint16_t) ((t * 13 + l) ^ (lineage * 1031));
+            }
+    };
+    Store st(geo);
+    DeviceRows dev;
+    uint64_t salt = 0;
+    uint64_t copied = 0;
+    struct Pt {
+        uint32_t n;
+        std::vector<BlockRef> refs;
+        std::vector<std::vector<uint8_t>> lat;   // the card's rows at the push (what the copying ring holds)
+        std::vector<std::vector<uint16_t>> kpe;
+    };
+    auto push = [&](uint32_t n, bool exact) {
+        std::vector<int> pt_toks(toks.begin(), toks.begin() + n);
+        Pt p;
+        p.n = n;
+        p.refs = st.refs_for(pt_toks, no_pics, 0, true);
+        std::vector<uint64_t> raw;
+        if (exact) raw = ling::snap::exact_keys(p.refs, dev, epoch, st, salt);
+        const auto span = Store::spans(n);
+        for (size_t i = 0; i < p.refs.size(); ++i) {
+            if (st.retain(p.refs[i].key)) continue;
+            ling::snap::Block* b = st.add(p.refs[i].key, span[i].first, span[i].second);
+            EXPECT(b != nullptr, "a block the store does not hold can be added");
+            if (b == nullptr) continue;
+            for (uint32_t l = 0; l < 2; ++l) {
+                std::memcpy(b->lat[l].data(), dlat[l].data() + (size_t) b->t0 * 4, (size_t) (b->t1 - b->t0) * 4);
+                std::memcpy(b->kpe[l].data(), dkpe[l].data() + b->t0, (size_t) (b->t1 - b->t0) * 2);
+            }
+            copied += b->t1 - b->t0;
+        }
+        if (exact) {
+            std::vector<uint64_t> fin;
+            for (const auto& r : p.refs) fin.push_back(r.key);
+            dev.set(raw, fin, epoch);
+        }
+        p.lat.assign(2, {});
+        p.kpe.assign(2, {});
+        for (uint32_t l = 0; l < 2; ++l) {
+            p.lat[l].assign(dlat[l].begin(), dlat[l].begin() + (ptrdiff_t) n * 4);
+            p.kpe[l].assign(dkpe[l].begin(), dkpe[l].begin() + (ptrdiff_t) n);
+        }
+        return p;
+    };
+    auto same = [&](const Pt& p) {
+        std::vector<std::vector<uint8_t>> lat;
+        std::vector<std::vector<uint16_t>> kpe;
+        std::string err;
+        if (!st.assemble(p.refs, p.n, lat, kpe, err)) return false;
+        return lat == p.lat && kpe == p.kpe;
+    };
+    auto restore = [&](const Pt& p) {
+        std::vector<std::vector<uint8_t>> lat;
+        std::vector<std::vector<uint16_t>> kpe;
+        std::string err;
+        EXPECT(st.assemble(p.refs, p.n, lat, kpe, err), "restore assembles: %s", err.c_str());
+        for (uint32_t l = 0; l < 2; ++l) {
+            std::copy(lat[l].begin(), lat[l].end(), dlat[l].begin());
+            std::copy(kpe[l].begin(), kpe[l].end(), dkpe[l].begin());
+        }
+        ++epoch;
+        std::vector<int> pt_toks(toks.begin(), toks.begin() + p.n);
+        std::vector<uint64_t> rk, fin;
+        for (const auto& r : st.refs_for(pt_toks, no_pics, 0, true)) rk.push_back(r.key);
+        for (const auto& r : p.refs) fin.push_back(r.key);
+        dev.set(rk, fin, epoch);
+    };
+
+    // 1. one computation, a cut and the final point: the final shares the cut's blocks
+    prefill(0, 3 * B + 100, 1);
+    const Pt a_cut = push(2 * B, true);
+    const Pt a_fin = push(3 * B + 100, true);
+    EXPECT(same(a_cut) && same(a_fin), "lineage 1: the points hold the card's rows");
+    EXPECT(copied == 3 * B + 100, "a continued prompt copies only its new rows (%llu)", (unsigned long long) copied);
+
+    // 2. the same prefix recomputed (reset, other rounding): its point must not take lineage 1's blocks
+    ++epoch;
+    prefill(0, 2 * B + 50, 2);
+    copied = 0;
+    const Pt b_fin = push(2 * B + 50, true);
+    EXPECT(same(b_fin), "lineage 2: the point holds its own rows, not lineage 1's of the same tokens");
+    EXPECT(copied == 2 * B + 50, "the recomputed rows are copied, not shared (%llu)", (unsigned long long) copied);
+    EXPECT(same(a_cut) && same(a_fin), "lineage 1's points keep their bytes");
+
+    // 3. restore lineage 1's final point and continue: shares its three whole blocks, copies the rest
+    restore(a_fin);
+    prefill(3 * B + 100, 4 * B + 10, 3);
+    copied = 0;
+    const Pt c_fin = push(4 * B + 10, true);
+    EXPECT(same(c_fin), "after a restore the continued point holds the card's rows");
+    EXPECT(copied == (4 * B + 10) - 3 * B, "restored blocks are shared (%llu copied)", (unsigned long long) copied);
+
+    // 4. a lineage block dropped meanwhile: copied again from the card under its key, bytes right
+    for (const auto& r : a_cut.refs) st.release(r.key);   // (a_cut leaves the ring)
+    for (const auto& r : a_fin.refs) st.release(r.key);   // (a_fin too: blocks 0..2 now held by c_fin only)
+    for (const auto& r : c_fin.refs) st.release(r.key);   // (and c_fin: every lineage-1/3 block is gone)
+    prefill(4 * B + 10, 4 * B + 20, 4);
+    const Pt d_fin = push(4 * B + 20, true);
+    EXPECT(same(d_fin), "a dropped lineage block comes back from the card with the card's bytes");
+    EXPECT(same(b_fin), "lineage 2's point is untouched");
+
+    // 5. the epoch moved without a known lineage (a reset): nothing is shared even where the keys agree
+    ++epoch;
+    prefill(0, 2 * B + 50, 2);   // (the very bytes of lineage 2 - but the ring cannot know that: copied, not shared)
+    copied = 0;
+    const Pt e_fin = push(2 * B + 50, true);
+    EXPECT(same(e_fin) && copied == 2 * B + 50, "an unknown lineage copies everything (%llu)", (unsigned long long) copied);
+
+    // the plain keys (before H5-I) would have shared lineage 1's blocks with a recomputation: mixed rows
+    {
+        Store st2(geo);
+        std::swap(st, st2);
+        dev.clear();
+        ++epoch;
+        prefill(0, 2 * B, 1);
+        const Pt x = push(2 * B, false);
+        ++epoch;
+        prefill(0, 2 * B + 50, 2);
+        const Pt y = push(2 * B + 50, false);
+        EXPECT(same(x) && !same(y), "plain prefix keys mix another computation's rows into a point");
+        std::swap(st, st2);
+    }
+    std::printf("PASS test_restore_dedup_exact_lineage\n");
+}
+
+static void test_restore_dedup_blocks_and_eviction() {
+    using ling::snap::BlockRef;
+    using ling::snap::Kind;
+    using ling::snap::Point;
+    using ling::snap::Store;
+    const ling::snap::MlaGeom geo{2, 36, 16};   // (2 MLA layers, 36 B latent + 16 B rotary a token)
+    const uint32_t B = ling::snap::kBlockTokens;
+    const std::vector<std::pair<int64_t, uint64_t>> no_pics;
+
+    {
+        // the split: whole blocks of kBlockTokens, then the rest as its own block
+        const auto s10 = Store::spans(10000);
+        EXPECT(s10.size() == 3 && s10[0].first == 0 && s10[0].second == B && s10[1].first == B &&
+                   s10[1].second == 2 * B && s10[2].second == 10000,
+               "spans of 10000 tokens: two whole blocks and the rest (%zu)", s10.size());
+        const auto s8 = Store::spans(2 * B);
+        EXPECT(s8.size() == 2 && s8[1].second == 2 * B, "a multiple of the block size has no rest block");
+        EXPECT(Store::spans(0).empty(), "no tokens, no blocks");
+    }
+    {
+        // the key: the token prefix up to the block's end, the pictures before it, the rotary offset and the KV format
+        std::vector<int> toks((size_t) 3 * B);
+        for (size_t i = 0; i < toks.size(); ++i) toks[i] = (int) (i % 97) + 1;
+        const uint64_t k0 = ling::snap::block_key(toks, no_pics, 0, true, B);
+        std::vector<int> diff = toks;
+        diff[B + 7] ^= 1;
+        EXPECT(ling::snap::block_key(toks, no_pics, 0, true, B) == k0, "the same prefix is the same key");
+        EXPECT(ling::snap::block_key(toks, no_pics, 0, true, 2 * B) != k0, "another end is another key");
+        EXPECT(ling::snap::block_key(diff, no_pics, 0, true, B) == k0, "a token beyond the block does not move it");
+        EXPECT(ling::snap::block_key(diff, no_pics, 0, true, 2 * B) != ling::snap::block_key(toks, no_pics, 0, true, 2 * B),
+               "a token inside the block does");
+        EXPECT(ling::snap::block_key(toks, no_pics, 5, true, B) != k0, "the rotary offset is part of it");
+        EXPECT(ling::snap::block_key(toks, no_pics, 0, false, B) != k0, "so is the KV format");
+        const std::vector<std::pair<int64_t, uint64_t>> pic_in{{100, 0xabcdefULL}}, pic_out{{2 * B, 0xabcdefULL}};
+        EXPECT(ling::snap::block_key(toks, pic_in, 0, true, B) != k0, "a picture before the end is part of it");
+        EXPECT(ling::snap::block_key(toks, pic_out, 0, true, B) == k0, "a picture after the end is not");
+        // (two points of one prefix share their blocks: the first block of a 3*B-token point and of a 5*B-token one)
+        std::vector<int> longer((size_t) 5 * B);
+        for (size_t i = 0; i < longer.size(); ++i) longer[i] = (int) (i % 97) + 1;
+        std::vector<int> shorter(toks.begin(), toks.end() - 1000);   // (the last block is its own)
+        Store st(geo);
+        const auto a = st.refs_for(shorter, no_pics, 0, true);
+        const auto b = st.refs_for(longer, no_pics, 0, true);
+        EXPECT(a.size() == 3 && b.size() == 5, "blocks of %zu and %zu tokens (%zu, %zu)", shorter.size(), longer.size(),
+               a.size(), b.size());
+        EXPECT(a[0].key == b[0].key && a[1].key == b[1].key && a[2].key != b[2].key,
+               "the whole blocks are the same key, the rest block is the shorter point's own");
+    }
+    {
+        // one copy per block: the references, and the block freed with the last of them
+        Store st(geo);
+        std::vector<int> toks((size_t) 2 * B + 100);
+        for (size_t i = 0; i < toks.size(); ++i) toks[i] = (int) (i * 3 + 1);
+        const auto refs = st.refs_for(toks, no_pics, 0, true);
+        const auto spans = Store::spans((uint32_t) toks.size());
+        EXPECT(refs.size() == 3, "three blocks for %u tokens (%zu)", 2 * B + 100, refs.size());
+        for (size_t i = 0; i < refs.size(); ++i) {
+            EXPECT(refs[i].bytes == st.span_bytes(spans[i].first, spans[i].second),
+                   "the reference's bytes are the span's");
+            EXPECT(st.add(refs[i].key, spans[i].first, spans[i].second) != nullptr, "a block is added");
+        }
+        EXPECT(st.size() == 3 && st.bytes() == refs[0].bytes + refs[1].bytes + refs[2].bytes,
+               "three unique blocks (%zu, %llu B)", st.size(), (unsigned long long) st.bytes());
+        EXPECT(st.add(refs[0].key, 0, B) == nullptr, "the same block is never added twice");
+        EXPECT(st.retain(refs[0].key) && st.find(refs[0].key)->refs == 2, "a second point holds the first block");
+        EXPECT(st.release(refs[0].key) && st.find(refs[0].key) != nullptr && st.find(refs[0].key)->refs == 1,
+               "one point lets go: the block stays, one reference left");
+        EXPECT(st.release(refs[0].key) && st.find(refs[0].key) == nullptr, "the last lets go: it is freed");
+        EXPECT(st.size() == 2 && st.bytes() == refs[1].bytes + refs[2].bytes, "two blocks left (%zu)", st.size());
+        EXPECT(!st.release(refs[0].key), "releasing a block the ring does not hold");
+        EXPECT(st.retain(refs[1].key) && st.retain(refs[1].key) && st.find(refs[1].key)->refs == 3,
+               "three points on one block");
+        EXPECT(st.release(refs[1].key) && st.release(refs[1].key) && st.find(refs[1].key) != nullptr &&
+                   st.find(refs[1].key)->refs == 1,
+               "two let go, one reference left");
+    }
+    {
+        // a restore assembles exactly the bytes one unshared point would hold, byte for byte
+        Store st(geo);
+        const uint32_t nt = 2 * B + 777;
+        std::mt19937_64 rng(0x5eed);
+        std::vector<std::vector<uint8_t>> lat(geo.n_layers);
+        std::vector<std::vector<uint16_t>> kpe(geo.n_layers);
+        for (uint32_t i = 0; i < geo.n_layers; ++i) {
+            lat[i].resize((size_t) nt * geo.lat_row_bytes);
+            kpe[i].resize((size_t) nt * (geo.kpe_row_bytes / 2));
+            for (auto& v : lat[i]) v = (uint8_t) rng();
+            for (auto& v : kpe[i]) v = (uint16_t) rng();
+        }
+        std::vector<int> toks(nt);
+        for (uint32_t i = 0; i < nt; ++i) toks[i] = (int) (i % 4093) + 1;
+        // (what Model::copy_mla_rows does: the rows [t0, t1) of every MLA layer into the block's buffers)
+        auto fill = [&](Store& s, const std::vector<BlockRef>& refs) {
+            const auto spans = Store::spans(nt);
+            for (size_t i = 0; i < refs.size(); ++i) {
+                if (s.find(refs[i].key) != nullptr) {
+                    s.retain(refs[i].key);
+                    continue;
+                }
+                ling::snap::Block* b = s.add(refs[i].key, spans[i].first, spans[i].second);
+                EXPECT(b != nullptr, "the block is added");
+                if (b == nullptr) continue;
+                for (uint32_t li = 0; li < geo.n_layers; ++li) {
+                    std::memcpy(b->lat[li].data(), lat[li].data() + (size_t) b->t0 * geo.lat_row_bytes,
+                                b->lat[li].size());
+                    std::memcpy(b->kpe[li].data(), kpe[li].data() + (size_t) b->t0 * (geo.kpe_row_bytes / 2),
+                                b->kpe[li].size() * sizeof(uint16_t));
+                }
+            }
+        };
+        const auto refs = st.refs_for(toks, no_pics, 0, true);
+        fill(st, refs);
+        std::vector<std::vector<uint8_t>> alat;
+        std::vector<std::vector<uint16_t>> akpe;
+        std::string err;
+        EXPECT(st.assemble(refs, nt, alat, akpe, err), "assemble: %s", err.c_str());
+        EXPECT(alat.size() == lat.size() && akpe.size() == kpe.size(), "every MLA layer comes back");
+        EXPECT(alat == lat, "the assembled latent rows are the point's rows, byte for byte");
+        EXPECT(akpe == kpe, "the assembled rotary rows are the point's rows, byte for byte");
+        // (a second point of the same prefix over the same blocks: retained, not copied again)
+        Store st2(geo);
+        st2 = st;
+        const uint64_t before = st2.bytes();
+        st2.retain(refs[0].key);
+        EXPECT(st2.bytes() == before && st2.find(refs[0].key)->refs == 2,
+               "a shared block costs no second copy");
+        // (a block the ring does not hold: no assembly)
+        Store empty(geo);
+        alat.clear();
+        akpe.clear();
+        EXPECT(!empty.assemble(refs, nt, alat, akpe, err), "assemble refuses a block it does not hold");
+        EXPECT(!err.empty(), "and says why: %s", err.c_str());
+        // (the list must cover the point in order: one block less, no assembly)
+        std::vector<BlockRef> shortrefs(refs.begin(), refs.end() - 1);
+        EXPECT(!st.assemble(shortrefs, nt, alat, akpe, err), "a list that stops short is refused");
+    }
+    {
+        // the order: covered marks first, then oldest; the shared point of a prefix and the longest live prefix last
+        constexpr uint64_t kTok = 4704;        // (what a token's MLA rows cost with 7 layers, q8: 512+32 + 128 B)
+        std::deque<std::vector<int>> own;      // (a deque: Point::toks points into these and stays valid)
+        auto toks_of = [&](size_t n, int salt) -> const std::vector<int>* {
+            std::vector<int> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = (int) ((i * 7 + (size_t) salt * 13) % 100000) + 1;
+            own.push_back(std::move(v));
+            return &own.back();
+        };
+        auto mk = [&](size_t n, int salt, Kind kind, uint64_t shared_key, uint64_t chain) {
+            Point p;
+            p.tokens = n;
+            p.kind = kind;
+            p.shared_key = shared_key;
+            p.toks = toks_of(n, salt);
+            p.bytes = 5900000;   // (the KDA state of a 150k point: 75 MiB over 13 points)
+            const auto spans = Store::spans((uint32_t) n);
+            for (size_t i = 0; i < spans.size(); ++i)
+                p.blocks.push_back({(chain << 32) | (uint64_t) (i + 1),
+                                    (uint64_t) (spans[i].second - spans[i].first) * kTok + ling::snap::kBlockOverhead});
+            return p;
+        };
+        std::vector<Point> ring;
+        ring.push_back(mk(8000, 1, Kind::kShared, 0x5151, 1));    // the system+tool prefix of the conversation
+        ring.push_back(mk(16384, 1, Kind::kPeriodic, 0, 1));
+        ring.push_back(mk(32768, 1, Kind::kPeriodic, 0, 1));
+        ring.push_back(mk(200000, 1, Kind::kFinal, 0, 1));        // the conversation's live prompt
+        ring.back().live_prefix = true;
+        EXPECT(ling::snap::drop_order(ring) == std::vector<size_t>({1, 2, 0, 3}),
+               "covered marks (1, 2) first, the shared point before the final one, both last");
+        EXPECT(!ling::snap::covered_by_longer(ring, 3) && ling::snap::covered_by_longer(ring, 1),
+               "the longest point covers the marks, nothing covers it");
+        EXPECT((ling::snap::spared_set(ring) == std::vector<bool>({true, false, false, true})),
+               "spared: the shared point and the longest live prefix");
+        // a vision call of its own (another chain): with a budget one point short, the covered marks make way
+        Point vision = mk(6000, 2, Kind::kFinal, 0, 2);
+        const uint64_t before = ling::snap::unique_bytes(ring, &vision);
+        ling::snap::Plan plan = ling::snap::plan_push_dedup(ring, vision, ling::snap::Limits{before - 1, 24});
+        EXPECT(plan.drop == std::vector<size_t>({1}), "one over: the oldest covered mark (%zu)", plan.drop.size());
+        plan = ling::snap::plan_push_dedup(ring, vision, ling::snap::Limits{before - 5900000 - 1, 24});
+        EXPECT(plan.drop == std::vector<size_t>({1, 2}), "two over: both covered marks make way (%zu dropped)",
+               plan.drop.size());
+        // and with a cap nothing else fits under, even the spared points make way - the shared point before the final one
+        EXPECT(ling::snap::drop_order(ring) == std::vector<size_t>({1, 2, 0, 3}), "the order holds for the tight cap too");
+        plan = ling::snap::plan_push_dedup(ring, vision, ling::snap::Limits{before / 3, 24});
+        EXPECT(plan.drop.size() == 4, "all make way but the new point (%zu)", plan.drop.size());
+        // the arriving point covers the conversation's marks itself: they go before an older point of another chain
+        std::vector<Point> ring2;
+        ring2.push_back(mk(8000, 1, Kind::kShared, 0x5151, 1));
+        ring2.push_back(mk(6000, 2, Kind::kFinal, 0, 2));    // (older, but no longer point of its chain)
+        ring2.push_back(mk(16384, 1, Kind::kPeriodic, 0, 1));
+        ring2.push_back(mk(32768, 1, Kind::kPeriodic, 0, 1));
+        Point longer = mk(200000, 1, Kind::kFinal, 0, 1);
+        const uint64_t before2 = ling::snap::unique_bytes(ring2, &longer);
+        plan = ling::snap::plan_push_dedup(ring2, longer, ling::snap::Limits{before2 - 1, 24});
+        EXPECT(plan.drop == std::vector<size_t>({2}), "one over: the covered mark, not the older scout (%zu)",
+               plan.drop.size());
+        plan = ling::snap::plan_push_dedup(ring2, longer, ling::snap::Limits{before2 - 5900000 - 1, 24});
+        EXPECT(plan.drop == std::vector<size_t>({2, 3}), "two over: both covered marks (%zu)", plan.drop.size());
+    }
+    {
+        // the rebuild: the vision call and the 85k summary of a compaction push the ring over; the shared point of the
+        // conversation stays, so the rebuild (the same system+tools prefix, then the new messages) restores from it
+        constexpr uint64_t kTok = 4704;
+        std::deque<std::vector<int>> own;
+        auto toks_of = [&](size_t n, int salt) -> const std::vector<int>* {
+            std::vector<int> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = (int) ((i * 11 + (size_t) salt * 17) % 200000) + 1;
+            own.push_back(std::move(v));
+            return &own.back();
+        };
+        auto mk = [&](size_t n, int salt, Kind kind, uint64_t shared_key, uint64_t chain) {
+            Point p;
+            p.tokens = n;
+            p.kind = kind;
+            p.shared_key = shared_key;
+            p.toks = toks_of(n, salt);
+            p.bytes = 5900000;   // (the KDA state of a 150k point: 75 MiB over 13 points)
+            const auto spans = Store::spans((uint32_t) n);
+            for (size_t i = 0; i < spans.size(); ++i)
+                p.blocks.push_back({(chain << 32) | (uint64_t) (i + 1),
+                                    (uint64_t) (spans[i].second - spans[i].first) * kTok + ling::snap::kBlockOverhead});
+            return p;
+        };
+        std::vector<Point> ring;
+        auto push = [&](const Point& p, uint64_t cap) {
+            const ling::snap::Plan plan = ling::snap::plan_push_dedup(ring, p, ling::snap::Limits{cap, 24});
+            EXPECT(!plan.refuse_incoming, "the point of %llu tokens fits (%llu MiB cap)", (unsigned long long) p.tokens,
+                   (unsigned long long) (cap >> 20));
+            for (auto it = plan.drop.rbegin(); it != plan.drop.rend(); ++it) ring.erase(ring.begin() + (ptrdiff_t) *it);
+            ring.push_back(p);
+            EXPECT(ling::snap::unique_bytes(ring) <= cap, "the ring stays under the cap (%llu of %llu B)",
+                   (unsigned long long) ling::snap::unique_bytes(ring), (unsigned long long) cap);
+        };
+        // (first pass under no bound: what the whole ring would hold; then a cap 50 MiB under it - room for some of the
+        // marks but not all of them)
+        uint64_t cap = 8ULL << 30;
+        for (int pass = 0; pass < 2; ++pass) {
+            ring.clear();
+            push(mk(8000, 1, Kind::kShared, 0x5151, 1), cap);
+            for (size_t nt = 16384; nt <= 200000; nt += 16384) push(mk(nt, 1, Kind::kPeriodic, 0, 1), cap);
+            push(mk(200000, 1, Kind::kFinal, 0, 1), cap);
+            push(mk(6000, 2, Kind::kFinal, 0, 2), cap);      // a picture request in between
+            push(mk(85000, 3, Kind::kFinal, 0, 3), cap);     // the compaction's summary
+            if (pass == 0) cap = ling::snap::unique_bytes(ring) - (50ULL << 20);
+        }
+        // (the conversation's shared point is still there, and its 200k point too)
+        size_t shared_at = ring.size(), final_at = ring.size();
+        for (size_t i = 0; i < ring.size(); ++i) {
+            if (ring[i].kind == Kind::kShared && ring[i].shared_key == 0x5151) shared_at = i;
+            if (ring[i].tokens == 200000) final_at = i;
+        }
+        EXPECT(shared_at < ring.size(), "the shared point of the conversation survived the scout and the summary");
+        EXPECT(final_at < ring.size(), "so did the conversation's longest point");
+        EXPECT(ring.size() < 17, "and the ring did not keep every mark (%zu points)", ring.size());
+        // the rebuild: the same prefix, then the new messages - the shared point is the longest one a rebuild matches
+        const std::vector<int> prefix(ring[shared_at].toks->begin(), ring[shared_at].toks->end());
+        std::vector<int> rebuild = prefix;
+        for (size_t i = 0; i < 40000; ++i) rebuild.push_back((int) (i % 999) + 1);
+        size_t best = ring.size(), best_len = 0;
+        for (size_t i = 0; i < ring.size(); ++i) {
+            const std::vector<int>& t = *ring[i].toks;
+            if (t.size() >= rebuild.size() || t.size() <= best_len) continue;
+            if (std::equal(t.begin(), t.end(), rebuild.begin())) {
+                best = i;
+                best_len = t.size();
+            }
+        }
+        EXPECT(best < ring.size() && ring[best].kind == Kind::kShared && best_len == 8000,
+               "the rebuild restores from the shared point (%zu tokens, kind %s)", best_len,
+               best < ring.size() ? ling::snap::kind_name(ring[best].kind) : "none");
+    }
+    {
+        // the budget, push after push: a 150k conversation in 16k steps under the 2 GiB default - and what dedup buys
+        const ling::sys::RestoreExpect cfg = []() {
+            ling::sys::RestoreExpect e;
+            e.key.ctx = 262144;
+            e.vocab = 155000;
+            e.n_kda_layers = 35;
+            e.n_mla_layers = 7;
+            e.kda_state_bytes = 128 * 8 * 8 * sizeof(float);
+            e.kda_conv_bytes = 3 * (16 * 128) * 3 * sizeof(float);
+            e.mla_lat_row_bytes = 512 + 32;
+            e.mla_kpe_row_bytes = 64 * sizeof(uint16_t);
+            return e;
+        }();
+        const uint64_t cap = 2048ULL << 20;
+        std::deque<std::vector<int>> own;
+        auto toks_of = [&](size_t n) -> const std::vector<int>* {
+            std::vector<int> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = (int) (i % 100000) + 1;
+            own.push_back(std::move(v));
+            return &own.back();
+        };
+        Store st(ling::snap::MlaGeom{cfg.n_mla_layers, cfg.mla_lat_row_bytes, cfg.mla_kpe_row_bytes});
+        std::vector<Point> ring;        // (--restore-dedup)
+        std::vector<Point> plain;       // (as before: every point its own rows)
+        auto mk = [&](size_t n, Kind kind, uint64_t shared_key, uint64_t chain) {
+            Point p;
+            p.tokens = n;
+            p.kind = kind;
+            p.shared_key = shared_key;
+            p.toks = toks_of(n);
+            uint64_t full = 0, kda = 0;
+            EXPECT(ling::sys::restore_snapshot_ram_estimate(cfg, n, 0, true, full), "the full estimate at %zu", n);
+            EXPECT(ling::sys::restore_snapshot_ram_estimate(cfg, n, 0, false, kda), "the KDA-only estimate at %zu", n);
+            p.bytes = kda;   // (a dedup point's own bytes: its KDA state, the tokens - its rows are the blocks)
+            const auto spans = Store::spans((uint32_t) n);
+            for (size_t i = 0; i < spans.size(); ++i)
+                p.blocks.push_back({(chain << 32) | (uint64_t) (i + 1), st.span_bytes(spans[i].first, spans[i].second)});
+            return std::make_pair(p, full);
+        };
+        uint64_t worst = 0, worst_plain = 0;
+        for (size_t nt = 16384; nt <= 150000; nt += 16384) {
+            const auto made = mk(nt, Kind::kPeriodic, 0, 1);
+            const Point& p = made.first;
+            Point q = p;
+            q.blocks.clear();
+            q.bytes = made.second;   // (without dedup: the rows as well)
+            const ling::snap::Plan plan = ling::snap::plan_push_dedup(ring, p, ling::snap::Limits{cap, 24});
+            EXPECT(!plan.refuse_incoming, "the point at %zu tokens fits", nt);
+            for (auto it = plan.drop.rbegin(); it != plan.drop.rend(); ++it) ring.erase(ring.begin() + (ptrdiff_t) *it);
+            ring.push_back(p);
+            const ling::snap::Plan pplan = ling::snap::plan_push(plain, q, ling::snap::Limits{cap, 24});
+            EXPECT(!pplan.refuse_incoming, "the same point without dedup fits");
+            for (auto it = pplan.drop.rbegin(); it != pplan.drop.rend(); ++it) plain.erase(plain.begin() + (ptrdiff_t) *it);
+            plain.push_back(q);
+            const uint64_t u = ling::snap::unique_bytes(ring);
+            worst = std::max(worst, u);
+            EXPECT(u <= cap, "the ring stays under the cap at %zu tokens (%llu of %llu B)", nt, (unsigned long long) u,
+                   (unsigned long long) cap);
+            uint64_t psum = 0;
+            for (const auto& a : plain) psum += a.bytes;
+            worst_plain = std::max(worst_plain, psum);
+            EXPECT(psum <= cap, "the ring without dedup stays under it too (%llu B)", (unsigned long long) psum);
+        }
+        EXPECT(ring.size() == 9, "dedup holds every point of the chain (%zu)", ring.size());
+        EXPECT(plain.size() <= 3, "without it, three of ten (%zu)", plain.size());
+        EXPECT(ling::snap::logical_bytes(ring) > 3 * ling::snap::unique_bytes(ring),
+               "the same points would cost over three times as much unshared (%llu vs %llu B)",
+               (unsigned long long) ling::snap::logical_bytes(ring), (unsigned long long) ling::snap::unique_bytes(ring));
+        EXPECT(worst_plain > 3 * worst / 4, "the plain ring's budget was used (%llu B)", (unsigned long long) worst_plain);
+        // (a point's own bytes are its KDA state: the rows live in the blocks)
+        uint64_t kda_only = 0;
+        EXPECT(ling::sys::restore_snapshot_ram_estimate(cfg, 150000, 0, false, kda_only), "the KDA-only estimate");
+        ling::sys::RestoreSnapshotData sp;
+        sp.tokens.assign(150000, 7);
+        sp.states.assign(cfg.n_kda_layers, std::vector<float>(cfg.kda_state_bytes / sizeof(float)));
+        sp.convs.assign(cfg.n_kda_layers, std::vector<float>(cfg.kda_conv_bytes / sizeof(float)));
+        EXPECT(ling::sys::restore_snapshot_ram_bytes(sp) == kda_only,
+               "a dedup point's own bytes are the KDA state (%llu vs %llu B)",
+               (unsigned long long) ling::sys::restore_snapshot_ram_bytes(sp), (unsigned long long) kda_only);
+        std::string reason;
+        EXPECT(ling::sys::validate_snapshot_kda(sp, cfg, reason),
+               "and it validates as a point of the ring: %s", reason.c_str());
+        EXPECT(!ling::sys::validate_snapshot_against_expect(sp, cfg, reason),
+               "while the full check wants the rows it no longer carries");
+    }
+    std::printf("PASS test_restore_dedup_blocks_and_eviction (one copy per block, the bytes back, covered marks first)\n");
+}
+
 int main() {
     test_expert_slot_order_regression();
     test_ram_snapshot_restore_decision();
     test_restore_validation_and_model_keys();
     test_restore_dir_cap_eviction();
     test_restore_ram_budget_and_eviction();
+    test_restore_dedup_blocks_and_eviction();
+    test_restore_dedup_exact_lineage();
     test_ram_budget_cgroup();
     test_split_gguf_fingerprint();
     test_gguf_fingerprint_depth();

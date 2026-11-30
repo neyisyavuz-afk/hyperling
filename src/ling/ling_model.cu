@@ -2023,6 +2023,7 @@ Model::~Model() {
 }
 
 void Model::reset() {
+    ++rows_epoch_;   // (the rows get recomputed from position 0: no earlier host copy names them any more)
     const Config& c = c_;
     const int DI = c.d_inner(), H = c.n_head;
     const size_t cs = (size_t) 3 * (size_t) (c.d_conv - 1) * (size_t) DI * sizeof(float);
@@ -7141,7 +7142,8 @@ bool Model::prefill_cuts_ok() const {
 }
 
 void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
-                              const std::vector<std::pair<int64_t, uint64_t>>& pics, CutCapture* from) const {
+                              const std::vector<std::pair<int64_t, uint64_t>>& pics, CutCapture* from,
+                              bool with_mla) const {
     const Config& c = c_;
     const size_t st_elems = (size_t) c.n_head * (size_t) c.kda_head * (size_t) c.kda_head;
     const size_t cs_elems = (size_t) 3 * (size_t) c.d_inner() * (size_t) (c.d_conv - 1);
@@ -7175,7 +7177,7 @@ void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
             CK(cudaMemcpyAsync(cv.data(), l.conv_state, cs_elems * sizeof(float), cudaMemcpyDeviceToHost, gp.s));
             snap.states.push_back(std::move(sv));
             snap.convs.push_back(std::move(cv));
-        } else if (n_tok > 0) {
+        } else if (n_tok > 0 && with_mla) {
             std::vector<uint8_t> lv(n_tok * lat_row_b);
             std::vector<uint16_t> kv(n_tok * (size_t) c.n_rot);
             CK(cudaMemcpyAsync(lv.data(), l.lat, lv.size(), cudaMemcpyDeviceToHost, gp.s));
@@ -7191,6 +7193,7 @@ void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
 }
 
 void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
+    ++rows_epoch_;   // (before any check: whatever happens below, the rows are no longer what they were)
     const Config& c = c_;
     const size_t st_elems = (size_t) c.n_head * (size_t) c.kda_head * (size_t) c.kda_head;
     const size_t cs_elems = (size_t) 3 * (size_t) c.d_inner() * (size_t) (c.d_conv - 1);
@@ -7218,6 +7221,102 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
             CK(cudaMemcpyAsync(l.lat, snap.mla_lat[mi].data(), snap.mla_lat[mi].size(), cudaMemcpyHostToDevice, gp.s));
             CK(cudaMemcpyAsync(l.k_pe, snap.mla_kpe[mi].data(), snap.mla_kpe[mi].size() * sizeof(uint16_t),
                                cudaMemcpyHostToDevice, gp.s));
+            ++mi;
+        }
+    }
+    for (auto& gp : gpus_) {
+        set_dev(gp.dev);
+        CK(cudaStreamSynchronize(gp.s));
+    }
+    rope_delta_ = snap.rope_delta;
+    images_.clear();
+    mtp_done_ = 0;
+    mtp_tokens_ = snap.tokens;
+}
+
+void Model::copy_mla_rows(std::vector<std::vector<uint8_t>>& lat, std::vector<std::vector<uint16_t>>& kpe, size_t t0,
+                          size_t t1) const {
+    const Config& c = c_;
+    const size_t lat_row_b = o_.kv_q8 ? (size_t) c.kv_lora + (size_t) (c.kv_lora / 32) * 2
+                                      : (size_t) c.kv_lora * sizeof(uint16_t);
+    const size_t kpe_row = (size_t) c.n_rot;
+    const size_t n = t1 > t0 ? t1 - t0 : 0;
+    // (resize, not assign: a block's buffers come allocated at their size from the store - kept, not made twice;
+    // every byte is overwritten below)
+    lat.resize(restore_expect_.n_mla_layers);
+    kpe.resize(restore_expect_.n_mla_layers);
+    size_t mi = 0;
+    for (int il = 0; il < c.n_layers && mi < lat.size(); ++il) {
+        const Layer& l = layers_[(size_t) il];
+        if (l.kda) continue;
+        const Gpu& gp = gpus_[(size_t) l.dev_idx];
+        cudaSetDevice(gp.dev);
+        lat[mi].resize(n * lat_row_b);
+        kpe[mi].resize(n * kpe_row);
+        if (n > 0) {
+            CK(cudaMemcpyAsync(lat[mi].data(), (const uint8_t*) l.lat + t0 * lat_row_b, n * lat_row_b,
+                               cudaMemcpyDeviceToHost, gp.s));
+            CK(cudaMemcpyAsync(kpe[mi].data(), l.k_pe + t0 * kpe_row, n * kpe_row * sizeof(uint16_t),
+                               cudaMemcpyDeviceToHost, gp.s));
+        }
+        ++mi;
+    }
+    for (const auto& gp : gpus_) {
+        cudaSetDevice(gp.dev);
+        CK(cudaStreamSynchronize(gp.s));
+    }
+}
+
+void Model::restore_kda_snapshot_blocks(const KdaSnapshot& snap, const std::vector<MlaRowSpan>& spans) {
+    ++rows_epoch_;   // (before any check: whatever happens below, the rows are no longer what they were)
+    const Config& c = c_;
+    const size_t st_elems = (size_t) c.n_head * (size_t) c.kda_head * (size_t) c.kda_head;
+    const size_t cs_elems = (size_t) 3 * (size_t) c.d_inner() * (size_t) (c.d_conv - 1);
+    const size_t lat_row_b = o_.kv_q8 ? (size_t) c.kv_lora + (size_t) (c.kv_lora / 32) * 2
+                                      : (size_t) c.kv_lora * sizeof(uint16_t);
+    const size_t kpe_row = (size_t) c.n_rot;
+    std::string reason;
+    if (!sys::validate_snapshot_kda(snap, restore_expect_, reason))
+        throw std::runtime_error("restore_kda_snapshot: " + reason);
+    if (snap.kv_q8 != o_.kv_q8 || snap.states.size() != restore_expect_.n_kda_layers ||
+        snap.convs.size() != restore_expect_.n_kda_layers) {
+        throw std::runtime_error("restore_kda_snapshot: layer or KV format mismatch");
+    }
+    for (size_t i = 0; i < snap.states.size(); ++i) {
+        if (snap.states[i].size() != st_elems || snap.convs[i].size() != cs_elems)
+            throw std::runtime_error("restore_kda_snapshot: KDA buffer size mismatch");
+    }
+    // the spans are the point's rows in token order, whole, and each layer's buffers are exactly its rows
+    size_t at = 0;
+    for (const MlaRowSpan& s : spans) {
+        if (s.lat == nullptr || s.kpe == nullptr || s.t0 != at || s.t1 < s.t0 || s.t1 > snap.tokens.size() ||
+            s.lat->size() != restore_expect_.n_mla_layers || s.kpe->size() != restore_expect_.n_mla_layers)
+            throw std::runtime_error("restore_kda_snapshot: the row spans do not cover the point");
+        for (uint32_t i = 0; i < restore_expect_.n_mla_layers; ++i) {
+            if ((*s.lat)[i].size() != (s.t1 - s.t0) * lat_row_b || (*s.kpe)[i].size() != (s.t1 - s.t0) * kpe_row)
+                throw std::runtime_error("restore_kda_snapshot: a row span's buffers are not its rows");
+        }
+        at = s.t1;
+    }
+    if (at != snap.tokens.size()) throw std::runtime_error("restore_kda_snapshot: the row spans stop short");
+    size_t ki = 0, mi = 0;
+    for (int il = 0; il < c.n_layers; ++il) {
+        Layer& l = layers_[(size_t) il];
+        Gpu& gp = gpus_[(size_t) l.dev_idx];
+        set_dev(gp.dev);
+        if (l.kda) {
+            CK(cudaMemcpyAsync(l.state, snap.states[ki].data(), st_elems * sizeof(float), cudaMemcpyHostToDevice, gp.s));
+            CK(cudaMemcpyAsync(l.conv_state, snap.convs[ki].data(), cs_elems * sizeof(float), cudaMemcpyHostToDevice, gp.s));
+            ++ki;
+        } else {
+            for (const MlaRowSpan& s : spans) {
+                const size_t n = s.t1 - s.t0;
+                if (n == 0) continue;
+                CK(cudaMemcpyAsync((uint8_t*) l.lat + s.t0 * lat_row_b, (*s.lat)[mi].data(), n * lat_row_b,
+                                   cudaMemcpyHostToDevice, gp.s));
+                CK(cudaMemcpyAsync(l.k_pe + s.t0 * kpe_row, (*s.kpe)[mi].data(), n * kpe_row * sizeof(uint16_t),
+                                   cudaMemcpyHostToDevice, gp.s));
+            }
             ++mi;
         }
     }
