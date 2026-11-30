@@ -1863,7 +1863,7 @@ static void print_usage(FILE* f) {
                  "          [--warm-min-tokens N] [--warm-blend F] [--promo-hyst F] [--promo-margin F] [--promo-decay F]\n"
                  "          [--promo-budget N] [--profile-out PATH [--profile-save-every N]]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop] [--sampling host|gpu]\n"
-                 "          [--mtp-catchup full|kv] [--mtp-window N] [--lookup-min-gram 2..8] [--lookup-gate on|off] [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
+                 "          [--mtp-catchup full|kv] [--mtp-window N] [--lookup-min-gram 2..16] [--lookup-gate on|off] [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
                  "          [--restore-dir DIR [--restore-dir-max-mb N]] [--restore-ram-mib N] [--restore-dedup] [--onepass-cuts] [--lane-graph]\n"
                  "(docs/LING.md: setting it up and its options)\n");
@@ -2084,7 +2084,7 @@ int main(int argc, char** argv) {
         } else if (a == "--lookup-min-gram") {
             const std::string v = val("--lookup-min-gram");
             size_t used = 0; long n = std::stol(v, &used);
-            if (used != v.size() || n < 2 || n > 8) throw std::runtime_error("invalid --lookup-min-gram " + v);
+            if (used != v.size() || n < 2 || n > 16) throw std::runtime_error("invalid --lookup-min-gram " + v);
             opt.lookup_min_gram = (int) n;
         } else if (a == "--lookup-gate") {
             const std::string v = val("--lookup-gate");

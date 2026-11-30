@@ -1778,6 +1778,20 @@ static void test_spec_helpers() {
     EXPECT(d == std::vector<int>({9, 1}), "longest suffix and continuation");
     suffix_draft(h, 3, 2, 4, d);
     EXPECT(d.empty(), "minimum gram");
+    {   // --lookup-min-gram above 8: hist 100..111 7 100..110, current 111 - the suffix 100..111 (12 tokens) recurs
+        std::vector<int> h2;
+        for (int i = 0; i < 12; ++i) h2.push_back(100 + i);
+        h2.push_back(7);
+        for (int i = 0; i < 11; ++i) h2.push_back(100 + i);
+        suffix_draft(h2, 111, 2, 10, d);
+        EXPECT(d == std::vector<int>({7, 100}), "min gram 10: the 12-token match drafts its continuation");
+        suffix_draft(h2, 111, 2, 12, d);
+        EXPECT(d == std::vector<int>({7, 100}), "min gram 12: still a match");
+        suffix_draft(h2, 111, 2, 13, d);
+        EXPECT(d.empty(), "min gram 13: no 13-token match");
+        suffix_draft(h2, 111, 2, 8, d);
+        EXPECT(d == std::vector<int>({7, 100}), "min gram 8: unchanged (longest up to 8 first)");
+    }
     LookupGate gate;
     for (int i = 0; i < 6; ++i) gate.observe(0, 1);
     EXPECT(!gate.allow(true), "low acceptance pauses lookup");

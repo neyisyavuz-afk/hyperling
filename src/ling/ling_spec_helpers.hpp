@@ -16,7 +16,8 @@ inline void suffix_draft(const std::vector<int>& hist, int current, int max_k, i
     if (max_k <= 0 || n < 4) return;
     auto at = [&](size_t i) { return i == hist.size() ? current : hist[i]; };
     const size_t lo = n > 16384 ? n - 16384 : 0;
-    for (size_t g = std::min<size_t>(8, n - 1); g >= (size_t) min_gram; --g) {
+    // the longest suffix first: up to 8 tokens, or up to min_gram where that is longer (--lookup-min-gram 9..16)
+    for (size_t g = std::min<size_t>(std::max<size_t>(8, (size_t) min_gram), n - 1); g >= (size_t) min_gram; --g) {
         if (n < g + 2) continue;
         for (size_t pos = n - g - 1;; --pos) {
             bool eq = true;
