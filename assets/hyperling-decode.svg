@@ -1,55 +1,48 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img" aria-label="Decode tokens per second by context depth">
-<rect width="760" height="420" fill="#fcfcfb"/>
-<text x="64" y="28" font-size="16" font-weight="600" fill="#0b0b0b">Decode speed by context depth (tokens/s)</text>
-<text x="64" y="47" font-size="12" fill="#52514e">RTX 3090 Ti 24 GB, Ryzen 9 5900X, DDR4-3200 2ch, 54 GiB RAM limit; Ling rows single runs</text>
-<line x1="64" x2="736" y1="308.0" y2="308.0" stroke="#e6e5e0" stroke-width="1"/>
-<text x="56" y="312.0" font-size="11" fill="#52514e" text-anchor="end">0</text>
-<line x1="64" x2="736" y1="273.1" y2="273.1" stroke="#e6e5e0" stroke-width="1"/>
-<text x="56" y="277.1" font-size="11" fill="#52514e" text-anchor="end">20</text>
-<line x1="64" x2="736" y1="238.3" y2="238.3" stroke="#e6e5e0" stroke-width="1"/>
-<text x="56" y="242.3" font-size="11" fill="#52514e" text-anchor="end">40</text>
-<line x1="64" x2="736" y1="203.4" y2="203.4" stroke="#e6e5e0" stroke-width="1"/>
-<text x="56" y="207.4" font-size="11" fill="#52514e" text-anchor="end">60</text>
-<line x1="64" x2="736" y1="168.6" y2="168.6" stroke="#e6e5e0" stroke-width="1"/>
-<text x="56" y="172.6" font-size="11" fill="#52514e" text-anchor="end">80</text>
-<line x1="64" x2="736" y1="133.7" y2="133.7" stroke="#e6e5e0" stroke-width="1"/>
-<text x="56" y="137.7" font-size="11" fill="#52514e" text-anchor="end">100</text>
-<line x1="64" x2="736" y1="98.9" y2="98.9" stroke="#e6e5e0" stroke-width="1"/>
-<text x="56" y="102.9" font-size="11" fill="#52514e" text-anchor="end">120</text>
-<line x1="64" x2="736" y1="64.0" y2="64.0" stroke="#e6e5e0" stroke-width="1"/>
-<text x="56" y="68.0" font-size="11" fill="#52514e" text-anchor="end">140</text>
-<text x="93.2" y="326" font-size="11" fill="#52514e" text-anchor="middle">40k</text>
-<text x="210.1" y="326" font-size="11" fill="#52514e" text-anchor="middle">80k</text>
-<text x="385.4" y="326" font-size="11" fill="#52514e" text-anchor="middle">140k</text>
-<text x="414.6" y="326" font-size="11" fill="#52514e" text-anchor="middle">150k</text>
-<text x="560.7" y="326" font-size="11" fill="#52514e" text-anchor="middle">200k</text>
-<text x="706.8" y="326" font-size="11" fill="#52514e" text-anchor="middle">250k</text>
-<text x="400" y="344" font-size="11" fill="#52514e" text-anchor="middle">context depth (tokens), window 262,144</text>
-<polyline points="93.2,95.5 210.1,120.8 385.4,139.1 414.6,134.8 560.7,163.3 706.8,149.1" fill="none" stroke="#2a78d6" stroke-width="2" stroke-linejoin="round"/>
-<circle cx="93.2" cy="95.5" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"><title>HyperLing (Ling-3.2-air Maya-L IQ3_S): 121.9 tok/s at 40k</title></circle>
-<circle cx="210.1" cy="120.8" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"><title>HyperLing (Ling-3.2-air Maya-L IQ3_S): 107.4 tok/s at 80k</title></circle>
-<circle cx="385.4" cy="139.1" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"><title>HyperLing (Ling-3.2-air Maya-L IQ3_S): 96.9 tok/s at 140k</title></circle>
-<circle cx="414.6" cy="134.8" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"><title>HyperLing (Ling-3.2-air Maya-L IQ3_S): 99.4 tok/s at 150k</title></circle>
-<circle cx="560.7" cy="163.3" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"><title>HyperLing (Ling-3.2-air Maya-L IQ3_S): 83 tok/s at 200k</title></circle>
-<circle cx="706.8" cy="149.1" r="4" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"><title>HyperLing (Ling-3.2-air Maya-L IQ3_S): 91.2 tok/s at 250k</title></circle>
-<polyline points="93.2,225.4 210.1,253.3 385.4,248.9 560.7,264.4 706.8,279.2" fill="none" stroke="#eb6834" stroke-width="2" stroke-linejoin="round"/>
-<circle cx="93.2" cy="225.4" r="4" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"><title>Maya v1.1.84, config only (same model and quant): 47.4 tok/s at 40k</title></circle>
-<circle cx="210.1" cy="253.3" r="4" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"><title>Maya v1.1.84, config only (same model and quant): 31.4 tok/s at 80k</title></circle>
-<circle cx="385.4" cy="248.9" r="4" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"><title>Maya v1.1.84, config only (same model and quant): 33.9 tok/s at 140k</title></circle>
-<circle cx="560.7" cy="264.4" r="4" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"><title>Maya v1.1.84, config only (same model and quant): 25 tok/s at 200k</title></circle>
-<circle cx="706.8" cy="279.2" r="4" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"><title>Maya v1.1.84, config only (same model and quant): 16.5 tok/s at 250k</title></circle>
-<polyline points="93.2,125.7 210.1,130.2 385.4,118.2 560.7,143.3 706.8,133.0" fill="none" stroke="#1baf7a" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6 4"/>
-<circle cx="93.2" cy="125.7" r="4" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"><title>For scale: Qwen3.8 Flash Next IQ3_XXS on Strata (another model, median of 3): 104.6 tok/s at 40k</title></circle>
-<circle cx="210.1" cy="130.2" r="4" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"><title>For scale: Qwen3.8 Flash Next IQ3_XXS on Strata (another model, median of 3): 102 tok/s at 80k</title></circle>
-<circle cx="385.4" cy="118.2" r="4" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"><title>For scale: Qwen3.8 Flash Next IQ3_XXS on Strata (another model, median of 3): 108.9 tok/s at 140k</title></circle>
-<circle cx="560.7" cy="143.3" r="4" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"><title>For scale: Qwen3.8 Flash Next IQ3_XXS on Strata (another model, median of 3): 94.5 tok/s at 200k</title></circle>
-<circle cx="706.8" cy="133.0" r="4" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"><title>For scale: Qwen3.8 Flash Next IQ3_XXS on Strata (another model, median of 3): 100.4 tok/s at 250k</title></circle>
-<text x="700.8" y="169.1" font-size="12" font-weight="600" fill="#0b0b0b" text-anchor="end">HyperLing 91.2</text>
-<text x="700.8" y="269.2" font-size="12" font-weight="600" fill="#0b0b0b" text-anchor="end">Maya v1.1.84 16.5</text>
-<line x1="64" x2="86" y1="374" y2="374" stroke="#2a78d6" stroke-width="2"/>
-<text x="94" y="378" font-size="11" fill="#0b0b0b">HyperLing (Ling-3.2-air Maya-L IQ3_S)</text>
-<line x1="64" x2="86" y1="390" y2="390" stroke="#eb6834" stroke-width="2"/>
-<text x="94" y="394" font-size="11" fill="#0b0b0b">Maya v1.1.84, config only (same model and quant)</text>
-<line x1="64" x2="86" y1="406" y2="406" stroke="#1baf7a" stroke-width="2" stroke-dasharray="6 4"/>
-<text x="94" y="410" font-size="11" fill="#0b0b0b">For scale: Qwen3.8 Flash Next IQ3_XXS on Strata (another model, median of 3)</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="385" viewBox="0 0 800 385" role="img" aria-labelledby="heading method" font-family="system-ui, sans-serif" fill="#20232a">
+<rect width="800" height="385" fill="#fcfcfb"/>
+<text id="heading" x="58" y="28" font-size="18" font-weight="700">HyperLing v0.2.0 vs. v0.1.0</text>
+<text id="method" x="58" y="49" font-size="13">OpenAI-compatible server gate · median of three runs per depth</text>
+<text x="58" y="69" font-size="12">RTX 3090 Ti 24 GB at 350 W · gpu-unlock · Ryzen 9 5900X · 128 GB DDR4-3200 · 54 GiB engine cap</text>
+<text x="58" y="89" font-size="11">Decode (tokens/s)</text>
+<path d="M 58 283.0 H 764" stroke="#dedfe1"/>
+<text x="49" y="287.0" font-size="11" text-anchor="end">0</text>
+<path d="M 58 257.1 H 764" stroke="#dedfe1"/>
+<text x="49" y="261.1" font-size="11" text-anchor="end">20</text>
+<path d="M 58 231.3 H 764" stroke="#dedfe1"/>
+<text x="49" y="235.3" font-size="11" text-anchor="end">40</text>
+<path d="M 58 205.4 H 764" stroke="#dedfe1"/>
+<text x="49" y="209.4" font-size="11" text-anchor="end">60</text>
+<path d="M 58 179.6 H 764" stroke="#dedfe1"/>
+<text x="49" y="183.6" font-size="11" text-anchor="end">80</text>
+<path d="M 58 153.7 H 764" stroke="#dedfe1"/>
+<text x="49" y="157.7" font-size="11" text-anchor="end">100</text>
+<path d="M 58 127.9 H 764" stroke="#dedfe1"/>
+<text x="49" y="131.9" font-size="11" text-anchor="end">120</text>
+<path d="M 58 102.0 H 764" stroke="#dedfe1"/>
+<text x="49" y="106.0" font-size="11" text-anchor="end">140</text>
+<text x="74.0" y="302" font-size="11" text-anchor="middle">40k</text>
+<text x="202.4" y="302" font-size="11" text-anchor="middle">80k</text>
+<text x="395.0" y="302" font-size="11" text-anchor="middle">140k</text>
+<text x="427.0" y="302" font-size="11" text-anchor="middle">150k</text>
+<text x="587.5" y="302" font-size="11" text-anchor="middle">200k</text>
+<text x="748.0" y="302" font-size="11" text-anchor="middle">250k</text>
+<text x="411.0" y="322" font-size="11" text-anchor="middle">Context depth (tokens) · 262,144-token window</text>
+<polyline points="74.0,140.3 202.4,148.9 395.0,165.6 427.0,166.8 587.5,172.8 748.0,170.0" fill="none" stroke="#2462a2" stroke-width="2"/>
+<circle cx="74.0" cy="140.3" r="4.5" fill="#2462a2" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.1.0 · 110.4 tok/s at 40k</title></circle>
+<circle cx="202.4" cy="148.9" r="4.5" fill="#2462a2" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.1.0 · 103.7 tok/s at 80k</title></circle>
+<circle cx="395.0" cy="165.6" r="4.5" fill="#2462a2" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.1.0 · 90.8 tok/s at 140k</title></circle>
+<circle cx="427.0" cy="166.8" r="4.5" fill="#2462a2" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.1.0 · 89.9 tok/s at 150k</title></circle>
+<circle cx="587.5" cy="172.8" r="4.5" fill="#2462a2" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.1.0 · 85.2 tok/s at 200k</title></circle>
+<circle cx="748.0" cy="170.0" r="4.5" fill="#2462a2" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.1.0 · 87.4 tok/s at 250k</title></circle>
+<path d="M 58 351 h 21" stroke="#2462a2" stroke-width="2"/>
+<text x="88" y="355" font-size="12">HyperLing v0.1.0</text>
+<polyline points="74.0,131.1 202.4,137.2 395.0,140.7 427.0,146.6 587.5,157.9 748.0,159.3" fill="none" stroke="#147459" stroke-width="2"/>
+<circle cx="74.0" cy="131.1" r="4.5" fill="#147459" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.2.0 · 117.5 tok/s at 40k</title></circle>
+<circle cx="202.4" cy="137.2" r="4.5" fill="#147459" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.2.0 · 112.8 tok/s at 80k</title></circle>
+<circle cx="395.0" cy="140.7" r="4.5" fill="#147459" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.2.0 · 110.1 tok/s at 140k</title></circle>
+<circle cx="427.0" cy="146.6" r="4.5" fill="#147459" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.2.0 · 105.5 tok/s at 150k</title></circle>
+<circle cx="587.5" cy="157.9" r="4.5" fill="#147459" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.2.0 · 96.8 tok/s at 200k</title></circle>
+<circle cx="748.0" cy="159.3" r="4.5" fill="#147459" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.2.0 · 95.7 tok/s at 250k</title></circle>
+<path d="M 318 351 h 21" stroke="#147459" stroke-width="2"/>
+<text x="348" y="355" font-size="12">HyperLing v0.2.0</text>
 </svg>

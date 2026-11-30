@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="385" viewBox="0 0 800 385" role="img" aria-labelledby="heading method" font-family="system-ui, sans-serif" fill="#20232a">
+<rect width="800" height="385" fill="#fcfcfb"/>
+<text id="heading" x="58" y="28" font-size="18" font-weight="700">Project Maya v1.1.84 vs. HyperLing v0.1.0</text>
+<text id="method" x="58" y="49" font-size="13">CLI measurements · one run per depth · Maya 150k unmeasured</text>
+<text x="58" y="69" font-size="12">RTX 3090 Ti 24 GB at 350 W · gpu-unlock · Ryzen 9 5900X · 128 GB DDR4-3200 · 54 GiB engine cap</text>
+<text x="58" y="89" font-size="11">Decode (tokens/s)</text>
+<path d="M 58 283.0 H 764" stroke="#dedfe1"/>
+<text x="49" y="287.0" font-size="11" text-anchor="end">0</text>
+<path d="M 58 257.1 H 764" stroke="#dedfe1"/>
+<text x="49" y="261.1" font-size="11" text-anchor="end">20</text>
+<path d="M 58 231.3 H 764" stroke="#dedfe1"/>
+<text x="49" y="235.3" font-size="11" text-anchor="end">40</text>
+<path d="M 58 205.4 H 764" stroke="#dedfe1"/>
+<text x="49" y="209.4" font-size="11" text-anchor="end">60</text>
+<path d="M 58 179.6 H 764" stroke="#dedfe1"/>
+<text x="49" y="183.6" font-size="11" text-anchor="end">80</text>
+<path d="M 58 153.7 H 764" stroke="#dedfe1"/>
+<text x="49" y="157.7" font-size="11" text-anchor="end">100</text>
+<path d="M 58 127.9 H 764" stroke="#dedfe1"/>
+<text x="49" y="131.9" font-size="11" text-anchor="end">120</text>
+<path d="M 58 102.0 H 764" stroke="#dedfe1"/>
+<text x="49" y="106.0" font-size="11" text-anchor="end">140</text>
+<text x="74.0" y="302" font-size="11" text-anchor="middle">40k</text>
+<text x="202.4" y="302" font-size="11" text-anchor="middle">80k</text>
+<text x="395.0" y="302" font-size="11" text-anchor="middle">140k</text>
+<text x="427.0" y="302" font-size="11" text-anchor="middle">150k</text>
+<text x="587.5" y="302" font-size="11" text-anchor="middle">200k</text>
+<text x="748.0" y="302" font-size="11" text-anchor="middle">250k</text>
+<text x="411.0" y="322" font-size="11" text-anchor="middle">Context depth (tokens) · 262,144-token window</text>
+<polyline points="74.0,221.7 202.4,242.4 395.0,239.2" fill="none" stroke="#a24924" stroke-width="2"/>
+<polyline points="587.5,250.7 748.0,261.7" fill="none" stroke="#a24924" stroke-width="2"/>
+<circle cx="74.0" cy="221.7" r="4.5" fill="#a24924" stroke="#fcfcfb" stroke-width="1.5"><title>Project Maya v1.1.84 · 47.4 tok/s at 40k</title></circle>
+<circle cx="202.4" cy="242.4" r="4.5" fill="#a24924" stroke="#fcfcfb" stroke-width="1.5"><title>Project Maya v1.1.84 · 31.4 tok/s at 80k</title></circle>
+<circle cx="395.0" cy="239.2" r="4.5" fill="#a24924" stroke="#fcfcfb" stroke-width="1.5"><title>Project Maya v1.1.84 · 33.9 tok/s at 140k</title></circle>
+<circle cx="587.5" cy="250.7" r="4.5" fill="#a24924" stroke="#fcfcfb" stroke-width="1.5"><title>Project Maya v1.1.84 · 25.0 tok/s at 200k</title></circle>
+<circle cx="748.0" cy="261.7" r="4.5" fill="#a24924" stroke="#fcfcfb" stroke-width="1.5"><title>Project Maya v1.1.84 · 16.5 tok/s at 250k</title></circle>
+<path d="M 58 351 h 21" stroke="#a24924" stroke-width="2"/>
+<text x="88" y="355" font-size="12">Project Maya v1.1.84</text>
+<polyline points="74.0,125.4 202.4,144.1 395.0,157.7 427.0,154.5 587.5,175.7 748.0,165.1" fill="none" stroke="#2462a2" stroke-width="2"/>
+<circle cx="74.0" cy="125.4" r="4.5" fill="#2462a2" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.1.0 · 121.9 tok/s at 40k</title></circle>
+<circle cx="202.4" cy="144.1" r="4.5" fill="#2462a2" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.1.0 · 107.4 tok/s at 80k</title></circle>
+<circle cx="395.0" cy="157.7" r="4.5" fill="#2462a2" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.1.0 · 96.9 tok/s at 140k</title></circle>
+<circle cx="427.0" cy="154.5" r="4.5" fill="#2462a2" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.1.0 · 99.4 tok/s at 150k</title></circle>
+<circle cx="587.5" cy="175.7" r="4.5" fill="#2462a2" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.1.0 · 83.0 tok/s at 200k</title></circle>
+<circle cx="748.0" cy="165.1" r="4.5" fill="#2462a2" stroke="#fcfcfb" stroke-width="1.5"><title>HyperLing v0.1.0 · 91.2 tok/s at 250k</title></circle>
+<path d="M 318 351 h 21" stroke="#2462a2" stroke-width="2"/>
+<text x="348" y="355" font-size="12">HyperLing v0.1.0</text>
+</svg>

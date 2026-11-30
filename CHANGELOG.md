@@ -4,6 +4,92 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## HyperLing v0.2.0 - 2026-11-30 - based on Maya v1.1.84
+
+The recommended profile improves decode throughput by 6.4–21.3% and reduces time to first token by 6.8–27.5%
+in the server gate. It enables a second fused prefill MLA kernel, restore-point de-duplication, a longer lookup
+minimum, profile accumulation and Ling-generated token history.
+
+### vs. Project Maya v1.1.84
+
+Decode in tokens/s from the v0.1.0 release's CLI measurements, one run per entry at system load 3–7.
+Maya used the fastest tested configuration within the 54 GiB limit (`--ram-cap-gib 32` with `--restore-dir`).
+The dash marks an unmeasured depth.
+
+| Context depth | 40k | 80k | 140k | 150k | 200k | 250k |
+|---|---:|---:|---:|---:|---:|---:|
+| Project Maya v1.1.84 | 47.4 | 31.4 | 33.9 | — | 25.0 | 16.5 |
+| HyperLing v0.1.0 | 121.9 | 107.4 | 96.9 | 99.4 | 83.0 | 91.2 |
+| v0.1.0 / Maya | 2.6× | 3.4× | 2.9× | — | 3.3× | 5.5× |
+
+### v0.2.0 vs v0.1.0
+
+Long-context gate through the OpenAI-compatible server, with a fixed expert profile and the median of three runs
+per version and depth. The v0.1.0 comparison uses the v0.1.0 engine and profile under the same server as v0.2.0.
+TTFT is time to first token.
+
+| Context depth | v0.1.0 decode (tok/s) | v0.2.0 decode (tok/s) | Decode change | v0.1.0 TTFT (s) | v0.2.0 TTFT (s) | TTFT change |
+|---|---:|---:|---:|---:|---:|---:|
+| 40k | 110.4 | 117.5 | +6.4% | 16.2 | 15.1 | −6.8% |
+| 80k | 103.7 | 112.8 | +8.8% | 25.6 | 21.3 | −16.8% |
+| 140k | 90.8 | 110.1 | +21.3% | 46.9 | 36.5 | −22.2% |
+| 150k | 89.9 | 105.5 | +17.4% | 11.1 | 8.6 | −22.5% |
+| 200k | 85.2 | 96.8 | +13.6% | 67.7 | 50.4 | −25.6% |
+| 250k | 87.4 | 95.7 | +9.5% | 79.4 | 57.6 | −27.5% |
+
+**Estimated v0.2.0 decode speedup over Maya v1.1.84** is 2.74× at 40k, 3.72× at 80k, 3.47× at 140k, 3.77× at 200k
+and 6.05× at 250k. Each estimate multiplies the CLI ratio (v0.1.0 / Maya) by the server-gate ratio
+(v0.2.0 / v0.1.0) at that depth. The methods differ, so the product is an approximation. Maya has no 150k result.
+
+Both comparisons used a single RTX 3090 Ti 24 GB at 350 W with the gpu-unlock kernel module loaded
+(including the Maya baseline), a Ryzen 9 5900X and 128 GB DDR4-3200. The engine ran in a systemd scope capped at
+54 GiB to represent the memory available on a 64 GB PC. Testing covered this machine and the Ling-3.2-air Maya-L
+IQ3_S quant with q8 KV and a 262,144-token context window. [gpu-unlock](https://github.com/Zagitta/gpu-unlock)
+
+Lookup drafting uses exact rejection sampling. Greedy output was bit-identical across the tested lookup settings.
+
+### Changes
+
+- **Lane graph (M, S, X).** `--lane-graph` serves a window's layer sweep as one CUDA graph with the CPU lane behind
+  doorbells, off by default; it no longer switches off under `--host-sparse` (the window's start orders the
+  promotion copies with a stream event, a save guard holds the lane back from a victim slot still being copied), and
+  mixed gate/up layers become doorbell layers with `--lane-mixed`. `LING_LANE_PROMO_WAIT=host` keeps the old host
+  wait for an A/B.
+- **Phase profiler and routing trace (H, S).** `LING_PROF=1` times decode, prefill and sampling per request;
+  `LING_TRACE=<file>` writes the routing trace (LNGTRC01) and `tools/ling_trace.py` reads it back;
+  `tools/ling_cache_sim.py --validate` re-checks the cache rules on real sessions.
+- **PCIe fetch for host-sparse layers (Y).** `--sparse-fetch gpu` fetches a window's misses into VRAM in a
+  three-phase slot protocol between windows; `mix[:k]` sends the k misses with the most rows to the card and the rest
+  to the lane, k planned from the calibration (8 misses: 0.53 instead of 0.86 ms in the model). Off by default.
+- **VRAM balance (W).** `--vram-ledger` prints each GPU's allocations with their lifetime and a phase balance;
+  `--pf-scratch-borrow` lends the prompt's large scratch and the MTP catch-up from the pool's tail, so the pool plans
+  more slots; `--decode-slack-mib` reserves room for a dense MTP block. Off by default.
+- **Restore ring without copies (ZA, H5-I).** `--restore-dedup` keeps the MLA rows of a 4096-token block once and
+  gives every restore point its KDA state plus the block list; the budget counts unique bytes (in the test model a
+  200k conversation keeps all 16 points in 1394 MiB where the copying ring keeps 3 in 1322). A point whose prefix
+  was computed in another epoch gets its own copy, so it holds exactly the copying ring's bytes.
+- **Second fused prefill MLA kernel (ZB).** `LING_MLA_PF=3` keeps Q, S and P in registers (128 rows on 8 warps,
+  cp.async double buffer, masks only diagonal and edge steps): 1.5x the `=2` path in `ling_mla_pf_bench`
+  (51.8-55.0 TF/s over 8k-65k blocks, depths up to 262k), checked against cuBLAS and FP64.
+- **Two I3 ideas as decode options (ZG).** `LING_MLA_COMBINE=2` (wider, prefetching LSE combine),
+  `LING_MLA_DEC_SPLITS=full` (splits on whole waves: 84 at T=1 on 84 SMs) and `LING_MLA_DEC_UNPACK=2` (q8 unpack
+  without conversion instructions: I2F 131 -> 3, 217 registers). Combine and unpack are bit-identical to kernel 2;
+  full splits regroup the same partials (84 instead of 83 at T=1) and round differently. I3 itself is not in this
+  release.
+- **Lookup (ZD, H5-B).** `--lookup-min-gram` up to 16, the suffix search starts at max(8, min_gram) - the profile
+  asks for 10. `--lookup-window N|all` indexes the g-grams of the whole context in a hash map, `--lookup-maxk 1..7`
+  drafts up to 64 tokens with an adaptive length; verify windows can hold up to 8 rows behind `Options::win_cap`.
+- **Server (U, ZF, ZH).** A tool value the model wrote without `</arg_value>` ends at the next `<arg_key>` (fix, Ling
+  only). `MAYA_LING_AS_WRITTEN=1` keeps Ling's own answer tokens as the history, a leaked call with its repaired ids.
+  Empty optional arguments follow the schema: `typed` by default (no empty value where the schema takes no string),
+  `all` and `keep` on request; in the recorded calls typed clears 3 of 7 refusals, all clears 6.
+- **Request recorder and replay (Z).** `MAYA_REQ_DUMP=<dir>` records chat requests (off by default, directory 0700,
+  files 0600); `tools/ling_replay.py` plays a recording back and writes one CSV row per request,
+  `ling_replay_build.py` rebuilds a set from a state.db and its receipts, `ling_logsplit.py` splits a run's log. No
+  recording ships with the repository; the fixtures are synthetic.
+- **Expert profile.** `--profile-accumulate TOKENS` blends a run's counts into the saved profile.
+  `--profile-readonly` uses the saved profile without updating it. Profile saves are atomic.
+
 ## HyperLing v0.1.0 - 2026-11-30 - based on Maya v1.1.84
 
 Ling-3.2-air on one 24 GB card and a 64 GB RAM budget: decode 2.6-5.5x faster from 40k to 250k context

@@ -16,27 +16,53 @@ http://localhost:8080. Later runs start it right away. Details under "Quickstart
 HyperLing is a fork of [Project Maya](https://github.com/mw00/project-maya) v1.1.84 that changes only Maya's Ling
 engine (`maya-ling`, `src/ling`) and the parts of the server it needs. The goal is one consumer PC - a 24 GB
 NVIDIA card and a 64 GB RAM budget - running Ling 3.2 Air's largest Maya quant (Maya-L, IQ3_S, 59.2 GB) over its
-full 262,144-token context at 80+ tokens/s, with the same answers.
+full 262,144-token context at 80+ tokens/s.
 
-**Decode tokens/s, same PC, same model file (Ling-3.2-air Maya-L IQ3_S), context window 262,144:**
+## vs. Project Maya v1.1.84
+
+Decode in tokens/s from the v0.1.0 release's CLI measurements, one run per entry at system load 3–7.
+Maya used the fastest tested configuration within the 54 GiB limit (`--ram-cap-gib 32` with `--restore-dir`).
+The dash marks an unmeasured depth.
 
 | Context depth | 40k | 80k | 140k | 150k | 200k | 250k |
 |---|---:|---:|---:|---:|---:|---:|
-| Maya v1.1.84, best configuration that stays inside the 54 GiB RAM limit | 47.4 | 31.4 | 33.9 | - | 25.0 | 16.5 |
-| **HyperLing** | **121.9** | **107.4** | **96.9** | **99.4** | **83.0** | **91.2** |
-| Factor | **2.6x** | **3.4x** | **2.9x** | - | **3.3x** | **5.5x** |
-| *For scale, another model:* Qwen3.8 Flash Next IQ3_XXS on Strata 0.2.23, same PC, window 262,144, KV int8 (median of 3 runs) | *104.6* | *102.0* | *108.9* | - | *94.5* | *100.4* |
+| Project Maya v1.1.84 | 47.4 | 31.4 | 33.9 | — | 25.0 | 16.5 |
+| HyperLing v0.1.0 | 121.9 | 107.4 | 96.9 | 99.4 | 83.0 | 91.2 |
+| v0.1.0 / Maya | 2.6× | 3.4× | 2.9× | — | 3.3× | 5.5× |
 
-![Decode tokens/s by context depth](assets/hyperling-decode.svg)
+![CLI decode comparison between Project Maya and HyperLing v0.1.0](assets/hyperling-decode-cli.svg)
 
-- **Whole 262,144-token window, no OOM, inside a 54 GiB RAM limit.** Stock v1.1.84 was OOM-killed there with a RAM
-  cap of 42 or 46 GiB, and needed `--restore-dir` to answer correctly after a side request (see C below).
-- **Same answers:** bit-identical where only placement, sampling location or memory changed; the two new attention
-  kernels stay within the default kernels' own error against an FP64 reference ("How the answers were checked").
-- **Hardware:** RTX 3090 Ti 24 GB (power limit 350 W), Ryzen 9 5900X, DDR4-3200 dual channel; the engine ran with a
-  54 GiB memory limit (what a 64 GB PC leaves). **Method:** one long-context gate run per figure at system load 3-7,
-  so read them as +-10 %; details under "Measured speed". The Strata row is a different model and engine (median of
-  3 runs of the same gate), shown only to place the numbers.
+## v0.2.0 vs v0.1.0
+
+Long-context gate through the OpenAI-compatible server, with a fixed expert profile and the median of three runs
+per version and depth. The v0.1.0 comparison uses the v0.1.0 engine and profile under the same server as v0.2.0.
+TTFT is time to first token.
+
+| Context depth | v0.1.0 decode (tok/s) | v0.2.0 decode (tok/s) | Decode change | v0.1.0 TTFT (s) | v0.2.0 TTFT (s) | TTFT change |
+|---|---:|---:|---:|---:|---:|---:|
+| 40k | 110.4 | 117.5 | +6.4% | 16.2 | 15.1 | −6.8% |
+| 80k | 103.7 | 112.8 | +8.8% | 25.6 | 21.3 | −16.8% |
+| 140k | 90.8 | 110.1 | +21.3% | 46.9 | 36.5 | −22.2% |
+| 150k | 89.9 | 105.5 | +17.4% | 11.1 | 8.6 | −22.5% |
+| 200k | 85.2 | 96.8 | +13.6% | 67.7 | 50.4 | −25.6% |
+| 250k | 87.4 | 95.7 | +9.5% | 79.4 | 57.6 | −27.5% |
+
+![OpenAI server gate decode comparison between HyperLing v0.1.0 and v0.2.0](assets/hyperling-decode.svg)
+
+**Estimated v0.2.0 decode speedup over Maya v1.1.84** is 2.74× at 40k, 3.72× at 80k, 3.47× at 140k, 3.77× at 200k
+and 6.05× at 250k. Each estimate multiplies the CLI ratio (v0.1.0 / Maya) by the server-gate ratio
+(v0.2.0 / v0.1.0) at that depth. The methods differ, so the product is an approximation. Maya has no 150k result.
+
+Both comparisons used a single RTX 3090 Ti 24 GB at 350 W with the gpu-unlock kernel module loaded
+(including the Maya baseline), a Ryzen 9 5900X and 128 GB DDR4-3200. The engine ran in a systemd scope capped at
+54 GiB to represent the memory available on a 64 GB PC. Testing covered this machine and the Ling-3.2-air Maya-L
+IQ3_S quant with q8 KV and a 262,144-token context window. [gpu-unlock](https://github.com/Zagitta/gpu-unlock)
+
+Lookup drafting uses exact rejection sampling. Greedy output was bit-identical across the tested lookup settings.
+
+The recommended profile ran the whole 262,144-token window without an OOM under the 54 GiB limit. Stock Maya
+v1.1.84 was OOM-killed with `--ram-cap-gib` set to 42 or 46 under that limit and needed `--restore-dir` for recall
+after a side request (see C below).
 
 > "Ling" (Ling-3.2-air) is a model by [inclusionAI](https://huggingface.co/inclusionAI/Ling-3.2-air). HyperLing is an
 > independent project. It is **not** affiliated with, endorsed by or supported by inclusionAI / Ant Group or by
@@ -47,12 +73,10 @@ HyperLing is developed for KIste - a local AI office assistant for trades busine
 Everything else - the other engines, the setup, the dashboard, the models Maya supports - is Maya's, unchanged.
 Maya's own README is [README.maya.md](README.maya.md); its docs are in [docs/](docs/README.md).
 
-**Status: v0.1.0** - the configuration measured below. The next parts (see "Known limits") come with v0.2.0 once they are measured.
-
 ## What the fork changes
 
-Every new behaviour is an option and **off by default**: without the options below, `maya-ling` computes what
-v1.1.84 computes. The exceptions are three correctness fixes (marked *fix*), which are always on.
+The table shows engine defaults and which options the recommended profile enables. Correctness fixes apply
+automatically.
 
 | Part | What it does | Option (default) |
 |---|---|---|
@@ -71,32 +95,38 @@ v1.1.84 computes. The exceptions are three correctness fixes (marked *fix*), whi
 | O | A fused prefill MLA attention kernel, and a cap for the prefill K/V tile cache per GPU. | `LING_MLA_PF=2` (cuBLAS path), `--kv-reuse-gib G` |
 | P | Prefill: the next MoE layer's missing experts are streamed into a VRAM pool ahead of time (P1); small blocks split misses between the GPU stream and the CPU lane (P2). | `--pf-prestream` (off), `--pf-hybrid` (off) |
 | R | Server: a request that forces a tool call keeps the free request's prompt for Ling (thinking closed in the prefill only), so an agent's forced "write notes" turn reuses the cached prefix instead of reading the whole context again. | always (Ling only) |
+| S | The phase profiler (`LING_PROF=1`) and routing trace (`LING_TRACE=file`, read by `tools/ling_trace.py`), and the lane graph (M, rebased): a window's layer sweep as one CUDA graph with the CPU lane behind doorbells. | `--lane-graph` (off), `LING_PROF` / `LING_TRACE` (off) |
+| U | Server: a tool value the model wrote without `</arg_value>` ends at the next `<arg_key>`, not inside the value; optional empty values can be left out by schema. | always (Ling only); `MAYA_LING_EMPTY_ARGS` (see ZH) |
+| W | A VRAM ledger per GPU (`--vram-ledger`), the prompt's scratch and the MTP catch-up lent from the pool's tail (`--pf-scratch-borrow`), a reserve for a dense MTP block (`--decode-slack-mib`). | all off |
+| X | `--lane-graph` with `--host-sparse`: the window's start orders the promotion copies with a stream event, a save guard holds the lane back from a victim slot still being copied; mixed gate/up layers get a doorbell with `--lane-mixed`. | with `--lane-graph` |
+| Y | `--sparse-fetch off\|gpu\|mix[:k]`: a host-sparse layer's misses fetched by the card, or split between card and lane by the calibration (8 misses: 0.53 instead of 0.86 ms in the model). | `off` |
+| ZA / H5-I | `--restore-dedup` shares 4096-token MLA blocks from the current device rows and copies recomputed rows as needed. In the ring test model, a 200k conversation keeps 16 points in 1394 MiB where the copying ring keeps 3 in 1322 MiB. `LING_PROMPT_SPLIT=1` logs prompt timings. | Dedup in the profile, timing opt-in |
+| ZB | A second fused prefill MLA kernel, `LING_MLA_PF=3` (Q, S and P in registers, cp.async double buffer): 1.5x the `=2` path, checked against cuBLAS and FP64. | `LING_MLA_PF=3` in the profile |
+| ZD | `--lookup-min-gram` up to 16; the suffix search starts at max(8, min_gram), so a high minimum still finds its match. | `--lookup-min-gram 10` in the profile |
+| ZF | Server: Ling's own answer tokens as the history (`MAYA_LING_AS_WRITTEN`), a leaked call kept with its repaired ids. | `1` in the profile |
+| ZG | Two I3 ideas as options in the I2 decode: `LING_MLA_COMBINE=2` (wider, prefetching LSE combine), `LING_MLA_DEC_SPLITS=full`, `LING_MLA_DEC_UNPACK=2` (q8 unpack without conversion instructions). Combine and unpack are bit-identical to kernel 2; full splits change the rounding at T=1 (84 instead of 83 splits). | in the profile |
+| ZH | Server: Ling's empty optional arguments by schema, `typed` by default (no empty value where the schema takes no string); `all` and `keep` on request. | `typed` (no env) |
+| H5-B | The lookup's gram index over the whole context (`--lookup-window N\|all`) and an adaptive draft length (`--lookup-maxk 1..7`); verify windows up to 8 rows. | off; `win_cap` 4 |
+| H5-C | `--profile-accumulate TOKENS` blends a run's counts into the saved profile (half-life in tokens); `--profile-readonly`; every save atomic. | off; readonly off |
+| Z | `MAYA_REQ_DUMP` (off) records requests; `tools/ling_replay.py`, `ling_replay_build.py` and `ling_logsplit.py` replay a session and split its log. No recording ships with the repo. | off |
 
-Next (v0.2.0, after measurement): the CPU lane's decode window as one CUDA graph (M), the profiler and trace merged
-fully (H), PCIe fetch for sparse-layer misses, a VRAM balance, restore-ring de-duplication, a second fused prefill MLA
-kernel and a request recorder / replay tool.
+Still open after v0.2.0: the ZC measurement package (`--mtp-ram`, `--pf-hybrid`, `--promote-async`, `--mtp-window`
+are measured only in part), the upstream pull requests listed under "Upstream", and `--bench` numbers.
 
 ## Measured speed
 
-**Hardware:** NVIDIA RTX 3090 Ti 24 GB (84 SMs, power limit 350 W, PCIe 4.0 x16), AMD Ryzen 9 5900X (12 cores),
-DDR4-3200 in two channels. The PC has more RAM; the engine ran inside a systemd scope with `MemoryMax` 54 GiB, the
-budget a 64 GB PC leaves after the OS and other services. Linux, CUDA 13.4, `sm_86`, Release build.
+The comparisons above ran on Linux with CUDA 13.4 (`sm_86`, Release build) and PCIe 4.0 x16. In the
+server gate the prompt lengths were 40,000, 82,327, 140,502, 150,000, 210,638 and 258,162 tokens.
+Decode is the engine-reported generation rate. The table reports the TTFT for each workload at its own
+context depth.
 
-**Model:** Ling-3.2-air Maya-L (IQ3_S, 59.2 GB) with its MTP draft block, KV cache q8, context window 262,144.
-
-**Method:** a long-context gate: one conversation per depth, prompt read (and cached) up to the depth, then decode;
-decode tokens/s as the engine reports it. Each figure is **one run** at system load 3-7 (other builds were
-running), so read them as +-10 %, most at 40k. Not yet measured with Maya's `--bench`.
-
-Decode tokens/s by context depth:
+The earlier CLI measurements also recorded these intermediate builds (decode tokens/s):
 
 | Build / config | 40k | 80k | 140k | 150k | 200k | 250k |
 |---|---:|---:|---:|---:|---:|---:|
-| Maya v1.1.84, best config that survives the 54 GiB limit (`--ram-cap-gib 32`, `--restore-dir`) | 47.4 | 31.4 | 33.9 | - | 25.0 | 16.5 |
-| HyperLing A-G (`--host-sparse`, cap 40) | 72.1 | 61.3 | 50.0 | 50.6 | 44.2 | 41.1 |
-| + I2 decode kernel | 86.0 | - | 75.0 | - | - | - |
-| + J, K, E | 99.9 | - | 86.4 | - | - | - |
-| **+ L, N, O, P1, R, 7 GiB restore ring (recommended config below)** | **121.9** | **107.4** | **96.9** | **99.4** | **83.0** | **91.2** |
+| HyperLing A–G (`--host-sparse`, cap 40) | 72.1 | 61.3 | 50.0 | 50.6 | 44.2 | 41.1 |
+| + I2 decode kernel | 86.0 | — | 75.0 | — | — | — |
+| + J, K, E | 99.9 | — | 86.4 | — | — | — |
 
 Other figures from the same machine:
 
@@ -104,7 +134,6 @@ Other figures from the same machine:
   46 GiB in the gate, no OOM inside the 54 GiB limit. v1.1.84 with `--ram-cap-gib` 42 or 46 was OOM-killed there.
 - MLA decode kernel I2, 140k context, 3 rows (drafting): 459 us instead of 1874 us per layer (4.08x, 63.7 TFLOPS).
 - Fused prefill MLA kernel (O): 1.75-1.82x the cuBLAS path's attention time at every depth measured.
-- Time to first token, warm through the gate: 16.4 / 25.4 / 46.5 / 11.2 / 67.1 / 78.7 s at the six depths.
 - Forced tool call after a 60k conversation (R): 60,056 of 60,060 prompt tokens from the cache, 2.0 s, instead
   of 29.9 s cold.
 
@@ -118,12 +147,23 @@ Other figures from the same machine:
 - **Against an FP64 reference, not bit-identical:** I2 (`LING_MLA_DEC=2`): 252 cases (q8 and f16 KV, n up to
   262,144, T 1-4), worst error 1.31x the default kernel's own error against FP64; the logit KL divergence to the
   v1 kernel at 100k (1e-2) is the same size as from re-tiling alone. O (`LING_MLA_PF=2`): 8 cases against cuBLAS
-  and FP64, relative error <= 1e-3. `--onepass-cuts`: same top-1 expected; not bitwise where a mini segment
+  and FP64, relative error <= 1e-3. ZB (`LING_MLA_PF=3`): the bench checks it against cuBLAS and the same FP64
+  reference (`ling_mla_ref::mla_pf_row`). `--onepass-cuts`: same top-1 expected; not bitwise where a mini segment
   (<= 48 tokens) used to take the CPU lane.
+- **Bit-identical by construction, checked on the CPU:** `LING_MLA_COMBINE=2` and `LING_MLA_DEC_UNPACK=2`
+  compute kernel 2's operands with kernel 2's instructions in the same order (the unpacker's table is checked for
+  all 256 byte values against every finite FP16 scale); `--restore-dedup` keeps exactly the bytes the copying ring
+  would (a point whose prefix was computed in another epoch gets its own copy). `LING_MLA_DEC_SPLITS=full` only
+  regroups the same partials: 84 instead of 83 splits at T=1, so its sum rounds differently, as an explicit 84 does.
+- **Lookup drafting:** the model checks every proposal with exact rejection sampling. Greedy output was
+  bit-identical across the tested lookup settings (min-gram 2, 8, 10, 12 and lookup off, 512 tokens, with
+  speculative verification enabled). Disabling drafting entirely changes the verification window's numerics.
 - **Recall test** for the restore points (C): a code at the start of a 60k conversation, another request from
   position 0 in between, then the question: v1.1.84 without `--restore-dir` 0/3, HyperLing 3/3 (6/6 over two
   configs).
-- CPU unit tests: `ling_unit_test`, `ling_sample_test`, `ling_lane_mixed_test`, `serve/test_ling_forced_tool.py`.
+- CPU unit tests: `ling_unit_test`, `ling_sample_test`, `ling_lane_mixed_test`, `ling_lane_graph_test`,
+  `ling_lookup_index_test`, `ling_vram_plan_test`, `serve/test_ling_forced_tool.py`, `serve/test_ling_call_tokens.py`,
+  `serve/test_ling_as_written.py`, `serve/test_req_dump.py`, `tools/test_ling_replay.py`.
 
 ## Quickstart
 
@@ -160,21 +200,28 @@ setup, for example `--models-dir DIR` (where the model goes), `--port N`, `--hos
 Files you already have: `./hyperling.sh --model-dir <folder with the .gguf files>` (checked by size and sha256).
 
 **The recommended configuration** is [configs/ling-3.2-air-24gb-64gb.json](configs/ling-3.2-air-24gb-64gb.json), the
-one measured above ("F2"). The setup lays it over the config it writes. These are the engine options, plus the
-environment `LING_MLA_DEC=2 LING_MLA_PF=2`:
+one measured above ("F3"). The setup lays it over the config it writes. These are the engine options, plus the
+environment `LING_MLA_DEC=2 LING_MLA_PF=3 LING_MLA_COMBINE=2 LING_MLA_DEC_UNPACK=2 LING_MLA_DEC_SPLITS=full
+MAYA_LING_AS_WRITTEN=1`:
 
 ```
---max-context 262144 --kv q8 --drafting on --spec-k 2 --ram-cap-gib 40 --pin-ram-gib 40 --host-sparse
---mtp-catchup kv --onepass-cuts --sampling gpu --restore-ram-mib 7168 --pf-prestream --lane-mixed
---promo-margin 2 --promo-decay 0.995 --warm-blend 0.5
+--max-context 262144 --kv q8 --drafting on --cpu-threads 10 --ram-cap-gib 40 --pin-ram-gib 40
+--host-sparse --spec-k 2 --mtp-catchup kv --onepass-cuts --sampling gpu --restore-ram-mib 7168
+--pf-prestream --lane-mixed --promo-margin 2 --promo-decay 0.995 --warm-blend 0.5
+--lookup-min-gram 10 --restore-dedup --profile-accumulate 1000000
 ```
+
+`MAYA_LING_EMPTY_ARGS` and `LING_PROMPT_SPLIT` are deliberately not set: the engine's `typed` default applies for
+Ling's empty optional arguments, and the prompt-split line is a measurement aid (`LING_PROMPT_SPLIT=1`).
 
 The setup adds the model files, `--mmproj`, `--cal-file` and the learnt routing profile (`--profile-out`, read back
 with `--profile` on the next setup).
 
 - `--restore-dir` is not needed (C). Leave `--thp` off: it made giving the GPU back to another process take 229 s.
 - The cache rules (`--promo-margin 2 --promo-decay 0.995 --warm-blend 0.5`) were chosen with the offline simulator
-  on synthetic sessions; a routing trace to re-check them on real sessions (`LING_TRACE`, `tools/ling_cache_sim.py --validate`) comes with v0.2.0.
+  on synthetic sessions; `LING_TRACE` plus `tools/ling_cache_sim.py --validate` now re-check them on real sessions.
+- `--restore-dedup` shares the MLA rows of the restore ring; the 7 GiB budget holds more points, and a conversation
+  that keeps many checkpoints costs less RAM. Without it the ring copies as before.
 - **Other PCs:** with less RAM lower `--ram-cap-gib` / `--pin-ram-gib` / `--restore-ram-mib` in the config (a setup
   again keeps them), or use a smaller quant with plain Maya (`./maya.sh --setup --model ling-3.2-air-maya-s`).
   `HYPERLING_SKIP_CHECKS=1 ./hyperling.sh` skips HyperLing's VRAM/RAM check.
@@ -201,30 +248,29 @@ and pull requests are welcome; support is best effort.
 
 ## Known limits
 
-- Measured on one machine only (RTX 3090 Ti, 5900X, dual-channel DDR4-3200, Linux). Windows, AMD and multi-GPU
-  builds compile Maya's code paths, but HyperLing's options are untested there.
-- Single runs; repeated, quiet-machine measurements and `--bench` numbers are still to come.
+- Measured on one machine only (RTX 3090 Ti, 5900X, 128 GB DDR4-3200, Linux, gpu-unlock module loaded). Windows, AMD
+  and multi-GPU builds compile Maya's code paths, but HyperLing's options are untested there.
 - Not measured yet: `--mtp-ram`, `--pf-hybrid`, `--promote-async` (expected to do little with `--host-sparse`),
   `--mtp-window`.
-- The lane CUDA graphs (M) and the parts after R are not in v0.1.0; they follow with v0.2.0.
-- I2 and O are not bit-identical to the default kernels (rounding noise, see above); compare runs within one mode.
-- The 7 GiB restore ring keeps peak memory at 46-49 GiB inside the 54 GiB limit: little headroom for other work.
+- The recommended profile leaves `--lane-graph`, `--sparse-fetch`, `--pf-scratch-borrow` and `--vram-ledger` off.
+- I2, O and ZB are not bit-identical to the default kernels (rounding noise, see above); compare runs within one mode.
+- The 7 GiB restore ring keeps peak memory inside the 54 GiB limit: little headroom for other work.
 - The speed of an agent workload depends on the model's own behaviour (Ling reasons at length); the gate measures the
   engine, not the task.
 
 ## Upstream
 
-HyperLing is based on Maya v1.1.84 (tag `v1.1.84`). Maya v1.1.85 has no Ling engine changes; it will be merged
-before the first release, and later Maya releases are merged as they come. The history is one commit per part on
-top of `v1.1.84`, so each change can be read, reverted or offered upstream on its own. Fixes that help every Maya
-user (C, the cgroup reading of B, D, the owner fix of F, R) are meant to go to Project Maya as pull requests.
+HyperLing is based on Maya v1.1.84 (tag `v1.1.84`). Maya v1.1.85 has no Ling engine changes; later Maya releases are
+merged as they come. The history is one commit per part on top of `v1.1.84`, so each change can be read, reverted or
+offered upstream on its own. Fixes that help every Maya user (C, the cgroup reading of B, D, the owner fix of F, R)
+are meant to go to Project Maya as pull requests.
 
 The dashboard's update check (About > Updates, `serve/update.py`) asks GitHub for the latest release of the
 repository this folder was cloned from: a HyperLing checkout sees only HyperLing releases, never Maya's. To follow a
 new Maya release, wait for HyperLing to merge it.
 
-Versions: `HYPERLING_VERSION` is HyperLing's own series (releases tagged `v0.1.0`, `v0.1.1`, ...); `VERSION` stays
-the Maya release HyperLing is based on (1.1.84). The update check compares `HYPERLING_VERSION` with the tags.
+Versions: `HYPERLING_VERSION` is HyperLing's own series (releases tagged `v0.1.0`, `v0.1.1`, `v0.2.0`, ...); `VERSION`
+stays the Maya release HyperLing is based on (1.1.84). The update check compares `HYPERLING_VERSION` with the tags.
 
 ## Credits and license
 
@@ -238,6 +284,8 @@ the Maya release HyperLing is based on (1.1.84). The update check compares `HYPE
   (online softmax, tiled split-K decode) and [FlashMLA](https://github.com/deepseek-ai/FlashMLA) (one KV tile shared
   by all heads, the latent row as K and V); they are written from scratch on raw `mma.sync` / `cp.async` - no code
   is taken from either.
+- [gpu-unlock](https://github.com/Zagitta/gpu-unlock) (kernel module): loaded for every measurement, HyperLing's and
+  the baseline's alike; it raises GA10x's FP16/BF16 issue rate. Not part of the engine.
 - [Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air) by inclusionAI (MIT); Maya's quants are made from
   inclusionAI's released weights and keep its license. No model weights are in this repository.
 
