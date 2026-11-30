@@ -8,6 +8,11 @@
 //
 // Variants: v1 default (head-group kernel, SMs/4 splits, tile as available) | v1a LING_MLA_DEC_SPLITS=auto |
 // v1t LING_MLA_DEC_TILE=16 | v1at both | v2 LING_MLA_DEC=2 (one-pass kernel, auto splits) | v2sN kernel 2, N splits.
+// v2f LING_MLA_DEC=2 LING_MLA_DEC_SPLITS=full (exactly full waves: one row 84 splits on 84 SMs, T>1 as v2) |
+// v1af kernel 1, full.  A trailing c (v1c, v2c, v2fc, v2s84c, ...): the same with LING_MLA_COMBINE=2 (the wide
+// combine, the same bits).  A trailing u (v2u, v2fcu, ...): with LING_MLA_DEC_UNPACK=2 (kernel 2's INT8 unpacking
+// without conversion instructions, the same bits; q8 only).
+// x_v2 / dev_v2: speedup over and deviation from v2 where v2 is in the list (dev_v2 0: the same bits as v2).
 // Each variant is timed with CUDA events over --iters back-to-back calls (kernel + combine) after 3 warm-up calls.
 // TFLOPS count 2 x 32 heads x (576 + 512) per cache row and row of the window; GB/s count each cache row once.
 #include "ling_kernels.cuh"
@@ -38,6 +43,8 @@ namespace {
 struct Variant {
     std::string name;
     int kernel, splits, tile;
+    int combine = 1;
+    int unpack = 1;
 };
 
 std::vector<int> parse_ints(const char* s) {
@@ -61,14 +68,30 @@ std::vector<int> parse_ints(const char* s) {
     return v;
 }
 
-bool parse_variant(const std::string& n, Variant& v) {
+bool parse_variant_base(const std::string& n, Variant& v) {
     if (n == "v1") v = {n, 1, 0, 0};
     else if (n == "v1a") v = {n, 1, -1, 0};
     else if (n == "v1t") v = {n, 1, 0, 16};
     else if (n == "v1at") v = {n, 1, -1, 16};
+    else if (n == "v1af") v = {n, 1, -2, 0};
     else if (n == "v2") v = {n, 2, 0, 0};
+    else if (n == "v2f") v = {n, 2, -2, 0};
     else if (n.rfind("v2s", 0) == 0 && n.size() > 3) v = {n, 2, std::atoi(n.c_str() + 3), 0};
     else return false;
+    return true;
+}
+
+bool parse_variant(const std::string& name, Variant& v) {
+    std::string n = name;
+    int combine = 1, unpack = 1;
+    while (n.size() > 2 && (n.back() == 'c' || n.back() == 'u')) {   // LING_MLA_COMBINE=2 / LING_MLA_DEC_UNPACK=2
+        (n.back() == 'c' ? combine : unpack) = 2;
+        n.pop_back();
+    }
+    if (!parse_variant_base(n, v)) return false;
+    v.name = name;
+    v.combine = combine;
+    v.unpack = unpack;
     return true;
 }
 
@@ -168,10 +191,10 @@ int main(int argc, char** argv) {
     FILE* fcsv = csv.empty() ? nullptr : std::fopen(csv.c_str(), "w");
     if (fcsv != nullptr)
         std::fprintf(fcsv, "kv,n,T,variant,kernel,tile,splits,blocks,us,tflops,gbps,speedup_vs_v1,dev_vs_v1,err_vs_fp64,"
-                           "err_v1_vs_fp64\n");
+                           "err_v1_vs_fp64,speedup_vs_v2,dev_vs_v2\n");
 
     auto run = [&](const Variant& v, int q8, int n, int T, int reps, float* us, int* plan) -> bool {
-        ling::k::mla_dec_wmma_set_opts(v.kernel, v.splits, v.tile);
+        ling::k::mla_dec_wmma_set_opts(v.kernel, v.splits, v.tile, v.combine, v.unpack);
         ling::k::mla_dec_wmma_init();
         int kern = 0, tile = 0, s_max = 0, blocks = 0;
         ling::k::mla_dec_wmma_plan(T, q8, &kern, &tile, &s_max, &blocks);
@@ -226,7 +249,7 @@ int main(int argc, char** argv) {
                     if (v.name == "v1") e_v1 = e;
                     std::printf(" %10.3e", e);
                     if (fcsv != nullptr)
-                        std::fprintf(fcsv, "%s,%d,%d,%s,%d,%d,%d,%d,,,,,,%.6e,%.6e\n", q8 ? "q8" : "f16", n, T,
+                        std::fprintf(fcsv, "%s,%d,%d,%s,%d,%d,%d,%d,,,,,,%.6e,%.6e,,\n", q8 ? "q8" : "f16", n, T,
                                      v.name.c_str(), plan[0], plan[1], plan[2], plan[3], e, e_v1);
                 }
                 std::printf("\n");
@@ -234,48 +257,63 @@ int main(int argc, char** argv) {
 
     // 2. speed and deviation from the default at the measuring points
     std::printf("\n# time per call (kernel + combine); dev = max |ctx - ctx_v1| / max |ctx_v1|\n");
-    std::printf("%-4s %7s %2s %-6s %4s %5s %6s %6s %9s %7s %7s %8s %10s\n", "kv", "n", "T", "var", "kern", "tile",
-                "splits", "blocks", "us", "TFLOPS", "GB/s", "x_v1", "dev_v1");
+    std::printf("%-4s %7s %2s %-7s %4s %5s %6s %6s %9s %7s %7s %8s %10s %8s %10s\n", "kv", "n", "T", "var", "kern",
+                "tile", "splits", "blocks", "us", "TFLOPS", "GB/s", "x_v1", "dev_v1", "x_v2", "dev_v2");
     for (int q8 : kvs)
         for (int n : ns)
             for (int T : Ts) {
                 if (n > nmax) continue;
-                std::vector<float> base((size_t) T * H * KL), got((size_t) T * H * KL);
-                float us_v1 = 0.0f;
+                std::vector<float> base((size_t) T * H * KL), got((size_t) T * H * KL), base2;
+                float us_v1 = 0.0f, us_v2 = 0.0f;
                 for (const Variant& v : vars) {
                     float us = 0.0f;
                     int plan[4] = {0, 0, 0, 0};
                     if (!run(v, q8, n, T, iters, &us, plan)) {
-                        std::printf("%-4s %7d %2d %-6s n/a\n", q8 ? "q8" : "f16", n, T, v.name.c_str());
+                        std::printf("%-4s %7d %2d %-7s n/a\n", q8 ? "q8" : "f16", n, T, v.name.c_str());
                         continue;
                     }
                     CK(cudaMemcpy(got.data(), d_ctx, got.size() * 4, cudaMemcpyDeviceToHost));
-                    double dev = 0.0;
+                    auto dev_of = [&](const std::vector<float>& ref) {
+                        double mx = 0.0, bmx = 0.0;
+                        for (size_t i = 0; i < got.size(); ++i) {
+                            mx = std::max(mx, std::fabs((double) got[i] - (double) ref[i]));
+                            bmx = std::max(bmx, std::fabs((double) ref[i]));
+                        }
+                        return mx / std::max(bmx, 1e-30);
+                    };
+                    double dev = 0.0, dev2 = -1.0;
                     if (v.name == "v1") {
                         base = got;
                         us_v1 = us;
                     } else {
-                        double mx = 0.0, bmx = 0.0;
-                        for (size_t i = 0; i < got.size(); ++i) {
-                            mx = std::max(mx, std::fabs((double) got[i] - (double) base[i]));
-                            bmx = std::max(bmx, std::fabs((double) base[i]));
-                        }
-                        dev = mx / std::max(bmx, 1e-30);
+                        dev = dev_of(base);
                     }
+                    if (v.name == "v2") {
+                        base2 = got;
+                        us_v2 = us;
+                    } else if (!base2.empty()) {
+                        dev2 = dev_of(base2);
+                    }
+                    const double x2 = (us_v2 > 0.0f && us > 0.0f) ? (double) us_v2 / (double) us : 0.0;
                     const double flop = 2.0 * H * (576.0 + 512.0) * (double) n * (double) T;
                     const double bytes = (double) n * (q8 ? (544.0 + 128.0) : (1024.0 + 128.0));
                     const double tf = flop / ((double) us * 1e-6) / 1e12;
                     const double gb = bytes / ((double) us * 1e-6) / 1e9;
                     const double x = us > 0.0f ? (double) us_v1 / (double) us : 0.0;
-                    std::printf("%-4s %7d %2d %-6s %4d %5d %6d %6d %9.1f %7.2f %7.1f %8.2f %10.2e\n", q8 ? "q8" : "f16",
+                    std::printf("%-4s %7d %2d %-7s %4d %5d %6d %6d %9.1f %7.2f %7.1f %8.2f %10.2e", q8 ? "q8" : "f16",
                                 n, T, v.name.c_str(), plan[0], plan[1], plan[2], plan[3], us, tf, gb, x, dev);
-                    if (fcsv != nullptr)
-                        std::fprintf(fcsv, "%s,%d,%d,%s,%d,%d,%d,%d,%.2f,%.3f,%.1f,%.3f,%.3e,,\n", q8 ? "q8" : "f16", n,
+                    if (dev2 >= 0.0) std::printf(" %8.3f %10.2e", x2, dev2);
+                    std::printf("\n");
+                    if (fcsv != nullptr) {
+                        std::fprintf(fcsv, "%s,%d,%d,%s,%d,%d,%d,%d,%.2f,%.3f,%.1f,%.3f,%.3e,,,", q8 ? "q8" : "f16", n,
                                      T, v.name.c_str(), plan[0], plan[1], plan[2], plan[3], us, tf, gb, x, dev);
+                        if (dev2 >= 0.0) std::fprintf(fcsv, "%.4f,%.3e\n", x2, dev2);
+                        else std::fprintf(fcsv, ",\n");
+                    }
                 }
             }
     if (fcsv != nullptr) std::fclose(fcsv);
-    ling::k::mla_dec_wmma_set_opts(1, 0, 0);
+    ling::k::mla_dec_wmma_set_opts(1, 0, 0, 1, 1);
     cudaFree(d_qabs); cudaFree(d_qm); cudaFree(d_lat16); cudaFree(d_lat8); cudaFree(d_kpe); cudaFree(d_part);
     cudaFree(d_ctx); cudaFree(d_n);
     std::printf("\n# done\n");

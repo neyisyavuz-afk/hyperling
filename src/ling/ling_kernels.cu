@@ -2585,10 +2585,50 @@ __device__ __forceinline__ uint4 i2_unpack8(uint32_t lo, uint32_t hi, float sc) 
     o.w = i2_h2((float) (int8_t) ((hi >> 16) & 0xffu) * sc, (float) (int8_t) ((hi >> 24) & 0xffu) * sc);
     return o;
 }
+
+// INT8 record unpacking without conversion instructions (LING_MLA_DEC_UNPACK=2, kernel 2 instantiated with LQ8 = 2;
+// from I3): i2_unpack8 spends 4 I2F (int -> float, a quarter-rate pipe on sm_86), 4 FMUL and 2 F2FP per 4 entries -
+// 64 I2F a thread and tile.  Here a byte b (int8 x) is flipped to x + 128 and placed as the low mantissa byte of FP16
+// 1024 (PRMT: 0x64, b), so the half is 1024 + x + 128 exactly; minus 1152 (HSUB2) gives x exactly (|x| <= 128); times
+// the FP16 scale (HMUL2, round to nearest even).  Both ways round the exact product x * scale (8 x 11 bits: exact in
+// FP32) once to FP16 - the same bits as i2_unpack8 (subnormal halves included: mul.rn.f16x2 keeps them).
+// sc2: the scale in both halves.
+__device__ __forceinline__ uint32_t i2_hsub2(uint32_t a, uint32_t b) {
+    uint32_t r = 0;
+#if __CUDA_ARCH__ >= 800
+    asm("sub.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(a), "r"(b));
+#else
+    (void) a; (void) b;
+#endif
+    return r;
+}
+__device__ __forceinline__ uint32_t i2_hmul2(uint32_t a, uint32_t b) {
+    uint32_t r = 0;
+#if __CUDA_ARCH__ >= 800
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(a), "r"(b));
+#else
+    (void) a; (void) b;
+#endif
+    return r;
+}
+__device__ __forceinline__ uint4 i2_unpack8_prmt(uint32_t lo, uint32_t hi, uint32_t sc2) {
+    constexpr uint32_t kMagic = 0x64646464u;   // the FP16 exponent byte of 1024
+    constexpr uint32_t k1152 = 0x64806480u;    // FP16 1152 = 1024 + 128, both halves
+    const uint32_t ul = lo ^ 0x80808080u;      // int8 x -> uint8 x + 128
+    const uint32_t uh = hi ^ 0x80808080u;
+    uint4 o;
+    o.x = i2_hmul2(i2_hsub2(__byte_perm(ul, kMagic, 0x4140u), k1152), sc2);   // entries 0, 1
+    o.y = i2_hmul2(i2_hsub2(__byte_perm(ul, kMagic, 0x4342u), k1152), sc2);   // entries 2, 3
+    o.z = i2_hmul2(i2_hsub2(__byte_perm(uh, kMagic, 0x4140u), k1152), sc2);
+    o.w = i2_hmul2(i2_hsub2(__byte_perm(uh, kMagic, 0x4342u), k1152), sc2);
+    return o;
+}
 #endif
 
 // grid (s_max, T); 256 threads.  part[tok][b][h][kMlaPart] as the default kernels write it (mla_dec_wmma_combine).
-// n_skip: cache entries before the row's start (k_start; lat / k_pe point at the start already)
+// n_skip: cache entries before the row's start (k_start; lat / k_pe point at the start already).
+// LQ8: 0 FP16 cache, 1 INT8 cache, 2 INT8 cache unpacked without conversion instructions (LING_MLA_DEC_UNPACK=2,
+// i2_unpack8_prmt: the same bits; LQ8 1 and 0 compile as before)
 template <int LQ8>
 __global__ void __launch_bounds__(256, 1)
     mla_dec_i2_kernel(const float* __restrict__ q_abs, const float* __restrict__ q, int q_stride, int q_pe_off,
@@ -2707,16 +2747,27 @@ __global__ void __launch_bounds__(256, 1)
     };
     auto stash_q8 = [&](int buf) {
         __half* dst = sKV + (size_t) buf * kI2Bk * kI2Ks + (size_t) lr * kI2Ks;
-        __half2 sc2;
-        *(uint32_t*) &sc2 = r_sc;
-        const float s0 = __low2float(sc2);
-        const float s1 = __high2float(sc2);
         uint4* d4 = (uint4*) (dst + lp * 64);
+        if constexpr (LQ8 == 2) {
+            const uint32_t s0 = __byte_perm(r_sc, 0u, 0x1010u);   // the row part's two scales, each in both halves
+            const uint32_t s1 = __byte_perm(r_sc, 0u, 0x3232u);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float sc = i < 2 ? s0 : s1;   // entries lp*64 + i*16 .. : scale group lp*2 + i/2
-            d4[i * 2] = i2_unpack8(r_q[i].x, r_q[i].y, sc);
-            d4[i * 2 + 1] = i2_unpack8(r_q[i].z, r_q[i].w, sc);
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t sc = i < 2 ? s0 : s1;   // entries lp*64 + i*16 .. : scale group lp*2 + i/2
+                d4[i * 2] = i2_unpack8_prmt(r_q[i].x, r_q[i].y, sc);
+                d4[i * 2 + 1] = i2_unpack8_prmt(r_q[i].z, r_q[i].w, sc);
+            }
+        } else {
+            __half2 sc2;
+            *(uint32_t*) &sc2 = r_sc;
+            const float s0 = __low2float(sc2);
+            const float s1 = __high2float(sc2);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float sc = i < 2 ? s0 : s1;   // entries lp*64 + i*16 .. : scale group lp*2 + i/2
+                d4[i * 2] = i2_unpack8(r_q[i].x, r_q[i].y, sc);
+                d4[i * 2 + 1] = i2_unpack8(r_q[i].z, r_q[i].w, sc);
+            }
         }
         ((uint4*) (dst + kMlaLora))[lp] = r_pe;
     };
@@ -2933,6 +2984,81 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+// The wide LSE combine (LING_MLA_COMBINE=2): mla_dec_wmma_combine_kernel's arithmetic - the same weights from the same
+// code, each context column summed over the splits in the same order, times the same 1/L, so the same bits - with the
+// latency taken out.  The default runs a block of 256 threads per head and row (T=1: 32 blocks on 84 SMs), each thread
+// 2 columns, and walks the splits one dependent L2 round trip after another (83 at T=1).  Here a block per head, row
+// and half of the 512 columns (T=1: 64 blocks) of 64 threads, a float4 a thread, 8 splits' loads in flight at a time.
+// part / ctx 16-byte aligned (mla_dec_combine checks; cudaMalloc always is).
+__global__ void __launch_bounds__(64)
+    mla_dec_wide_combine_kernel(const float* __restrict__ part, int n_sel_cap, const int* __restrict__ n_sel_dev,
+                                int n_skip, int T, int n_head, int tile_sz, int s_max, float* __restrict__ ctx) {
+    __shared__ float s_w[kMlaMaxSplits1];
+    __shared__ float s_inv;
+    const int h = blockIdx.x;
+    const int tok = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int c = blockIdx.z * 256 + tid * 4;
+    const int n_base = n_sel_dev != nullptr ? min(n_sel_cap, *n_sel_dev) : n_sel_cap;
+    const int n = n_base - (T - 1 - tok) - n_skip;
+    const int S = n > 0 ? mla_num_splits(n, tile_sz, s_max) : 0;
+    const float* p_tok = part + (size_t) tok * (size_t) s_max * n_head * kMlaPart;
+    float* out_row = ctx + ((size_t) tok * n_head + h) * kMlaLora;
+    if (S <= 0) {
+        *(float4*) (out_row + c) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    if (tid < 32) {   // (the default combine's weights, verbatim)
+        float mb[4], lb[4], M = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int b = tid + 32 * k;
+            const float* pb = p_tok + ((size_t) b * n_head + h) * kMlaPart;
+            mb[k] = b < S ? pb[kMlaLora] : -INFINITY;
+            lb[k] = b < S ? pb[kMlaLora + 1] : 0.0f;
+            M = fmaxf(M, mb[k]);
+        }
+        M = warp_max_f(M);
+        float L = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float w = mb[k] == -INFINITY ? 0.0f : expf(mb[k] - M);
+            s_w[tid + 32 * k] = w;
+            L += w * lb[k];
+        }
+        L = warp_sum_f(L);
+        if (tid == 0) s_inv = L > 0.0f ? 1.0f / L : 0.0f;
+    }
+    __syncthreads();
+    const float* pc = p_tok + (size_t) h * kMlaPart + c;
+    const size_t bs = (size_t) n_head * kMlaPart;   // floats from one split's row to the next
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    int b = 0;
+    for (; b + 8 <= S; b += 8) {
+        float4 v[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) v[u] = *(const float4*) (pc + (size_t) (b + u) * bs);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const float wb = s_w[b + u];
+            a0 += wb * v[u].x;
+            a1 += wb * v[u].y;
+            a2 += wb * v[u].z;
+            a3 += wb * v[u].w;
+        }
+    }
+    for (; b < S; ++b) {
+        const float4 v = *(const float4*) (pc + (size_t) b * bs);
+        const float wb = s_w[b];
+        a0 += wb * v.x;
+        a1 += wb * v.y;
+        a2 += wb * v.z;
+        a3 += wb * v.w;
+    }
+    const float inv = s_inv;
+    *(float4*) (out_row + c) = make_float4(a0 * inv, a1 * inv, a2 * inv, a3 * inv);
+}
+
 static int mla_dec_dev_sms() {
     int dev = 0;
     cudaGetDevice(&dev);
@@ -2991,7 +3117,9 @@ static bool g_mla_dec_one_block = [] {
 
 // LING_MLA_DEC / LING_MLA_DEC_SPLITS / LING_MLA_DEC_TILE (ling_mla_plan.hpp); unset: the kernel, splits and tile as before
 static ling::mla::Opts g_mla_opts = ling::mla::parse_opts(std::getenv("LING_MLA_DEC"), std::getenv("LING_MLA_DEC_SPLITS"),
-                                                          std::getenv("LING_MLA_DEC_TILE"));
+                                                          std::getenv("LING_MLA_DEC_TILE"),
+                                                          std::getenv("LING_MLA_COMBINE"),
+                                                          std::getenv("LING_MLA_DEC_UNPACK"));
 
 // The 8-warp kernel at TILE 16 where TILE 32 is the default (LING_MLA_DEC_TILE=16): its shared memory set up once
 template <int LQ8>
@@ -3968,21 +4096,38 @@ void mla_dec_wmma_init() {
     if (g_mla_opts.kernel == 2) {
         if (mla_dec_i2_ok<0>()) (void) mla_dec_i2_blocks_per_sm<0>();
         if (mla_dec_i2_ok<1>()) (void) mla_dec_i2_blocks_per_sm<1>();
+        if (g_mla_opts.unpack == 2 && mla_dec_i2_ok<2>()) (void) mla_dec_i2_blocks_per_sm<2>();
     }
 }
 
 void mla_dec_wmma_one_block(bool on) { g_mla_dec_one_block = on; }
 
-void mla_dec_wmma_set_opts(int kernel, int splits, int tile) {
+void mla_dec_wmma_set_opts(int kernel, int splits, int tile, int combine, int unpack) {
+    g_mla_opts.unpack = unpack == 2 ? 2 : 1;
     g_mla_opts.kernel = kernel == 2 ? 2 : 1;
-    g_mla_opts.splits = splits < 0 ? -1 : std::min(splits, ling::mla::kMaxSplits1);
+    g_mla_opts.splits = splits == -2 ? -2 : splits < 0 ? -1 : std::min(splits, ling::mla::kMaxSplits1);
     g_mla_opts.tile = (tile == 16 || tile == 32) ? tile : 0;
+    g_mla_opts.combine = combine == 2 ? 2 : 1;
 }
 
-void mla_dec_wmma_get_opts(int* kernel, int* splits, int* tile) {
+void mla_dec_wmma_get_opts(int* kernel, int* splits, int* tile, int* combine, int* unpack) {
+    if (unpack != nullptr) *unpack = g_mla_opts.unpack;
     if (kernel != nullptr) *kernel = g_mla_opts.kernel;
     if (splits != nullptr) *splits = g_mla_opts.splits;
     if (tile != nullptr) *tile = g_mla_opts.tile;
+    if (combine != nullptr) *combine = g_mla_opts.combine;
+}
+
+// The LSE combine after either kernel: the default, or the wide one (LING_MLA_COMBINE=2, the same bits) where part
+// and ctx are 16-byte aligned (else the default)
+static void mla_dec_combine(const float* part, int n_sel_cap, const int* n_sel_dev, int n_skip, int T, int n_head,
+                            int tile, int s_max, float* ctx, cudaStream_t s) {
+    if (g_mla_opts.combine == 2 && (((uintptr_t) part | (uintptr_t) ctx) & 15u) == 0)
+        mla_dec_wide_combine_kernel<<<dim3((unsigned) n_head, (unsigned) T, 2u), 64, 0, s>>>(
+            part, n_sel_cap, n_sel_dev, n_skip, T, n_head, tile, s_max, ctx);
+    else
+        mla_dec_wmma_combine_kernel<<<dim3((unsigned) n_head, (unsigned) T), 256, 0, s>>>(
+            part, n_sel_cap, n_sel_dev, n_skip, T, n_head, tile, s_max, ctx);
 }
 
 // The launch mla_dec_wmma makes for T rows: kernel (0: none, 1: head-group / 8-warp, 2: one-pass), tile, splits
@@ -3994,12 +4139,19 @@ struct MlaDecPlan {
     bool halves = false;
 };
 
+// Kernel 2's instantiation for a cache: 0 FP16, 1 INT8, 2 INT8 without conversions (LING_MLA_DEC_UNPACK=2)
+static int mla_dec_i2_lq(int lat_q8) { return lat_q8 == 0 ? 0 : g_mla_opts.unpack == 2 ? 2 : 1; }
+
 static MlaDecPlan mla_dec_plan(int lat_q8, int T) {
     MlaDecPlan pl;
     const int sms = mla_dec_dev_sms();
-    if (g_mla_opts.kernel == 2 && (lat_q8 != 0 ? mla_dec_i2_ok<1>() : mla_dec_i2_ok<0>())) {
+    const int lq = mla_dec_i2_lq(lat_q8);
+    if (g_mla_opts.kernel == 2 &&
+        (lq == 2 ? mla_dec_i2_ok<2>() : lq == 1 ? mla_dec_i2_ok<1>() : mla_dec_i2_ok<0>())) {
         // Kernel 2: a block per split and row; splits by whole waves unless LING_MLA_DEC_SPLITS fixes them
-        const int bps = lat_q8 != 0 ? mla_dec_i2_blocks_per_sm<1>() : mla_dec_i2_blocks_per_sm<0>();
+        const int bps = lq == 2   ? mla_dec_i2_blocks_per_sm<2>()
+                        : lq == 1 ? mla_dec_i2_blocks_per_sm<1>()
+                                  : mla_dec_i2_blocks_per_sm<0>();
         pl.kernel = 2;
         pl.tile = kI2Bk;
         pl.s_max = ling::mla::plan_splits(g_mla_opts, T, 1, sms * bps, sms, true);
@@ -4048,7 +4200,12 @@ bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off
     const int s_max = pl.s_max;
     if (pl.kernel == 2) {
         const dim3 grid((unsigned) s_max, (unsigned) T);
-        if (lat_q8 != 0)
+        const int lq = mla_dec_i2_lq(lat_q8);
+        if (lq == 2)
+            mla_dec_i2_kernel<2><<<grid, 256, mla_i2_smem_bytes(), s>>>(q_abs, q, q_stride, q_pe_off, lat, k_pe,
+                                                                         n_sel_cap, n_sel_dev, n_skip, T, scale,
+                                                                         s_max, part);
+        else if (lq == 1)
             mla_dec_i2_kernel<1><<<grid, 256, mla_i2_smem_bytes(), s>>>(q_abs, q, q_stride, q_pe_off, lat, k_pe,
                                                                          n_sel_cap, n_sel_dev, n_skip, T, scale,
                                                                          s_max, part);
@@ -4056,8 +4213,7 @@ bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off
             mla_dec_i2_kernel<0><<<grid, 256, mla_i2_smem_bytes(), s>>>(q_abs, q, q_stride, q_pe_off, lat, k_pe,
                                                                          n_sel_cap, n_sel_dev, n_skip, T, scale,
                                                                          s_max, part);
-        mla_dec_wmma_combine_kernel<<<dim3((unsigned) n_head, (unsigned) T), 256, 0, s>>>(
-            part, n_sel_cap, n_sel_dev, n_skip, T, n_head, kI2Bk, s_max, ctx);
+        mla_dec_combine(part, n_sel_cap, n_sel_dev, n_skip, T, n_head, kI2Bk, s_max, ctx, s);
         return true;
     }
     const int tile = pl.tile;
@@ -4092,8 +4248,7 @@ bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off
             mla_dec_wmma_kernel<0, 16><<<grid, 256, mla_wmma_smem_bytes<16>(), s>>>(
                 q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, n_skip, T, scale, s_max, part);
     }
-    mla_dec_wmma_combine_kernel<<<dim3((unsigned) n_head, (unsigned) T), 256, 0, s>>>(
-        part, n_sel_cap, n_sel_dev, n_skip, T, n_head, tile, s_max, ctx);
+    mla_dec_combine(part, n_sel_cap, n_sel_dev, n_skip, T, n_head, tile, s_max, ctx, s);
     return true;
 }
 

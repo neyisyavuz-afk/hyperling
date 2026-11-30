@@ -1504,6 +1504,45 @@ static void test_mla_dec_split_plan() {
     EXPECT(m::plan_splits(m::parse_opts("2", "999", nullptr), 3, 1, 82, 82, true) == 64, "N capped at 64 for T>1");
     EXPECT(m::parse_opts("3", "x", "8").kernel == 1 && m::parse_opts("3", "x", "8").splits == 0 &&
                m::parse_opts("3", "x", "8").tile == 0, "unknown values: defaults");
+    // LING_MLA_COMBINE: 2 the wide combine, anything else the default
+    EXPECT(def.combine == 1, "unset LING_MLA_COMBINE: the default combine");
+    EXPECT(m::parse_opts("2", nullptr, nullptr, "2").combine == 2, "LING_MLA_COMBINE=2: the wide combine");
+    EXPECT(m::parse_opts("2", nullptr, nullptr, "1").combine == 1 && m::parse_opts("2", nullptr, nullptr, "3").combine == 1 &&
+               m::parse_opts("2", nullptr, nullptr, "").combine == 1, "LING_MLA_COMBINE other values: the default");
+    EXPECT(m::parse_opts("2", nullptr, nullptr, "2").kernel == 2 && m::parse_opts("2", nullptr, nullptr, "2").splits == 0,
+           "LING_MLA_COMBINE leaves kernel and splits alone");
+    EXPECT(def.unpack == 1 && m::parse_opts("2", nullptr, nullptr, nullptr, "2").unpack == 2 &&
+               m::parse_opts("2", nullptr, nullptr, nullptr, "1").unpack == 1 &&
+               m::parse_opts("2", nullptr, nullptr, nullptr, "x").unpack == 1,
+           "LING_MLA_DEC_UNPACK: 2 the conversion-free unpacking, else as before");
+    {   // LING_MLA_DEC_SPLITS=full: whole waves exactly (84 SMs of the 3090 Ti: one row 84 splits, auto 83)
+        const m::Opts fu = m::parse_opts("2", "full", nullptr);
+        EXPECT(fu.kernel == 2 && fu.splits == -2, "LING_MLA_DEC_SPLITS=full parsed");
+        EXPECT(m::plan_splits(def, 1, 1, 84, 84, true) == 83, "kernel 2 auto, one row, 84 SMs: 83 splits (as before)");
+        EXPECT(m::plan_splits(def, 2, 1, 84, 84, true) == 42, "kernel 2 auto, W=2, 84 SMs: 42 splits (as before)");
+        EXPECT(m::plan_splits(def, 3, 1, 84, 84, true) == 28, "kernel 2 auto, W=3, 84 SMs: 28 splits (as before)");
+        EXPECT(m::plan_splits(def, 4, 1, 84, 84, true) == 21, "kernel 2 auto, W=4, 84 SMs: 21 splits (as before)");
+        EXPECT(m::plan_splits(fu, 1, 1, 84, 84, true) == 84, "full, one row, 84 SMs: 84 splits");
+        EXPECT(m::plan_splits(fu, 2, 1, 84, 84, true) == 42, "full, W=2: 42 splits");
+        EXPECT(m::plan_splits(fu, 3, 1, 84, 84, true) == 28, "full, W=3: 28 splits");
+        EXPECT(m::plan_splits(fu, 4, 1, 84, 84, true) == 21, "full, W=4: 21 splits");
+        EXPECT(m::plan_splits(fu, 1, 1, 82, 82, true) == 82, "full, one row, 82 SMs: 82 splits");
+        EXPECT(m::plan_splits(fu, 3, 1, 82, 82, true) == 27, "full, W=3, 82 SMs: 27 splits (81 of 82)");
+        // kernel 1 (two head groups a split), W=3, 82 SMs: 41 splits = 246 blocks, three exactly full waves
+        EXPECT(m::plan_splits(m::parse_opts("1", "full", nullptr), 3, 2, 82, 82, false) == 41,
+               "kernel 1 full, W=3: 41 splits (three full waves)");
+        for (int T = 1; T <= 4; ++T)
+            for (int slots : {28, 46, 82, 84, 108, 132, 170}) {
+                const int sf = m::auto_splits(T, 1, slots, m::split_cap(T), true);
+                const int sa = m::auto_splits(T, 1, slots, m::split_cap(T), false);
+                auto eff = [&](int s) {
+                    const long bl = (long) s * T;
+                    return (double) bl / (double) (((bl + slots - 1) / slots) * slots);
+                };
+                EXPECT(eff(sf) >= eff(sa) - 1e-12, "full fills at least as well as auto T=%d slots=%d", T, slots);
+                EXPECT(sf * T <= std::max(m::kMaxSplits1, T * m::kMaxSplitsM), "full fits the part buffer");
+            }
+    }
     for (int T = 1; T <= 4; ++T)
         for (int g = 1; g <= 4; g *= 2)
             for (int slots : {28, 46, 82, 108, 132, 164, 170}) {
@@ -1560,6 +1599,30 @@ static void test_mla_dec_split_plan() {
             }
     }
     EXPECT(worst < 1e-12, "split/online-softmax/combine emulation vs direct softmax: %.3g", worst);
+
+    // LING_MLA_DEC_UNPACK=2 (ling_kernels.cu i2_unpack8_prmt): FP16 bits 0x64 << 8 | (b ^ 0x80) minus 1152 is the int8
+    // b exactly, and b * scale is exact in FP32 for every finite FP16 scale - so rounding it once to FP16 (HMUL2 there,
+    // the FP32 product and F2F in i2_unpack8) gives the same bits
+    {
+        auto h2d = [](uint16_t h) {
+            const int e = (h >> 10) & 31, f = h & 1023;
+            const double v = e == 0 ? std::ldexp((double) f, -24) : std::ldexp((double) (1024 + f), e - 25);
+            return (h & 0x8000) ? -v : v;
+        };
+        bool dec_ok = true, exact_ok = true;
+        for (int byte = 0; byte < 256; ++byte) {
+            const uint16_t mag = (uint16_t) (0x6400u | ((unsigned) byte ^ 0x80u));
+            const double x = h2d(mag) - 1152.0;
+            if (x != (double) (int8_t) (uint8_t) byte) dec_ok = false;
+            for (uint32_t hs = 0; hs < 0x10000u; hs += 1) {
+                if (((hs >> 10) & 31) == 31) continue;   // Inf / NaN scales
+                const double sc = h2d((uint16_t) hs);
+                if ((double) ((float) x * (float) sc) != x * sc) exact_ok = false;
+            }
+        }
+        EXPECT(dec_ok, "i2_unpack8_prmt: the magic-number decode gives every int8 exactly");
+        EXPECT(exact_ok, "i2_unpack8_prmt: int8 x FP16 scale is exact in FP32 (one rounding to FP16 either way)");
+    }
     std::printf("PASS test_mla_dec_split_plan (default/auto splits, emulation err %.2e)\n", worst);
 }
 

@@ -166,10 +166,13 @@ size_t mla_dec_wmma_part_bytes(int n_head, int max_T = 1);
 void mla_dec_wmma_init();
 /// Tests / A-B: true runs the one-block-for-all-heads kernel (the same context bits as the default head-group one).
 void mla_dec_wmma_one_block(bool on);
-/// Tests / bench: the LING_MLA_DEC* options (ling_mla_plan.hpp) - kernel 1|2, splits 0 (default) / -1 (auto) / N,
-/// tile 0 (as available) / 16 / 32 (kernel 1).  Call mla_dec_wmma_init() after a change, outside graph capture.
-void mla_dec_wmma_set_opts(int kernel, int splits, int tile);
-void mla_dec_wmma_get_opts(int* kernel, int* splits, int* tile);
+/// Tests / bench: the LING_MLA_DEC* options (ling_mla_plan.hpp) - kernel 1|2, splits 0 (default) / -1 (auto) / -2
+/// (full) / N,
+/// tile 0 (as available) / 16 / 32 (kernel 1), combine 1 (default) / 2 (LING_MLA_COMBINE=2: the wide combine, the same
+/// bits), unpack 1 (default) / 2 (LING_MLA_DEC_UNPACK=2: kernel 2's INT8 unpacking without conversions, the same bits).
+/// Call mla_dec_wmma_init() after a change, outside graph capture.
+void mla_dec_wmma_set_opts(int kernel, int splits, int tile, int combine = 1, int unpack = 1);
+void mla_dec_wmma_get_opts(int* kernel, int* splits, int* tile, int* combine = nullptr, int* unpack = nullptr);
 /// The launch mla_dec_wmma makes for T rows under the current options: kernel (0 = refused, 1, 2), tile, splits per
 /// row (s_max) and blocks of the main kernel; false where it would refuse.
 bool mla_dec_wmma_plan(int T, int lat_q8, int* kernel, int* tile, int* s_max, int* blocks);
