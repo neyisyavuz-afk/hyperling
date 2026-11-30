@@ -126,6 +126,35 @@ rules live in `src/ling/ling_cache_policy.hpp`; every default is the engine as i
 `--promote-async`). `tools/ling_cache_sim.py` replays a routing trace (`LING_TRACE`, from HyperLing v0.2.0) or a synthetic session against
 these rules and prints hit rate, promotions, PCIe and RAM bytes per token for each setting.
 
+### A window as one graph, with the CPU lane behind a doorbell
+
+`--lane-graph` (off by default) is for the case the engine normally has to walk around: a layer whose experts partly
+live in RAM needs the CPU lane's rows before it can finish, so without the flag every layer stops the card for a
+D2H copy of the routing package, a host compute and an H2D copy - and the graph is off entirely (14 launches a layer
+in the log's `launches=`).
+
+With the flag the whole layer run of a window (all layers, and for a draft window's W = 1..4 rows) is ONE graph:
+
+- the routing package (ids, weights, who) is written by a kernel into mapped pinned host memory and the slot's
+  doorbell is rung (a sequence word; `src/ling/ling_lane_graph.hpp` has the protocol);
+- the decode thread - which launched the graph - is the lane: it polls the doorbells the card has reached, computes
+  those layers' rows into mapped memory and acks;
+- the card's stream waits for the ack (`cuStreamWaitValue32` where the driver really captures one into a graph,
+  else a one-thread spin kernel), then adds those rows where the copy path added them: the same fp32 add, per
+  element, so the answer is bit-identical;
+- a promotion's copies and the completion of the previous one are between windows, not inside the graph.
+
+The launch runs on its own thread: a `cudaGraphLaunch` may block until the card's work completes, and the card's
+work here waits for the doorbells, so launching where they are served would deadlock. A window whose doorbells are
+not served in time (20 s, `LING_LANE_WAIT_MS`) is released and failed - the request ends, and the plain lane path
+takes over - instead of hanging the card; the card's own bound is `LING_LANE_SPIN_MS` (60 s). `LING_LANE_WAIT=spin`
+forces the spin kernel, `=stream` insists on the stream wait. `STAT`'s `lane_win=` counts the windows that ran this
+way, `lane_srv=` the doorbells answered, `lane_to=` the ones given up on, and `lane_wait=` names the wait.
+
+The flag needs one card, `--no-graph` off, and neither `--lane-parity`/`--repeatable` nor `--host-sparse`; it says
+which of those it met and keeps the plain path otherwise. Quality is untouched: the same kernels read the same bytes
+in the same order, and the lane's rows enter the sum where they entered it before.
+
 ## 5. Defaults, template, thinking, tools
 
 - **Sampling**: the model's own `generation_config.json` - temperature 1.0, top-p 0.95, top-k 20; no min-p and no

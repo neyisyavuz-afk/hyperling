@@ -447,7 +447,7 @@ static void log_env_settings() {
     // serve/test_ling_shared.py checks that every name here is read.
     static const char* kVars[] = {
         "CUDA_VISIBLE_DEVICES", "LING_PROFILE", "LING_CAL_FILE", "LING_SEAM_DIR",
-        "LING_WATCHDOG_S", "LING_PYTHON", "LING_SAMPLE_CHECK"
+        "LING_WATCHDOG_S", "LING_PYTHON", "LING_SAMPLE_CHECK", "LING_PROF", "LING_TRACE", "LING_TRACE_MAX_MB"
     };
     std::ostringstream os;
     os << "ling env:";
@@ -924,6 +924,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     auto push_snap = [&](const std::vector<int>& toks, const std::vector<std::pair<int64_t, uint64_t>>& pics,
                          bool persist_disk, ling::Model::CutCapture* cap = nullptr) {
         if (toks.size() < 8) return;
+        LING_PROF_SCOPE(PfSnap);
         for (const auto& s : snaps) {
             if (s.tokens.size() == toks.size() && s.tokens == toks && s.pics == pics) return;
         }
@@ -1076,6 +1077,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         }
 
         const double t0 = now_ms();
+        const bool prof_req = ling::prof::enabled();
+        if (prof_req) ling::prof::g().begin(req_counter + 1);   // (part H: one line per request)
         size_t reused = 0;
         const bool can_reuse_live =
             !live_tokens.empty() && live_tokens.size() < r.ids.size() &&
@@ -1184,7 +1187,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     cc.want = ling::cuts::want_capture(est_ok, est, snap_budget, persist_cut(cp) && !rdir.empty());
                     caps.push_back(std::move(cc));
                 }
+                if (prof_req) ling::prof::g().add_prompt_tokens((uint64_t) (r.ids.size() - reused));   // (the prefill buckets' scale)
                 beat("prefill");
+                LING_PROF_SCOPE(Segment);
                 logits = model.prefill(r.ids.data() + reused, (int) (r.ids.size() - reused), (int) reused, nullptr,
                                        on_pp, &in.stop, &caps);
                 if (cancelled || in.stop.load() || g_sig_quit.load() || logits == nullptr) {
@@ -1206,7 +1211,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 for (size_t seg_end : cuts) {
                     const int seg_n = (int) (seg_end - cur_pos);
                     if (seg_n <= 0) continue;
+                    if (prof_req) ling::prof::g().add_prompt_tokens((uint64_t) seg_n);   // (the prefill buckets' scale)
                     beat("prefill");
+                    LING_PROF_SCOPE(Segment);
                     logits = model.prefill(r.ids.data() + cur_pos, seg_n, (int) cur_pos, nullptr, on_pp, &in.stop);
                     if (in.stop.load() || g_sig_quit.load() || logits == nullptr) {
                         cancelled = true;
@@ -1353,6 +1360,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             return out;
         };
         auto sample_one = [&](const float* dev_lg, const std::vector<int>& hist) -> int {
+            LING_PROF_SCOPE(Sampling);
             if (r.temperature <= 0.0f && !has_penalties(r)) return model.argmax_logits(dev_lg);
             const auto d = dists_for(dev_lg, 1, hist);
             return ling::sample::draw_from_dist(d[0], rng);
@@ -1378,7 +1386,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         "vram_used=%zu vram_slots=%zu ram_used=%zu ram_slots=%zu ssd_slots=%zu "
                         "vram_gb=%.2f ram_gb=%.2f ssd_gb=%.2f kv_gb=%.3f "
                         "draft_rounds=%llu draft_acc=%llu draft_off=%llu draft_ms=%.1f verify_ms=%.1f "
-                        "vision_room=%s graphs=%llu launches=%llu\n",
+                        "vision_room=%s graphs=%llu launches=%llu lane_win=%llu lane_srv=%llu lane_to=%llu lane_wait=%s\n",
                         dms > 0.0 ? 1000.0 * (double) produced / dms : 0.0,
                         produced > 0 ? dms / (double) produced : 0.0,
                         dp > 0 ? (double) dh / (double) dp : 1.0,
@@ -1386,7 +1394,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         model.experts_vram(), model.experts_vram(), model.experts_ram(), model.experts_ram(),
                         model.experts_ssd(), model.vram_gb(), model.ram_gb(), model.ssd_gb(), model.kv_gb(),
                         d_rounds, d_acc, d_off, draft_ms_tot, verify_ms_tot,
-                        model.vision_room(), st.graph_captures, st.launches_per_tok);
+                        model.vision_room(), st.graph_captures, st.launches_per_tok, st.lane_graph_windows,
+                        st.lane_graph_served, st.lane_graph_timeouts,
+                        st.lane_graph_stream_waits != 0 ? "stream" : "spin");
             std::fflush(stdout);
         };
 
@@ -1423,6 +1433,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                             if (!alive) break;
                         }
                         logits = model.step(cur_tok, pos++);
+                        if (prof_req) ling::prof::g().add_window(1);
                         live_tokens.push_back(cur_tok);
                         cur_tok = sample_one(logits, live_tokens);
                         alive = emit_token(cur_tok);
@@ -1449,9 +1460,11 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         const double td0 = now_ms();
                         bool lookup_used = false;
                         if (cap_k > 0 && req_lookup && lookup_gate.allow(model.opts().lookup_gate)) {
+                            LING_PROF_SCOPE(Suffix);
                             ling::spec::suffix_draft(live_tokens, cur_tok, cap_k, model.opts().lookup_min_gram, drafts);
                             lookup_used = !drafts.empty();
                         }
+                        const bool src_lookup = !drafts.empty();   // (part H: whose drafts this window verifies)
                         if (drafts.empty() && cap_k > 0 && req_mtp) {
                             int want_k = base_k;
                             if (auto_spec) {
@@ -1468,6 +1481,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         const int K = (int) drafts.size();
                         if (K == 0) {
                             logits = model.step(cur_tok, pos++);
+                            if (prof_req) ling::prof::g().add_window(1);
                             live_tokens.push_back(cur_tok);
                             cur_tok = sample_one(logits, live_tokens);
                             alive = emit_token(cur_tok);
@@ -1478,10 +1492,14 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         for (int i = 0; i < K; ++i) win_toks[1 + i] = drafts[(size_t) i];
                         const int W = 1 + K;
                         const double tv0 = now_ms();
-                        const float* wlogits = model.step_window(win_toks, W, pos);
-
                         int kept = 0;
                         int bonus_tok = 0;
+                        const float* wlogits = nullptr;
+                        {
+                            // part H: the window itself (the GPU work of a verify) in its own bucket
+                            LING_PROF_SCOPE(Verify);
+                            wlogits = model.step_window(win_toks, W, pos);
+                        }
                         if (r.temperature <= 0.0f) {
                             int pred[ling::Model::kMaxWin];
                             model.argmax_rows(wlogits, W, pred);
@@ -1513,6 +1531,10 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
 
                         const int n_accept = 1 + kept;
                         model.commit_window(n_accept, W, pos, win_toks);
+                        if (prof_req) {
+                            ling::prof::g().add_window(n_accept);
+                            ling::prof::g().add_draft(src_lookup, K, kept);
+                        }
                         for (int t = 0; t < n_accept; ++t) live_tokens.push_back(win_toks[t]);
                         pos += n_accept;
                         if (lookup_used && model.opts().lookup_gate) lookup_gate.observe(kept, K);
@@ -1581,6 +1603,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             std::fprintf(stderr, "ling sample check: %d rows, %d differ from the host's, max |dp| %.2e\n", chk_rows,
                          chk_bad, chk_dp);
         }
+        if (prof_req) std::fprintf(stderr, "%s\n", ling::prof::g().line().c_str());
         std::printf("DONE %d %zu %.1f %.1f %s %llu %llu %zu %llu %llu\n", produced, r.ids.size(), prompt_ms, decode_ms,
                     finish, d_acc, d_off, reused, dh, dp);
         std::fflush(stdout);
@@ -1618,7 +1641,7 @@ static void print_usage(FILE* f) {
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop] [--sampling host|gpu]\n"
                  "          [--mtp-catchup full|kv] [--mtp-window N] [--lookup-min-gram 2..8] [--lookup-gate on|off] [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
-                 "          [--restore-dir DIR [--restore-dir-max-mb N]] [--restore-ram-mib N] [--onepass-cuts]\n"
+                 "          [--restore-dir DIR [--restore-dir-max-mb N]] [--restore-ram-mib N] [--onepass-cuts] [--lane-graph]\n"
                  "(docs/LING.md: setting it up and its options)\n");
 }
 
@@ -1791,6 +1814,7 @@ int main(int argc, char** argv) {
             opt.pf_rates.lane_row_s = v[3] * 1e-6;
             opt.pf_rates.lane_call_s = v[4] * 1e-6;
         }
+        else if (a == "--lane-graph") opt.lane_graph = true;
         else if (a == "--auto-sort-gpus") opt.auto_sort_gpus = true;
         else if (a == "--no-auto-sort-gpus") opt.auto_sort_gpus = false;
         else if (a == "--direct") opt.direct_io = true;
@@ -2001,6 +2025,11 @@ int main(int argc, char** argv) {
         }
 
         std::vector<float> all_logits;
+        const bool prof_req = ling::prof::enabled();   // (part H: the one-shot run is one request)
+        if (prof_req) {
+            ling::prof::g().begin(1);
+            ling::prof::g().add_prompt_tokens((uint64_t) ids.size());
+        }
         const auto t_pf0 = std::chrono::steady_clock::now();
         const float* logits = model.prefill(ids.data(), (int) ids.size(), 0, lf != nullptr ? &all_logits : nullptr);
         cudaSetDevice(model.output_dev());
@@ -2060,6 +2089,7 @@ int main(int argc, char** argv) {
                 if (!emit_tok(next_id)) break;
                 if (g + 1 < n_predict || lf != nullptr || dlf != nullptr) {
                     logits = model.step(next_id, pos++);
+                    if (prof_req) ling::prof::g().add_window(1);
                     dump_one_logit(logits);
                     if (lf != nullptr) {
                         cudaSetDevice(model.output_dev());
@@ -2103,6 +2133,7 @@ int main(int argc, char** argv) {
                 const int K = (int) drafts.size();
                 if (K == 0) {
                     logits = model.step(cur_tok, pos++);
+                    if (prof_req) ling::prof::g().add_window(1);
                 dump_one_logit(logits);
                     cur_tok = pick_token(logits);
                     alive = emit_tok(cur_tok);
@@ -2126,6 +2157,10 @@ int main(int argc, char** argv) {
                 while (kept < K && pred[kept] == drafts[(size_t) kept]) ++kept;
                 const int n_accept = 1 + kept;  // trunk positions [pos .. pos + kept] accepted
                 model.commit_window(n_accept, W, pos, win_toks);
+                if (prof_req) {
+                    ling::prof::g().add_window(n_accept);
+                    ling::prof::g().add_draft(false, K, kept);
+                }
                 pos += n_accept;
 
                 spec_drafted += (unsigned long long) K;
@@ -2192,6 +2227,7 @@ int main(int argc, char** argv) {
                          st.promo_async_issued, st.promo_async_switched, st.promo_async_dropped, st.promo_async_no_buf);
         if (int ke = hy4::k::errors(); ke > 0)
             std::fprintf(stderr, "WARNING: %d kernel launch errors (%s)\n", ke, hy4::k::first_fault().c_str());
+        if (prof_req) std::fprintf(stderr, "%s\n", ling::prof::g().line().c_str());
         if (lf != nullptr) std::fclose(lf);
         if (dlf != nullptr) std::fclose(dlf);
     } catch (const std::exception& e) {

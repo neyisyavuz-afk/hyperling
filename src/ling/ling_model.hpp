@@ -21,7 +21,9 @@
 #include "hy4_lane.hpp"
 #include "ling_cache_policy.hpp"
 #include "ling_kernels.cuh"
+#include "ling_lane_graph.hpp"
 #include "ling_pf_stream.hpp"
+#include "ling_prof.hpp"
 #include "ling_promo.hpp"
 #include "ling_restore.hpp"
 #include "ling_sys.hpp"
@@ -35,6 +37,7 @@ struct TensorInfo;
 namespace ling {
 
 class GgufSet;   // ling_model.cu: a GGUF whole or in llama.cpp's shards
+struct LaneLauncher;   // ling_model.cu: --lane-graph's graph-launch thread (a launch may block until the card is idle)
 
 // Recoverable request-scoped routing/input error (fails the request, engine stays alive).
 struct RouteError : public std::runtime_error {
@@ -148,6 +151,9 @@ struct Options {
     size_t restore_ram_mib = 2048;   // hard RAM cap for the in-memory restore points in MiB (0: off; oldest dropped first)
     std::string seam_dir;
     std::string mmproj_path;
+    bool lane_graph = false;         // --lane-graph: a window's whole layer run is ONE graph, and a layer's CPU lane
+                                     // sits behind a doorbell in mapped memory instead of a D2H sync + H2D copy on
+                                     // the host (ling_lane_graph.hpp). Off: the layer chain waits on the host as before.
 };
 
 struct TierStats {
@@ -165,6 +171,12 @@ struct TierStats {
     unsigned long long promo_async_switched = 0;  //  switched in between tokens
     unsigned long long promo_async_dropped = 0;   //  dropped (the tables had changed; VRAM untouched)
     unsigned long long promo_async_no_buf = 0;    //  not started: every spare buffer of the GPU in flight
+    // --lane-graph: windows run as one graph with the CPU lane behind doorbells, the doorbells the lane answered, the
+    // ones the card's bounded wait gave up on, and the waits that were a captured stream wait (else a spin kernel)
+    unsigned long long lane_graph_windows = 0;
+    unsigned long long lane_graph_served = 0;
+    unsigned long long lane_graph_timeouts = 0;
+    unsigned long long lane_graph_stream_waits = 0;
 };
 
 class Model {
@@ -500,6 +512,36 @@ private:
         cudaGraph_t wgraph[kMaxWin] = {};
         cudaGraphExec_t wgraph_exec[kMaxWin] = {};
         bool wgraph_ready[kMaxWin] = {};
+        // part H: the phase profiler's event pairs (5 per probe slot: attn start/end, ffn end, lane start/end), one
+        // slot per layer, one for the MTP block and one for the whole window.  Empty unless LING_PROF is on.
+        std::vector<cudaEvent_t> prof_ev;
+        std::vector<uint8_t> prof_live;   // bit 0 attn pair, 1 ffn pair, 2 lane pair, 3 window pair
+        // part H on the GPU-fetch layers (mixed gate/up types without --lane-mixed): their VRAM table is the card's
+        // (fetch_resolve admits on the device, l.h_slot is stale), so the routing and the slot table are copied
+        // into this pinned buffer ahead of the resolve and read once the streams are idle (fx_collect).  One region
+        // per probe slot: kMaxWin * n_used ids, then n_expert slots.  nullptr unless LING_PROF or LING_TRACE is on.
+        int* fx_h = nullptr;
+        std::vector<std::pair<int, int>> fx_pend;   // (layer, W) staged since the last collect
+        // --lane-graph: one doorbell slot per layer this GPU runs (il - l0), its mapped payload regions and their
+        // device aliases (ling_lane_graph.hpp has the protocol), the slot's sequence counter, and the mapped word the
+        // card's bounded wait raises when a lane is gone
+        struct LaneSlot {
+            laneg::Doorbell* h_db = nullptr;    // the doorbell (mapped)
+            laneg::Doorbell* m_db = nullptr;    //  ... and its device alias
+            k::RoutePackWin* h_pack = nullptr;  // ids / w / who, published by lane_publish
+            k::RoutePackWin* m_pack = nullptr;
+            float *h_x = nullptr, *m_x = nullptr;      // the layer's input rows (the D2H copy's target)
+            float *h_out = nullptr, *m_out = nullptr;  // the lane's rows (the card adds them from mapped memory)
+            uint32_t* d_ctr = nullptr;                 // the slot's sequence counter, on the device
+        };
+        std::vector<LaneSlot> lg_slots;       // [il - l0]
+        std::vector<laneg::Slot> lg_hs;       // the host half of each slot's handshake (the lane's `seen`)
+        uint32_t *h_lg_err = nullptr, *m_lg_err = nullptr;   // a doorbell's bounded wait gave up (mapped)
+        cudaEvent_t ev_lg_join = nullptr;     // the layer's input rows have landed in the slot's mapped x
+        // what each recorded doorbell graph baked in (every layer's k_gpu at its capture: the T = 1 graph and the
+        // window graphs), and the one the window now running replays - its promotions are decided with that
+        laneg::CaptureSig lg_sig, lg_wsig[kMaxWin];
+        const laneg::CaptureSig* lg_run_sig = nullptr;
     };
 
     struct MtpWeights {
@@ -554,6 +596,21 @@ private:
     int tok_promo_budget_ = 0;
     int pf_call_tokens_ = 0;   // the running prefill call's token count (--warm-min-tokens)
     unsigned long long pa_issued_ = 0, pa_switched_ = 0, pa_dropped_ = 0, pa_no_buf_ = 0;
+    // --lane-graph: in force (init made the slots), given up on (a window was released - the plain path from here),
+    // the recording in progress is the doorbell variant, and how a doorbell's wait is made
+    bool lg_on_ = false, lg_dead_ = false, lg_armed_ = false, lg_wait_stream_ = false;
+    int lg_rows_ = 1;                                  // the window's rows (1..4) the lane serves
+    unsigned long long lg_wait_ns_ = 0, lg_host_ms_ = 0;   // the card's wait bound and the host's window bound
+    unsigned long long lg_windows_ = 0, lg_served_ = 0, lg_timeouts_ = 0, lg_recaptures_ = 0;
+    // what the lane kept of a layer for the window's promotions (the decision inputs, in layer order)
+    struct LgStore {
+        bool valid = false;
+        int rows = 1;
+        std::vector<int> ids;
+        std::vector<hy4::CpuEntry> entries;
+    };
+    std::vector<LgStore> lg_store_;                    // [layer]
+    std::unique_ptr<LaneLauncher> lg_launch_;          // (one card: the lane graph is the single-GPU path)
     int promo_rr_ = 0;
     double last_warm_s_ = 0.0;
     double vram_res_frac_ = 1.0;
@@ -582,6 +639,40 @@ private:
     std::thread warmup_thread_;
     std::atomic<bool> warmup_done_{true};
     std::string last_kernel_;
+
+    // ---- part H: phase profiler and routing trace ----
+    // The counters live in ling_prof.hpp's process-wide aggregator (prof::g()); the model keeps only what a window
+    // needs to be written out: the staged routing rows of the window and the same for one prefill macro block.
+    bool prof_on_ = false;        // LING_PROF set (latched at construction: the run's mode never changes)
+    bool prof_suspend_ = false;   // true inside a CUDA graph capture (no cudaEventRecord there)
+    std::vector<uint16_t> tr_ids_;    // kMaxWin rows x n_moe_layers x n_used expert ids
+    std::vector<uint16_t> tr_mask_;   // kMaxWin rows x n_moe_layers resident bitmaps
+    bool tr_open_ = false;            // a window is staging (ffn_moe_decode fills it)
+    int tr_w_ = 0;                    // rows of that window
+    int tr_pos0_ = 0;                 // its first position
+    uint16_t tr_win_ = 0;             // its id (grows per window and per traced prefill block)
+    std::vector<uint16_t> pf_tr_ids_;    // one macro block: B rows x n_moe_layers x n_used
+    std::vector<uint16_t> pf_tr_mask_;   // B rows x n_moe_layers
+    std::vector<uint32_t> pf_tr_pos_;    // B absolute positions
+    bool pf_tr_open_ = false;
+
+    int n_moe_layers() const { return c_.n_layers - c_.n_dense_lead; }
+    int moe_rec_layers() const { return n_moe_layers() + (mtp_loaded_ ? 1 : 0); }
+    int prof_slots() const { return c_.n_layers + 2; }
+    void prof_gpu_setup();
+    void prof_gpu_readout();
+    void prof_gpu_free();
+    void prof_trace_open();
+    void tr_stage_row(int row, int il, const int* ids, int n, const std::vector<int>& h_slot);
+    void tr_flush_window(int n_accept);
+    // res: -1 the bits from h_slot (refreshed from the card for this block), 0 none resident, 1 all resident
+    void pf_tr_stage(int il, int B, const int* ids, const std::vector<int>& h_slot, int res = -1);
+    size_t fx_region() const { return (size_t) kMaxWin * (size_t) c_.n_used + (size_t) c_.n_expert; }
+    void fx_setup();
+    void fx_free();
+    void fx_stage(Gpu& gp, const Layer& l, int il, int W);
+    void fx_collect(Gpu& gp);
+    void pf_tr_flush(int B);
 
     void* dev_alloc(Gpu& g, size_t bytes);
     void kv_reuse_begin(int pos0, int n, bool mtp_device_stage);   // a prompt's kept K/V tiles: sized from free VRAM (or none)
@@ -622,6 +713,27 @@ private:
     //  for each; the parity path compares one type with the GPU's rows, so a mixed layer stays on the GPU fetch there)
     bool lane_ok(const Layer& l) const { return !l.mixed_gu() || (l.cex.mixed_gu() && !o_.lane_parity); }
     void run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries, const float* x, int T, float* out);
+    // --lane-graph (part M, ling_lane_graph.hpp): the slots and the launch thread, the lane's serve loop of one
+    // window (the doorbells, then the promotions at its end), and the layer's wait-and-add inside the graph
+    void lg_init();
+    bool lg_active() const { return lg_on_ && !lg_dead_; }
+    void lg_serve_window();
+    void lg_complete_promos();
+    void lg_issue_promos();
+    uint32_t lg_serve_slot(Gpu& gp, int il, uint32_t seq);
+    void lg_wait_add(Gpu& gp, Gpu::LaneSlot& sl, int rows, cudaStream_t s);
+    void promo_layer_block(Gpu& gp, Layer& l, int il, int W, int k_gpu, const int* ids,
+                           const std::vector<hy4::CpuEntry>& entries);
+    void lg_complete_promo(Gpu& gp, Layer& l);
+    void lg_abort(const std::string& why);
+    // the layers' k_gpu as a capture would bake them now ([il - l0]), and the drop of a recorded graph whose values
+    // are not those any more (it is recorded again before its next run: graph and plain path never disagree)
+    std::vector<int> lg_kgpu_now(const Gpu& gp) const;
+    void lg_refresh_graph(Gpu& gp, cudaGraph_t& g, cudaGraphExec_t& ge, bool& ready, laneg::CaptureSig& sig);
+    // the one test for "this layer's experts go through the CPU lane" and its GPU-fetch share, shared by the layer
+    // paths, --lane-graph's slots and the window's promotions (one definition, so they never disagree)
+    bool lane_layer(const Layer& l) const;
+    int k_gpu_for(const Layer& l) const;
     void peer_setup_verified();
     void start_warmup_async();
     void calibrate_split_and_threads();

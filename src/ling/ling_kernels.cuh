@@ -7,6 +7,7 @@
 #include <string>
 #include <cuda_runtime.h>
 #include "hy4_kernels.cuh"
+#include "ling_lane_graph.hpp"
 #include "ling_sample.hpp"
 
 namespace ling::k {
@@ -190,6 +191,41 @@ struct RoutePackWin {
     int who[32];
 };
 void pack_route_win_cpu(const int* ids, const float* w, const int* who, int n_ent, RoutePackWin* dst, cudaStream_t s);
+
+// ---- part M: the lane doorbell (its protocol, host side: ling_lane_graph.hpp) ------------------------------
+//
+// A window's layers run as one graph; a layer with a CPU lane publishes its routing package into mapped host memory
+// from a kernel and rings, the lane (the host thread that launched the graph) answers into mapped memory, and the
+// card waits for that answer.  These are the four pieces the graph holds; the order of the stores is the protocol.
+
+/// Publishes `n_ent` route entries (ids / weights / who) into `pack` (mapped host memory, the slot's device alias)
+/// and rings `db`: the payload stores by every thread, a system fence each, then (thread 0) ack = 0, rows = 0, a
+/// fence, and seq = the next generation of `counter` (device memory, one word per slot).
+void lane_publish(const int* ids, const float* w, const int* who, int n_ent, RoutePackWin* pack,
+                  laneg::Doorbell* db, uint32_t* counter, cudaStream_t s);
+
+/// The card's half: a one-thread spin until `ack >= 1` (the lane's rows, or the watchdog's release).  `timeout_ns`
+/// bounds it (0: none) and raises `err` (mapped) when the bound is hit - a window whose lane is gone fails instead
+/// of hanging the card.  This is the wait where a captured cuStreamWaitValue32 is not available.
+void lane_wait(const uint32_t* ack, uint32_t* err, unsigned long long timeout_ns, cudaStream_t s);
+
+/// dst[r][0..n) += src[r][0..n) for the rows the lane answered: `rows` is the slot's mapped row count and is read on
+/// the card at run time (a captured launch cannot carry a count), `max_rows` (1..4) is the window's.  src is mapped
+/// host memory.  The same fp32 add, per element, as hy4's add - the lane's rows are summed where they always were.
+void lane_add_rows(float* dst, const float* src, const uint32_t* rows, int n, int max_rows, cudaStream_t s);
+
+/// CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_WAIT_VALUE_NOR (or its V1) on `dev`: the driver's mem-op waits are there.
+/// (The runtime API has no name for the attribute, so the driver's is asked by number.)
+bool lane_stream_wait_attr(int dev);
+
+/// Whether a captured `cuStreamWaitValue32` really lands in the graph on this driver: a throwaway capture of one
+/// wait on `stream` (nothing may be queued on it) that must produce at least one graph node.  CUDA has no public
+/// node type for a stream memory operation, so this is asked rather than assumed.
+bool lane_stream_wait_ok(uint32_t* ack_dev, cudaStream_t stream);
+
+/// `cuStreamWaitValue32(ack >= 1)`, the driver's entry point taken at run time (no link to libcuda); false where the
+/// driver has none.  Only where lane_stream_wait_ok said yes.
+bool lane_stream_wait(const uint32_t* ack_dev, cudaStream_t s);
 
 /// Fast 2-stage on-device top-1 + softmax confidence probability for a single logit row (writes 2 floats: {bits(id), prob}).
 void top1_prob_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, float* out_pair, cudaStream_t s);

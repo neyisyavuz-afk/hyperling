@@ -1312,6 +1312,12 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_executable(ling_sample_test tests/ling_sample_test.cpp)
     target_include_directories(ling_sample_test PRIVATE src/ling)
     add_test(NAME ling_sample_test COMMAND ling_sample_test)
+    # --lane-graph's flag protocol (src/ling/ling_lane_graph.hpp): sequences, the wrap and the abort, with host
+    # threads in place of the card.  Pure host code, so it runs anywhere (no GPU, no CUDA)
+    add_executable(ling_lane_graph_test tests/ling_lane_graph_test.cpp)
+    target_include_directories(ling_lane_graph_test PRIVATE src/ling)
+    target_link_libraries(ling_lane_graph_test PRIVATE Threads::Threads)
+    add_test(NAME ling_lane_graph_test COMMAND ling_lane_graph_test)
   endif()
 
   if(MAYA_ENABLE_HIP)

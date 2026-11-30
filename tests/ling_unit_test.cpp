@@ -1856,6 +1856,8 @@ static void test_prof_aggregator() {
     EXPECT(p.offers(true) == 3 && p.taken(true) == 0, "lookup offers %llu taken %llu",
            (unsigned long long) p.offers(true), (unsigned long long) p.taken(true));
     EXPECT(p.draft_windows() == 3, "three drafting windows");
+    p.add_prompt_tokens(10);                            // 10 prompt tokens: the prefill group is per 1k
+    p.add_ns(ling::prof::Ph::PfMoe, 5000000ull);        // 5 ms of prefill MoE = 0.5 ms/token = 500 ms/1k
     p.add_layer_pick(0, 8, 8);
     p.add_layer_pick(1, 6, 8);
     p.add_layer_pick(2, 0, 0);   // (a dense layer of the same model: no routing picks)
@@ -1863,7 +1865,7 @@ static void test_prof_aggregator() {
     EXPECT(p.layer_hits(1) == 6 && p.layer_picks(1) == 8, "layer 1 hits");
 
     const std::string line = p.line();
-    EXPECT(line.rfind("ling prof: req=7 win=3 tok=4 tok/win=1.33", 0) == 0, "the line's head: %s", line.c_str());
+    EXPECT(line.rfind("ling prof: req=7 win=3 tok=4 pf=10 tok/win=1.33", 0) == 0, "the line's head: %s", line.c_str());
     EXPECT(line.find("win_ms=30.00 tok_ms=22.50") != std::string::npos, "window/token wall: %s", line.c_str());
     EXPECT(line.find("step=10.00,7.50") != std::string::npos, "a host phase is ms/win,ms/tok: %s", line.c_str());
     EXPECT(line.find("attn_mla(gpu)=2.00,1.50") != std::string::npos, "a GPU phase is marked: %s", line.c_str());
@@ -1872,7 +1874,11 @@ static void test_prof_aggregator() {
            line.c_str());
     EXPECT(line.find("promo/tok=0.500") != std::string::npos, "promotions per token: %s", line.c_str());
     EXPECT(line.find("hits:100,75,-") != std::string::npos, "hits per layer, a dense one as '-': %s", line.c_str());
-    EXPECT(line.find("pf_stream") == std::string::npos, "a phase that never ran is left out: %s", line.c_str());
+    EXPECT(line.find("| prefill ms/1k-pf-tok: pf_moe=500.00") != std::string::npos, "the prefill group: %s",
+           line.c_str());
+    EXPECT(line.find("pf_stream=117.7 MiB") != std::string::npos, "the expert stream's bytes: %s", line.c_str());
+    EXPECT(line.find("pf_moe=500.00,250.00") == std::string::npos, "a prefill phase is not in the decode list: %s",
+           line.c_str());
 
     // a fresh begin() clears every bucket: the next request starts from zero
     p.begin(8);

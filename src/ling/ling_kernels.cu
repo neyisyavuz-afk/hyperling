@@ -4,6 +4,7 @@
 
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
+#include <cuda.h>   // (cuStreamWaitValue32's types: the function itself comes from the driver at run time)
 #include <mma.h>   // (nvcuda::wmma: CUDA only - on AMD the tensor-core MLA kernel's body is empty and never launched)
 #endif
 #include <cmath>
@@ -3717,6 +3718,183 @@ void kda_commit_window(const float* k, const float* v, const float* g1, const fl
 
 void pack_route_win_cpu(const int* ids, const float* w, const int* who, int n_ent, RoutePackWin* dst, cudaStream_t s) {
     pack_route_win_cpu_kernel<<<1, 32, 0, s>>>(ids, w, who, n_ent, dst);
+}
+
+// ---- part M: the lane doorbell (the protocol: ling_lane_graph.hpp) ----
+
+__global__ void __launch_bounds__(32)
+    lane_publish_kernel(const int* __restrict__ ids, const float* __restrict__ w, const int* __restrict__ who, int n_ent,
+                        RoutePackWin* __restrict__ pack, laneg::Doorbell* db, uint32_t* counter) {
+    const int i = threadIdx.x;
+    volatile RoutePackWin* vp = pack;   // (host memory over PCIe: the stores are real stores, once each, in order)
+    if (i < n_ent) {
+        vp->ids[i] = ids[i];
+        vp->w[i] = w[i];
+        vp->who[i] = who[i];
+    }
+    // every thread's payload stores reach the host before the ring: the fence is each writer's own (a block fence
+    // alone would only order them inside the block)
+    __threadfence_system();
+    __syncthreads();
+    if (i == 0) {
+        uint32_t g = *counter + 1u;
+        if (g == 0u) g = 1u;   // (0 is the protocol's "never published")
+        *counter = g;
+        *(volatile uint32_t*) &db->ack = 0u;
+        *(volatile uint32_t*) &db->rows = 0u;
+        __threadfence_system();
+        *(volatile uint32_t*) &db->seq = g;
+        __threadfence_system();
+    }
+}
+
+// nanoseconds on the card (the SM clock where the global timer is missing: the bound is a backstop, not a
+// measurement).  HIP has neither the asm nor the same timer, so its bound is in cycles.
+__device__ __forceinline__ unsigned long long lane_now_ns() {
+#if defined(MAYA_USE_HIP)
+    return clock64();
+#else
+    unsigned long long t = 0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#endif
+}
+
+__global__ void __launch_bounds__(32) lane_wait_kernel(const volatile uint32_t* ack, uint32_t* err,
+                                                       unsigned long long timeout_ns) {
+    const unsigned long long t0 = timeout_ns != 0ull ? lane_now_ns() : 0ull;
+    while (*ack < laneg::kAcked) {
+        // a poll every microsecond: a mapped read is a PCIe transaction, and a tight loop would spend the link the
+        // lane's own rows travel over.  The first read finds a finished lane at once, so a short wait costs nothing.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        __nanosleep(1000);
+#endif
+        if (timeout_ns != 0ull && lane_now_ns() - t0 > timeout_ns) {
+            *(volatile uint32_t*) err = 1u;   // (mapped: the host fails the window instead of hanging on it)
+            break;
+        }
+    }
+    __threadfence_system();
+}
+
+// `src` is the lane's rows in mapped host memory, rewritten by the host between two replays of the same graph: read
+// through volatile (no __restrict__ const, so no read-only/non-coherent load and no cached line from the last
+// window), after the rows word that says they are there.
+__global__ void __launch_bounds__(256) lane_add_rows_kernel(float* __restrict__ dst, const volatile float* src,
+                                                            const uint32_t* rows, int n) {
+    if (blockIdx.x >= *(const volatile uint32_t*) rows) return;   // (the lane answered this row, or not)
+    const size_t off = (size_t) blockIdx.x * (size_t) n;
+    float* d = dst + off;
+    const volatile float* s = src + off;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) d[i] = d[i] + s[i];
+}
+
+void lane_publish(const int* ids, const float* w, const int* who, int n_ent, RoutePackWin* pack, laneg::Doorbell* db,
+                  uint32_t* counter, cudaStream_t s) {
+    lane_publish_kernel<<<1, 32, 0, s>>>(ids, w, who, n_ent, pack, db, counter);
+}
+
+void lane_wait(const uint32_t* ack, uint32_t* err, unsigned long long timeout_ns, cudaStream_t s) {
+    lane_wait_kernel<<<1, 1, 0, s>>>(ack, err, timeout_ns);
+}
+
+void lane_add_rows(float* dst, const float* src, const uint32_t* rows, int n, int max_rows, cudaStream_t s) {
+    if (max_rows <= 0 || n <= 0) return;
+    lane_add_rows_kernel<<<max_rows, 256, 0, s>>>(dst, src, rows, n);
+}
+
+#if !defined(MAYA_USE_HIP)
+namespace {
+// cuStreamWaitValue32 from the driver (no link to libcuda): nullptr where the driver or the runtime has none
+using CuWait32 = CUresult (*)(CUstream, CUdeviceptr, cuuint32_t, unsigned int);
+CuWait32 cu_wait32() {
+    static const CuWait32 f = []() -> CuWait32 {
+#if CUDART_VERSION >= 12050
+        void* fp = nullptr;
+        cudaDriverEntryPointQueryResult q{};
+        if (cudaGetDriverEntryPointByVersion("cuStreamWaitValue32", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
+            q != cudaDriverEntryPointSuccess)
+            fp = nullptr;
+        return (CuWait32) fp;
+#else
+        return nullptr;
+#endif
+    }();
+    return f;
+}
+}  // namespace
+#endif
+
+#if !defined(MAYA_USE_HIP)
+namespace {
+using CuDeviceGetAttribute = CUresult (*)(int*, CUdevice_attribute, CUdevice);
+CuDeviceGetAttribute cu_dev_attr() {
+    static const CuDeviceGetAttribute f = []() -> CuDeviceGetAttribute {
+#if CUDART_VERSION >= 12050
+        void* fp = nullptr;
+        cudaDriverEntryPointQueryResult q{};
+        if (cudaGetDriverEntryPointByVersion("cuDeviceGetAttribute", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
+            q != cudaDriverEntryPointSuccess)
+            fp = nullptr;
+        return (CuDeviceGetAttribute) fp;
+#else
+        return nullptr;
+#endif
+    }();
+    return f;
+}
+}  // namespace
+#endif
+
+bool lane_stream_wait_attr(int dev) {
+#if defined(MAYA_USE_HIP)
+    (void) dev;
+    return false;
+#else
+    const CuDeviceGetAttribute f = cu_dev_attr();
+    if (f == nullptr) return false;
+    int nor = 0, nor1 = 0;
+    const bool a = f(&nor, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_WAIT_VALUE_NOR, (CUdevice) dev) == CUDA_SUCCESS;
+    const bool b = f(&nor1, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_WAIT_VALUE_NOR_V1, (CUdevice) dev) == CUDA_SUCCESS;
+    return (a && nor != 0) || (b && nor1 != 0);
+#endif
+}
+
+bool lane_stream_wait(const uint32_t* ack_dev, cudaStream_t s) {
+#if defined(MAYA_USE_HIP)
+    (void) ack_dev;
+    (void) s;
+    return false;
+#else
+    const CuWait32 f = cu_wait32();
+    if (f == nullptr) return false;
+    // GEQ is the driver's cyclic compare: (int32_t)(*addr - value) >= 0, which `ack >= 1` survives on a 0/1 word
+    return f((CUstream) s, (CUdeviceptr) ack_dev, (cuuint32_t) laneg::kAcked, CU_STREAM_WAIT_VALUE_GEQ) == CUDA_SUCCESS;
+#endif
+}
+
+bool lane_stream_wait_ok(uint32_t* ack_dev, cudaStream_t stream) {
+#if defined(MAYA_USE_HIP)
+    (void) ack_dev;
+    (void) stream;
+    return false;
+#else
+    if (ack_dev == nullptr || stream == nullptr || cu_wait32() == nullptr) return false;
+    cudaGraph_t g = nullptr;
+    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        (void) cudaGetLastError();   // (not a capture: the driver refuses it, the spin kernel is the wait)
+        return false;
+    }
+    const bool issued = lane_stream_wait(ack_dev, stream);
+    const cudaError_t e = cudaStreamEndCapture(stream, &g);
+    size_t nodes = 0;
+    if (g != nullptr) {
+        if (cudaGraphGetNodes(g, nullptr, &nodes) != cudaSuccess) nodes = 0;
+        cudaGraphDestroy(g);
+    }
+    if (e != cudaSuccess) (void) cudaGetLastError();
+    return issued && e == cudaSuccess && nodes > 0;   // (no node: the driver dropped the wait - never use it)
+#endif
 }
 
 void top1_prob_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, float* out_pair, cudaStream_t s) {

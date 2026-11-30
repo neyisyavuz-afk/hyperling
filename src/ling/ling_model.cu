@@ -56,6 +56,93 @@ namespace iq = maya::ds4::gguf::iq;
 namespace hy = hy4::k;
 namespace glmb = maya::kernels::glmb;
 
+// --lane-graph: the window's graph is launched by its own thread.  A cudaGraphLaunch can block until the card's work
+// completes (measured; Strata's HostGraphLaunch carries the same note), and this graph's work waits for the host's
+// doorbells - launching where they are served would then deadlock (a deadlock seen in practice).  So one persistent thread a card: the
+// decode thread posts (graph, stream), starts serving, and asks `done()` - never the launch's completion.
+struct LaneLauncher {
+    LaneLauncher(int dev, cudaStream_t s) : dev_(dev), stream_(s) {
+        cudaSetDevice(dev_);
+        CK(cudaEventCreateWithFlags(&ev_, cudaEventDisableTiming));
+        th_ = std::thread([this] { loop(); });
+    }
+    ~LaneLauncher() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            quit_ = true;
+        }
+        cv_.notify_all();
+        if (th_.joinable()) th_.join();
+        if (ev_ != nullptr) cudaEventDestroy(ev_);
+    }
+    LaneLauncher(const LaneLauncher&) = delete;
+    LaneLauncher& operator=(const LaneLauncher&) = delete;
+
+    /// One window's graph: the call is handed to the launch thread and returns at once.
+    void post(cudaGraphExec_t g) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            graph_ = g;
+            job_ = true;
+            error_ = cudaSuccess;
+            // (under the lock, before the worker can see job_: a store after notify could land behind its clear)
+            pending_.store(true, std::memory_order_release);
+        }
+        cv_.notify_one();
+    }
+    /// False while the launch call has not returned, and while the window still runs.
+    bool pending() const { return pending_.load(std::memory_order_acquire); }
+    /// The window's graph completed (its last node is done); the launch's error is `error()`.
+    bool done() {
+        if (pending()) return false;
+        const cudaError_t q = cudaEventQuery(ev_);
+        if (q == cudaErrorNotReady) {
+            (void) cudaGetLastError();   // (not ready is not an error)
+            return false;
+        }
+        if (q != cudaSuccess) {
+            (void) cudaGetLastError();
+            error_ = q;
+        }
+        return true;
+    }
+    /// The launch's error (cudaSuccess while the call is still to return, so a caller may ask before `done`).
+    cudaError_t error() const { return pending() ? cudaSuccess : error_; }
+    /// The launch thread is idle again (bounded by the caller).
+    bool idle() const { return !pending(); }
+
+private:
+    void loop() {
+        cudaSetDevice(dev_);   // (a thread's own current device; the primary context is shared)
+        for (;;) {
+            cudaGraphExec_t g = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return job_ || quit_; });
+                if (quit_) return;
+                g = graph_;
+                job_ = false;
+            }
+            const cudaError_t e = cudaGraphLaunch(g, stream_);
+            error_ = e;
+            if (e == cudaSuccess) error_ = cudaEventRecord(ev_, stream_);
+            else (void) cudaGetLastError();
+            pending_.store(false, std::memory_order_release);
+        }
+    }
+
+    int dev_ = 0;
+    cudaStream_t stream_ = nullptr;
+    cudaEvent_t ev_ = nullptr;
+    std::thread th_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    bool job_ = false, quit_ = false;
+    cudaGraphExec_t graph_ = nullptr;
+    cudaError_t error_ = cudaSuccess;
+    std::atomic<bool> pending_{false};
+};
+
 static inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
 // A GGUF whole or in llama.cpp's shards (NAME-00001-of-0000N.gguf ...): the tensors of every shard in one list, each
@@ -1613,6 +1700,16 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         set_dev(gp.dev);
         CK(cudaStreamSynchronize(gp.s));
     }
+
+    // ---- part H: latched switches (LING_PROF / LING_TRACE), events and the trace header ----
+    // Off by default and latched here: a run without the switches creates no event, opens no file and takes no other
+    // path through the code, so its output is bit-identical to the run before this part existed.
+    prof_on_ = prof::enabled();
+    if (prof_on_) prof::g().set_layer_count(c_.n_layers);
+    prof_gpu_setup();
+    prof_trace_open();
+    fx_setup();
+
     const std::vector<std::string> gf_paths = gf.paths();
     std::vector<sys::FingerprintTensor> fp_tensors;   // (the restore points' file fingerprint reads the tensor table)
     fp_tensors.reserve(gf.tensors().size());
@@ -1729,6 +1826,10 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     if (o_.lookahead == 1) lookahead_on_ = true;
     else if (o_.lookahead == 0) lookahead_on_ = false;
 
+    // --lane-graph: the doorbell slots and the launch thread (after the offload mode is settled: it decides which
+    // layers have a CPU lane at all)
+    lg_init();
+
     if (!o_.mmproj_path.empty()) {
         vision_ = std::make_unique<VisionTower>();
         std::string verr;
@@ -1805,6 +1906,10 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 
 Model::~Model() {
     wait_warmup();
+    lg_launch_.reset();   // (--lane-graph: the launch thread has to be gone before any stream is torn down)
+    if (prof_on_) prof_gpu_free();
+    fx_free();
+    prof::gtr().close();
     if (!o_.profile_out.empty()) {
         std::string perr;
         try {
@@ -2108,6 +2213,236 @@ void Model::check_route_and_fault(const char* stage) {
             throw RouteError(std::string("router produced NaN/Inf or out-of-range expert id during ") + stage);
         }
     }
+    // part H: every stream is idle here, so the window's event pairs (and the GPU-fetch layers' staged routing) can
+    // be read without a sync of their own.
+    if (prof_on_) prof_gpu_readout();
+    for (auto& gp : gpus_) fx_collect(gp);
+}
+
+// ------------------------------ part H: phase profiler and routing trace ------------------------------
+
+void Model::prof_gpu_setup() {
+    if (!prof_on_) return;
+    for (auto& gp : gpus_) {
+        set_dev(gp.dev);
+        gp.prof_ev.assign((size_t) prof_slots() * 5, nullptr);
+        for (auto& e : gp.prof_ev) CK(cudaEventCreate(&e));
+        gp.prof_live.assign((size_t) prof_slots(), 0);
+    }
+}
+
+void Model::prof_gpu_free() {
+    for (auto& gp : gpus_) {
+        if (gp.prof_ev.empty()) continue;
+        set_dev(gp.dev);
+        for (auto* e : gp.prof_ev)
+            if (e != nullptr) cudaEventDestroy(e);
+        gp.prof_ev.clear();
+        gp.prof_live.clear();
+    }
+}
+
+// Reads the window's event pairs.  Called from check_route_and_fault, i.e. right after a step or a window has
+// synchronised its streams: the events have run, so this adds no sync of its own.  A pair whose second event has not
+// run yet (a split across GPUs) keeps its live bit and is picked up by the next readout.
+void Model::prof_gpu_readout() {
+    if (!prof_on_) return;
+    for (auto& gp : gpus_) {
+        if (gp.prof_ev.empty()) continue;
+        set_dev(gp.dev);
+        for (int sl = 0; sl < prof_slots(); ++sl) {
+            uint8_t& live = gp.prof_live[(size_t) sl];
+            if (live == 0) continue;
+            const size_t base = (size_t) sl * 5;
+            if ((live & 1u) != 0 && cudaEventQuery(gp.prof_ev[base + 1]) == cudaSuccess) {
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, gp.prof_ev[base + 0], gp.prof_ev[base + 1]) == cudaSuccess) {
+                    const bool kda = sl < c_.n_layers && c_.kda[sl];
+                    prof::g().add_gpu_ms(kda ? prof::Ph::AttnKda : prof::Ph::AttnMla, (double) ms);
+                }
+                live &= (uint8_t) ~1u;
+            }
+            if ((live & 2u) != 0 && cudaEventQuery(gp.prof_ev[base + 2]) == cudaSuccess) {
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, gp.prof_ev[base + 1], gp.prof_ev[base + 2]) == cudaSuccess)
+                    prof::g().add_gpu_ms(prof::Ph::Moe, (double) ms);
+                live &= (uint8_t) ~2u;
+            }
+            if ((live & 4u) != 0 && cudaEventQuery(gp.prof_ev[base + 4]) == cudaSuccess) {
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, gp.prof_ev[base + 3], gp.prof_ev[base + 4]) == cudaSuccess)
+                    prof::g().add_gpu_ms(prof::Ph::LaneIdle, (double) ms);
+                live &= (uint8_t) ~4u;
+            }
+            if ((live & 8u) != 0 && cudaEventQuery(gp.prof_ev[base + 1]) == cudaSuccess) {
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, gp.prof_ev[base + 0], gp.prof_ev[base + 1]) == cudaSuccess)
+                    prof::g().add_gpu_ms(prof::Ph::WinGpu, (double) ms);
+                live &= (uint8_t) ~8u;
+            }
+        }
+    }
+}
+
+void Model::prof_trace_open() {
+    const char* path = prof::trace_path();
+    if (path == nullptr || *path == '\0') return;
+    const int M = moe_rec_layers();
+    if (M <= 0 || c_.n_used <= 0) return;
+    std::vector<int32_t> slots((size_t) M, -1);
+    std::vector<uint32_t> blobs((size_t) M, 0);
+    for (int il = c_.n_dense_lead; il < c_.n_layers; ++il) {
+        const Layer& l = layers_[(size_t) il];
+        const int k = il - c_.n_dense_lead;
+        slots[(size_t) k] = l.n_res;
+        blobs[(size_t) k] = (uint32_t) l.blob;
+    }
+    if (mtp_loaded_) {
+        slots[(size_t) (M - 1)] = mtp_.layer.n_res;
+        blobs[(size_t) (M - 1)] = (uint32_t) mtp_.layer.blob;
+    }
+    std::string err;
+    if (!prof::gtr().open(path, prof::trace_max_bytes(), (uint32_t) M, (uint32_t) c_.n_dense_lead,
+                          (uint32_t) c_.n_expert, (uint32_t) c_.n_used, slots, blobs, &err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return;
+    }
+    std::fprintf(stderr, "ling trace: %s (%d layers x %d experts, %zu B/record, cap %.0f MiB)\n", path, M, c_.n_used,
+                 prof::gtr().record_bytes(), (double) prof::trace_max_bytes() / 1048576.0);
+    if (gpus_.size() > 1)
+        std::fprintf(stderr, "ling trace: prefill positions are not recorded on a multi-GPU split (decode is)\n");
+    tr_ids_.assign((size_t) kMaxWin * (size_t) M * (size_t) c_.n_used, 0xffffu);
+    tr_mask_.assign((size_t) kMaxWin * (size_t) M, 0);
+}
+
+void Model::tr_stage_row(int row, int il, const int* ids, int n, const std::vector<int>& h_slot) {
+    if (!tr_open_ || ids == nullptr || row < 0 || row >= tr_w_) return;
+    const int k = il - c_.n_dense_lead;
+    const int M = moe_rec_layers();
+    if (k < 0 || k >= M) return;
+    const size_t NU = (size_t) c_.n_used;
+    uint16_t* dst = tr_ids_.data() + ((size_t) row * (size_t) M + (size_t) k) * NU;
+    uint16_t mask = 0;
+    for (int j = 0; j < (int) NU; ++j) {
+        const int e = j < n ? ids[j] : -1;
+        dst[(size_t) j] = (uint16_t) (e >= 0 && e < 0xfffe ? e : 0xffff);
+        if (e >= 0 && (size_t) e < h_slot.size() && h_slot[(size_t) e] >= 0) mask |= (uint16_t) (1u << j);
+    }
+    tr_mask_[(size_t) row * (size_t) M + (size_t) k] = mask;
+}
+
+void Model::tr_flush_window(int n_accept) {
+    if (!tr_open_ || !prof::gtr().on() || tr_w_ <= 0) return;
+    const size_t M = (size_t) moe_rec_layers();
+    const size_t NU = (size_t) c_.n_used;
+    for (int t = 0; t < tr_w_; ++t) {
+        const uint8_t phase = t == 0 ? prof::kTrDecode : prof::kTrDraft;
+        const uint8_t acc = t < n_accept ? prof::kAccYes : prof::kAccNo;
+        prof::gtr().row((uint32_t) (tr_pos0_ + t), tr_win_, phase, acc,
+                        tr_ids_.data() + (size_t) t * M * NU, tr_mask_.data() + (size_t) t * M);
+    }
+    ++tr_win_;
+    tr_open_ = false;
+}
+
+// part H on the GPU-fetch layers: the card owns their VRAM table (fetch_resolve_fast admits misses on the device and
+// l.h_slot is not kept), so the host table would mark their picks as misses.  With LING_PROF or LING_TRACE on, the
+// window's ids and the slot table as the resolve finds them are copied (async, same stream) into a pinned region and
+// turned into trace rows / hit counts once the streams are idle - no sync of its own, nothing at all when both are off.
+void Model::fx_setup() {
+    if (!prof_on_ && !prof::gtr().on()) return;
+    for (auto& gp : gpus_) {
+        set_dev(gp.dev);
+        void* p = nullptr;
+        CK(cudaHostAlloc(&p, (size_t) prof_slots() * fx_region() * sizeof(int), cudaHostAllocDefault));
+        gp.fx_h = (int*) p;
+        gp.fx_pend.clear();
+    }
+}
+
+void Model::fx_free() {
+    for (auto& gp : gpus_) {
+        if (gp.fx_h == nullptr) continue;
+        set_dev(gp.dev);
+        cudaFreeHost(gp.fx_h);
+        gp.fx_h = nullptr;
+        gp.fx_pend.clear();
+    }
+}
+
+void Model::fx_stage(Gpu& gp, const Layer& l, int il, int W) {
+    if (gp.fx_h == nullptr || prof_suspend_ || il < 0 || il >= prof_slots() - 1 || W < 1 || W > kMaxWin) return;
+    if (!prof_on_ && !tr_open_) return;   // (a trace-only run outside a staged window: nothing to record)
+    // (one region a layer: a second pass before the collect - the MTP block's catch-up steps - would overwrite the
+    //  first one's bytes under its entry, so it is left out of the counts instead)
+    for (const auto& pw : gp.fx_pend)
+        if (pw.first == il) return;
+    const int NU = c_.n_used, NE = c_.n_expert;
+    int* reg = gp.fx_h + (size_t) il * fx_region();
+    int* reg_slot = reg + (size_t) kMaxWin * (size_t) NU;
+    CK(cudaMemcpyAsync(reg, gp.d_ids, (size_t) W * NU * sizeof(int), cudaMemcpyDeviceToHost, gp.s));
+    if (l.n_res > 0)
+        CK(cudaMemcpyAsync(reg_slot, l.fl.slot, (size_t) NE * sizeof(int), cudaMemcpyDeviceToHost, gp.s));
+    else
+        std::fill(reg_slot, reg_slot + NE, -1);
+    gp.fx_pend.emplace_back(il, W);
+}
+
+void Model::fx_collect(Gpu& gp) {
+    if (gp.fx_h == nullptr || gp.fx_pend.empty()) return;
+    const int NU = c_.n_used, NE = c_.n_expert;
+    std::vector<int> slot((size_t) NE);
+    for (const auto& pw : gp.fx_pend) {
+        const int il = pw.first, W = pw.second;
+        const int* reg = gp.fx_h + (size_t) il * fx_region();
+        const int* reg_slot = reg + (size_t) kMaxWin * (size_t) NU;
+        slot.assign(reg_slot, reg_slot + NE);
+        if (tr_open_)
+            for (int t = 0; t < W && t < tr_w_; ++t) tr_stage_row(t, il, reg + (size_t) t * NU, NU, slot);
+        if (prof_on_) {
+            int hits = 0;
+            for (int i = 0; i < W * NU; ++i) {
+                const int e = reg[i];
+                if (e >= 0 && e < NE && slot[(size_t) e] >= 0) ++hits;
+            }
+            prof::g().add_layer_pick(il, hits, W * NU);
+        }
+    }
+    gp.fx_pend.clear();
+}
+
+void Model::pf_tr_stage(int il, int B, const int* ids, const std::vector<int>& h_slot, int res) {
+    if (!pf_tr_open_ || gpus_.size() > 1 || ids == nullptr) return;   // (multi-GPU: the block is filled from stage threads)
+    const int k = il - c_.n_dense_lead;
+    const int M = moe_rec_layers();
+    if (k < 0 || k >= M) return;
+    const size_t NU = (size_t) c_.n_used;
+    for (int t = 0; t < B; ++t) {
+        uint16_t* dst = pf_tr_ids_.data() + ((size_t) t * (size_t) M + (size_t) k) * NU;
+        uint16_t mask = 0;
+        for (int j = 0; j < (int) NU; ++j) {
+            const int e = ids[(size_t) t * NU + (size_t) j];
+            dst[(size_t) j] = (uint16_t) (e >= 0 && e < 0xfffe ? e : 0xffff);
+            const bool in_vram = res >= 0 ? res > 0 : ((size_t) e < h_slot.size() && h_slot[(size_t) e] >= 0);
+            if (e >= 0 && in_vram) mask |= (uint16_t) (1u << j);
+        }
+        pf_tr_mask_[(size_t) t * (size_t) M + (size_t) k] = mask;
+    }
+}
+
+void Model::pf_tr_flush(int B) {
+    if (!pf_tr_open_ || !prof::gtr().on()) {
+        pf_tr_open_ = false;
+        return;
+    }
+    const size_t M = (size_t) moe_rec_layers();
+    const size_t NU = (size_t) c_.n_used;
+    for (int t = 0; t < B; ++t) {
+        prof::gtr().row((uint32_t) pf_tr_pos_[(size_t) t], tr_win_, prof::kTrPrefill, prof::kAccNa,
+                        pf_tr_ids_.data() + (size_t) t * M * NU, pf_tr_mask_.data() + (size_t) t * M);
+    }
+    ++tr_win_;
+    pf_tr_open_ = false;
 }
 
 bool Model::read_expert_blob(const Layer& l, int e, uint8_t* dst) const {
@@ -2301,8 +2636,11 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
         auto rd = [&, ssd_p](int idx) {
             if (!read_expert_blob(l, uniq[(size_t) idx], ssd_p + (size_t) idx * l.blob)) io_ok.store(false);
         };
-        if (lane_ && uniq.size() >= 2) lane_->parallel_for((int) uniq.size(), rd);
-        else for (int i = 0; i < (int) uniq.size(); ++i) rd(i);
+        {
+            LING_PROF_SCOPE(Ssd);   // (part H: the misses that had to come off the SSD)
+            if (lane_ && uniq.size() >= 2) lane_->parallel_for((int) uniq.size(), rd);
+            else for (int i = 0; i < (int) uniq.size(); ++i) rd(i);
+        }
         if (!io_ok.load()) throw std::runtime_error("SSD expert read failed");
 
         std::vector<hy4::CpuEntry> remapped;
@@ -2546,15 +2884,452 @@ void Model::ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* 
     }
 }
 
+// ------------------------------ --lane-graph (part M) ------------------------------
+//
+// One window's whole layer run is a single graph; a layer whose experts partly live in RAM hangs its CPU lane
+// behind a doorbell (ling_lane_graph.hpp's protocol) instead of stopping the card for a D2H copy, a host compute and
+// an H2D copy.  The decode thread, which launched the graph, is the lane: it polls the doorbells of the layers the
+// card has reached, computes those layers' rows into mapped memory and acks; the card's stream waits for the ack.
+//
+// What stays outside the graph - and why:
+//  * a promotion's copies and the completion of the previous one (`promo_pending`): they move VRAM slots that the
+//    captured graph's addresses cannot follow, and they are between windows anyway (a window's layer only touches its
+//    own layer's tables, so a copy that lands by the window's end is the same residency the plain path has at that
+//    layer of the next token);
+//  * the staging of the next token (`k::set_step`) and the head/sampling, as before.
+
+bool Model::lane_layer(const Layer& l) const {
+    // (the same test ffn_moe_decode / ffn_moe_decode_win make: --lane-graph must not see a different set of lanes)
+    // (lane_ok: a mixed gate/up layer only with --lane-mixed, part N)
+    return (l.n_res < c_.n_expert) && lane_ok(l) && (active_offload_ == OffloadMode::kCpu ||
+                                                     active_offload_ == OffloadMode::kMix || !l.host_pinned);
+}
+
+int Model::k_gpu_for(const Layer& l) const {
+    return laneg::k_gpu_rule(o_.repeatable, l.host_pinned, l.sparse, active_offload_ == OffloadMode::kMix, busy_pc_shift_,
+                             o_.mix_k_gpu);
+}
+
+void Model::lg_init() {
+    lg_on_ = false;
+    if (!o_.lane_graph) return;
+    auto off = [&](const char* why) {
+        std::fprintf(stderr, "ling lane-graph: off (%s) - the plain lane path, as without --lane-graph\n", why);
+    };
+    if (!o_.use_graph) return off("--no-graph/--repeatable: there is no graph to put the doorbells in");
+    if (gpus_.size() != 1) return off("a layer split's transfer between the stages must be enqueued behind the "
+                                       "previous stage's launch, which the launch thread owns - the single-card path "
+                                       "only");
+    if (o_.lane_parity) return off("--lane-parity/--repeatable sums the lane's rows in order on the card (its own "
+                                   "path, not this one)");
+    if (o_.host_sparse) return off("--host-sparse moves host slots while the lane reads them; its wait would be a "
+                                   "host sync inside the window");
+    if (active_offload_ == OffloadMode::kGpu) return off("--offload gpu: no layer takes the CPU lane");
+    if (c_.n_embd % 4 != 0) return off("n_embd is not a multiple of 4 (the mapped regions' alignment)");
+    // (the decode's graph is off in these two, so the doorbells would never be recorded - said here, not silently)
+    if (any_host_unpinned_) return off("a layer's experts sit in pageable (unpinned) host memory: the decode takes no "
+                                       "graph there");
+    if (!o_.seam_dir.empty()) return off("LING_SEAM_DIR dumps every layer from the host: the decode takes no graph");
+    Gpu& gp = gpus_[0];
+    set_dev(gp.dev);
+    // the layers that take the lane, one doorbell each
+    int n_slots = 0;
+    for (int il = gp.l0; il < gp.l1; ++il) n_slots += lane_layer(layers_[(size_t) il]) ? 1 : 0;
+    if (n_slots == 0) return off("no layer of this configuration has a CPU lane");
+    const int W = kMaxWin;
+    const size_t E = (size_t) c_.n_embd;
+    const size_t x_bytes = align256((size_t) W * E * sizeof(float));
+    const size_t db_bytes = align256(sizeof(laneg::Doorbell));
+    const size_t pk_bytes = align256(sizeof(k::RoutePackWin));
+    gp.lg_slots.assign((size_t) (gp.l1 - gp.l0), Gpu::LaneSlot{});
+    gp.lg_hs.assign((size_t) (gp.l1 - gp.l0), laneg::Slot{});
+    for (int il = gp.l0; il < gp.l1; ++il) {
+        Gpu::LaneSlot& sl = gp.lg_slots[(size_t) (il - gp.l0)];
+        gp.lg_hs[(size_t) (il - gp.l0)] = laneg::Slot{};
+        if (!lane_layer(layers_[(size_t) il])) continue;
+        void* h = nullptr;
+        CK(cudaHostAlloc(&h, db_bytes + pk_bytes + 2 * x_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+        gp.host_allocs.push_back(h);
+        void* m = nullptr;
+        CK(cudaHostGetDevicePointer(&m, h, 0));
+        uint8_t* hb = (uint8_t*) h;
+        uint8_t* mb = (uint8_t*) m;
+        size_t off = 0;
+        sl.h_db = (laneg::Doorbell*) (hb + off);
+        sl.m_db = (laneg::Doorbell*) (mb + off);
+        off += db_bytes;
+        sl.h_pack = (k::RoutePackWin*) (hb + off);
+        sl.m_pack = (k::RoutePackWin*) (mb + off);
+        off += pk_bytes;
+        sl.h_x = (float*) (hb + off);
+        sl.m_x = (float*) (mb + off);
+        off += x_bytes;
+        sl.h_out = (float*) (hb + off);
+        sl.m_out = (float*) (mb + off);
+        std::memset(hb, 0, db_bytes + pk_bytes + 2 * x_bytes);
+        sl.d_ctr = (uint32_t*) dev_alloc(gp, sizeof(uint32_t));
+        CK(cudaMemsetAsync(sl.d_ctr, 0, sizeof(uint32_t), gp.s));
+        gp.lg_hs[(size_t) (il - gp.l0)] = laneg::Slot{sl.h_db};
+    }
+    CK(cudaStreamSynchronize(gp.s));
+    // the card's bounded wait's word (mapped) - one a window
+    {
+        void* h = nullptr;
+        CK(cudaHostAlloc(&h, 256, cudaHostAllocMapped | cudaHostAllocPortable));
+        gp.host_allocs.push_back(h);
+        std::memset(h, 0, 256);
+        void* m = nullptr;
+        CK(cudaHostGetDevicePointer(&m, h, 0));
+        gp.h_lg_err = (uint32_t*) h;
+        gp.m_lg_err = (uint32_t*) m;
+    }
+    CK(cudaEventCreateWithFlags(&gp.ev_lg_join, cudaEventDisableTiming));
+    // how the card waits: cuStreamWaitValue32 where a captured one really lands in the graph (asked at init with a
+    // throwaway capture: CUDA has no public node type for a stream memory operation), else the one-thread spin kernel
+    const char* wenv = std::getenv("LING_LANE_WAIT");
+    const std::string wmode = wenv != nullptr ? wenv : "auto";
+    bool stream_ok = false;
+    if (wmode != "spin") {
+        const bool attr_ok = k::lane_stream_wait_attr(gp.dev);
+        cudaStream_t probe = nullptr;
+        if (cudaStreamCreateWithFlags(&probe, cudaStreamNonBlocking) == cudaSuccess) {
+            stream_ok = attr_ok && k::lane_stream_wait_ok(gp.m_lg_err, probe);
+            cudaStreamDestroy(probe);
+        }
+        if (attr_ok && !stream_ok)
+            std::fprintf(stderr, "ling lane-graph: the driver does not capture cuStreamWaitValue32 into a graph - "
+                                 "the one-thread spin kernel is the wait\n");
+    }
+    lg_wait_stream_ = stream_ok;
+    const char* menv = std::getenv("LING_LANE_WAIT_MS");
+    lg_host_ms_ = menv != nullptr ? (unsigned long long) std::max(1, std::atoi(menv)) : 20000ull;
+    const char* senv = std::getenv("LING_LANE_SPIN_MS");
+    lg_wait_ns_ = (senv != nullptr ? (unsigned long long) std::max(0, std::atoi(senv)) : 60000ull) * 1000000ull;
+    lg_store_.assign((size_t) c_.n_layers, LgStore{});
+    lg_launch_ = std::make_unique<LaneLauncher>(gp.dev, gp.s);
+    lg_on_ = true;
+    std::fprintf(stderr, "ling lane-graph: one graph a window (%d doorbells, lane = the decode thread, wait = %s, "
+                         "bounds %llu ms host / %llu ms card)\n",
+                 n_slots, lg_wait_stream_ ? "captured cuStreamWaitValue32" : "one-thread spin kernel",
+                 (unsigned long long) lg_host_ms_, (unsigned long long) (lg_wait_ns_ / 1000000ull));
+}
+
+// The lane's half of one doorbell: the entries `who` sends here, computed into the slot's mapped rows.  The very
+// loop ffn_moe_decode's plain path runs, on the same bytes - only its caller is the poll loop instead of the layer.
+uint32_t Model::lg_serve_slot(Gpu& gp, int il, uint32_t seq) {
+    (void) seq;
+    Layer& l = layers_[(size_t) il];
+    Gpu::LaneSlot& sl = gp.lg_slots[(size_t) (il - gp.l0)];
+    const int W = lg_rows_;
+    const int NU = c_.n_used;
+    const k::RoutePackWin& rp = *sl.h_pack;
+    std::vector<hy4::CpuEntry> entries;
+    entries.reserve((size_t) (W * NU));
+    for (int t = 0; t < W; ++t) {
+        for (int j2 = 0; j2 < NU; ++j2) {
+            const int idx = t * NU + j2;
+            const int eid = rp.ids[idx];
+            if (eid >= 0 && eid < c_.n_expert && !l.profile_counts.empty()) ++l.profile_counts[(size_t) eid];
+            if (rp.who[idx] == 1) entries.push_back({t, eid, rp.w[idx]});
+        }
+    }
+    // part H: the trace's rows and the layer's VRAM hit rate, as the plain path stages them (the host table: a lane
+    // layer's slots are the host's)
+    for (int t = 0; t < W; ++t) tr_stage_row(t, il, rp.ids + (size_t) t * NU, NU, l.h_slot);
+    if (prof_on_) {
+        int hits = 0;
+        for (int i = 0; i < W * NU; ++i) {
+            const int e = rp.ids[i];
+            if (e >= 0 && (size_t) e < l.h_slot.size() && l.h_slot[(size_t) e] >= 0) ++hits;
+        }
+        prof::g().add_layer_pick(il, hits, W * NU);
+    }
+    if (!entries.empty()) cpu_lane_picks_ += (unsigned long long) entries.size();
+    {
+        LING_PROF_SCOPE(LaneCpu);
+        run_cpu_entries(l, entries, sl.h_x, W, sl.h_out);   // (zeroes every row: the card adds them all or none)
+    }
+    LgStore& st = lg_store_[(size_t) il];
+    st.valid = true;
+    st.rows = W;
+    st.ids.assign(rp.ids, rp.ids + W * NU);
+    st.entries = entries;
+    ++lg_served_;
+    return entries.empty() ? 0u : (uint32_t) W;
+}
+
+// The card's half of one doorbell: the wait for the lane's ack, then the add of its rows (both inside the graph).
+void Model::lg_wait_add(Gpu& gp, Gpu::LaneSlot& sl, int rows, cudaStream_t s) {
+    if (lg_wait_stream_) {
+        if (!k::lane_stream_wait(&sl.m_db->ack, s))
+            throw std::runtime_error("lane-graph: the driver refused a captured cuStreamWaitValue32 "
+                                     "(LING_LANE_WAIT=spin makes the wait a kernel)");
+    } else {
+        k::lane_wait(&sl.m_db->ack, gp.m_lg_err, lg_wait_ns_, s);
+    }
+    k::lane_add_rows(gp.moe, sl.m_out, &sl.m_db->rows, c_.n_embd, rows, s);
+}
+
+// A window's doorbells, until its graph is done.  The lane serves here, on the thread that posted the launch: a
+// window that cannot be served is released and failed (the plain path takes over) instead of hanging the card.
+void Model::lg_serve_window() {
+    Gpu& gp = gpus_[0];
+    set_dev(gp.dev);
+    laneg::Deadline dl(lg_host_ms_);
+    unsigned spin = 0;
+    try {
+        for (;;) {
+            const int n = laneg::serve_pending(gp.lg_hs, [&](size_t i, uint32_t g) -> uint32_t {
+                return lg_serve_slot(gp, gp.l0 + (int) i, g);
+            });
+            if (n < 0)
+                throw std::runtime_error("a doorbell answered a generation its layer had already left (the publish "
+                                         "and the ack are out of step)");
+            // (the error first: a launch that failed leaves the previous window's event, which queries as complete)
+            if (lg_launch_->error() != cudaSuccess)
+                throw std::runtime_error(std::string("the window's graph failed to launch: ") +
+                                         cudaGetErrorString(lg_launch_->error()));
+            if (lg_launch_->done()) break;
+            if (dl.expired())
+                throw std::runtime_error("the window's doorbells were not served within " + std::to_string(lg_host_ms_) +
+                                         " ms (LING_LANE_WAIT_MS)");
+            laneg::pause_spin(&spin);
+        }
+    } catch (const std::exception& e) {
+        lg_abort(std::string("the lane failed in the window: ") + e.what());
+    }
+    ++lg_windows_;
+    if (*gp.h_lg_err != 0u) {   // (the card's own bound: a lane that was too slow to answer at all)
+        *gp.h_lg_err = 0u;
+        lg_abort("a doorbell's wait on the card ran out (" + std::to_string(lg_wait_ns_ / 1000000ull) +
+                 " ms, LING_LANE_SPIN_MS) - the window is failed");
+    }
+}
+
+// Marks the path dead and serves the window's graph to its end with empty answers: a graph given up on still runs
+// its remaining layers, and each re-arms its doorbell (ack = 0) and waits again - a one-shot release would let one
+// wait pass and hang the next (for good with a captured cuStreamWaitValue32).  laneg::drain_release answers every
+// generation that rings with rows = 0 until the launch is done and the stream idle (bounded: 5 s, then the card is
+// reported as possibly still blocked); the caller's exception ends the request.  From here on decode_segment takes
+// the plain lane path, so a broken window never repeats.
+void Model::lg_abort(const std::string& why) {
+    lg_dead_ = true;
+    ++lg_timeouts_;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (auto& gp : gpus_) {
+        if (gp.s == nullptr) continue;
+        set_dev(gp.dev);
+        auto done = [&]() -> bool {
+            if (lg_launch_ != nullptr && !lg_launch_->idle()) return false;   // (the launch call has not returned)
+            const cudaError_t q = cudaStreamQuery(gp.s);
+            if (q != cudaErrorNotReady) return true;
+            (void) cudaGetLastError();   // (not ready is not an error)
+            return false;
+        };
+        if (!laneg::drain_release(gp.lg_hs, done, laneg::Deadline(5000)))
+            std::fprintf(stderr, "ling lane-graph: the failed window's graph did not finish within 5 s of the abort - "
+                                 "the card may still wait on one of its doorbells\n");
+    }
+    std::fprintf(stderr, "ling lane-graph: %s - the plain lane path from here\n", why.c_str());
+    throw std::runtime_error(why);
+}
+
+// The completion of a layer's pending promotion (ffn_moe_decode's block, moved to the window's start).  It waits
+// for the copy: lg_issue_promos issued it microseconds ago at the previous window's end, so a query would nearly
+// always find it in flight and switch the expert in one window later than the plain path does (whose copy has a
+// whole token to land before the layer asks again).  The wait is one blob's H2D at most per layer.
+void Model::lg_complete_promo(Gpu& gp, Layer& l) {
+    if (l.promo_pending_e < 0) return;
+    CK(cudaEventSynchronize(l.ev_promo));
+    const int pe = l.promo_pending_e, psl = l.promo_pending_sl;
+    l.h_slot[(size_t) pe] = psl;
+    l.h_owner[(size_t) psl] = pe;
+    CK(cudaMemcpyAsync(l.fl.slot + pe, &l.h_slot[(size_t) pe], sizeof(int), cudaMemcpyHostToDevice, gp.s));
+    // (the device owner too: a picture's VRAM loan reads it to put the slot's expert back)
+    CK(cudaMemcpyAsync(l.fl.owner + psl, &l.h_owner[(size_t) psl], sizeof(int), cudaMemcpyHostToDevice, gp.s));
+    if (l.sparse) sparse_release(l, pe);
+    l.promo_pending_e = -1;
+    l.promo_pending_v = -1;
+    l.promo_pending_sl = -1;
+    ++cpu_admitted_;
+}
+
+// The layer's promotion block: its scores, its round-robin gate and its copy.  One definition for all three callers -
+// the token path, the window path and --lane-graph's window end - so the policy (the decay, the round-robin window, the
+// budget, the hysteresis a part L adds) can never drift between them.  `ids` is the layer's W*NU routing ids in the
+// pack's order, `entries` its CPU-lane picks; W = 1 is the token path's form, W > 1 the window path's.
+// `k_gpu` is the layer's GPU-fetch share AS ITS FETCH USED IT: the caller's value from before its lane work (T = 1's
+// run_cpu_entries moves busy_pc_shift_, so a fresh k_gpu_for here could disagree with the fetch that just ran), and
+// for --lane-graph the value the window's graph was recorded with.
+void Model::promo_layer_block(Gpu& gp, Layer& l, int il, int W, int k_gpu, const int* ids,
+                              const std::vector<hy4::CpuEntry>& entries) {
+    const bool pa_layer = promo_async_layer(l);
+    if (!laneg::promo_host_gate(o_.repeatable, pa_layer, k_gpu)) return;   // (--repeatable: only with --promote-async)
+    if (!(l.n_res > 0 && l.n_res < c_.n_expert) || l.host_blobs == nullptr || !l.host_pinned) return;
+    LING_PROF_SCOPE(Promo);   // (part H)
+    if (!l.cpu_cache_ready) {
+        if ((int) l.h_owner.size() != l.n_res) l.h_owner.assign((size_t) l.n_res, -1);
+        if ((int) l.h_score.size() != c_.n_expert) l.h_score.assign((size_t) c_.n_expert, 0.0f);
+        for (int e = 0; e < c_.n_expert; ++e) {
+            const int sl = l.h_slot[(size_t) e];
+            if (sl >= 0 && sl < l.n_res) l.h_owner[(size_t) sl] = e;
+        }
+        l.cpu_cache_ready = true;
+    }
+    const int NE = c_.n_expert;
+    const int n_ent = W * c_.n_used;
+    bool rr_eligible = false;
+    // (part L: the decay is --promo-decay, the victim test cpol::promo_beats - --promo-hyst / --promo-margin)
+    if (W == 1) {   // (ffn_moe_decode, the token path)
+        const float dec1 = o_.cpol.promo_decay;
+        for (int e = 0; e < NE; ++e) l.h_score[(size_t) e] *= dec1;
+        const int layer_dist = (il - promo_rr_ + c_.n_layers) % c_.n_layers;
+        rr_eligible = (tok_promo_budget_ > 0) && (layer_dist < 40);
+    } else {        // (ffn_moe_decode_win, the window path)
+        const float dec_w = powf(o_.cpol.promo_decay, (float) W);
+        for (int e = 0; e < NE; ++e) l.h_score[(size_t) e] *= dec_w;
+        rr_eligible = tok_promo_budget_ > 0;
+    }
+    uint8_t active_mask[512] = {};
+    for (int i = 0; i < n_ent; ++i) {
+        const int e = ids[i];
+        l.h_score[(size_t) e] += 1.0f;
+        if (e >= 0 && e < 512) active_mask[e] = 1;
+    }
+    if (!entries.empty() && l.promo_pending_e < 0 && !l.apromo.active() && rr_eligible) {
+        int best_m = -1;
+        float best_ms = -1.0f;
+        for (const auto& ce : entries) {
+            const float sc_e = l.h_score[(size_t) ce.e];
+            if (sc_e > best_ms) {
+                best_ms = sc_e;
+                best_m = ce.e;
+            }
+        }
+        int worst_v = -1, worst_sl = -1;
+        float worst_vs = 1e30f;
+        for (int sl = 0; sl < l.n_res; ++sl) {
+            const int ve = l.h_owner[(size_t) sl];
+            if (ve < 0 || (ve < 512 && active_mask[ve])) continue;
+            const float sv = l.h_score[(size_t) ve];
+            if (sv < worst_vs) {
+                worst_vs = sv;
+                worst_v = ve;
+                worst_sl = sl;
+            }
+        }
+        if (best_m >= 0 && worst_v >= 0 && cpol::promo_beats(best_ms, worst_vs, o_.cpol) && pa_layer) {
+            // --promote-async: into a spare buffer, the victim stays resident until the switch between tokens
+            if (promo_async_issue(gp, l, best_m, worst_v, worst_sl)) --tok_promo_budget_;
+        } else if (best_m >= 0 && worst_v >= 0 && cpol::promo_beats(best_ms, worst_vs, o_.cpol)) {
+            // Race-free eviction: mark victim slot=-1 on s BEFORE s_copy overwrites worst_sl!
+            l.h_slot[(size_t) worst_v] = -1;
+            l.h_owner[(size_t) worst_sl] = -1;
+            CK(cudaMemcpyAsync(l.fl.slot + worst_v, gp.h_neg1, sizeof(int), cudaMemcpyHostToDevice, gp.s));
+            CK(cudaEventRecord(gp.ev_comp[0], gp.s));
+            CK(cudaStreamWaitEvent(gp.s_copy, gp.ev_comp[0], 0));
+            if (l.sparse) {
+                sparse_swap(gp, l, best_m, worst_v, worst_sl, gp.s_copy);
+                l.promo_pending_hs = l.hslot[(size_t) best_m];
+            } else {
+                CK(cudaMemcpyAsync(l.fl.vram + (size_t) worst_sl * l.blob, l.host_blobs + (size_t) best_m * l.blob,
+                                   l.blob, cudaMemcpyHostToDevice, gp.s_copy));
+            }
+            CK(cudaEventRecord(l.ev_promo, gp.s_copy));
+            l.promo_pending_e = best_m;
+            l.promo_pending_v = worst_v;
+            l.promo_pending_sl = worst_sl;
+            --tok_promo_budget_;
+            if (prof_on_) prof::g().add_promo();   // (part H: promotions per token)
+        }
+    }
+}
+
+// The two halves of the plain path's per-layer promotion block, at the two points where they keep its timing.  A
+// copy issued at the end of a window is in flight through the next one, exactly as the plain path's copy issued at a
+// layer is in flight through the rest of the token; its completion has to be in place *before* the next window's
+// fetch_resolve of that layer, or the residency the card routes on would be a window behind.
+
+std::vector<int> Model::lg_kgpu_now(const Gpu& gp) const {
+    std::vector<int> v((size_t) std::max(0, gp.l1 - gp.l0), 0);
+    for (int il = gp.l0; il < gp.l1; ++il)
+        if (il >= c_.n_dense_lead) v[(size_t) (il - gp.l0)] = k_gpu_for(layers_[(size_t) il]);
+    return v;
+}
+
+// A recorded doorbell graph replays the k_gpu (and the card-side adapt) it was captured with.  When the host's state
+// moved since (busy_pc_shift_ is moved by the lane's own run_cpu_entries), the graph is dropped here and recorded
+// again before it runs: deciding the window's promotions with the current value instead would put the card's adapt
+// and the host's promotion on one slot table (two experts on one slot), and keeping the old graph alone would let
+// the lane graph's placement drift from the plain path's.  The window still running at a change keeps its own value
+// (lg_issue_promos takes the captured one), so both halves of one window always agree.
+void Model::lg_refresh_graph(Gpu& gp, cudaGraph_t& g, cudaGraphExec_t& ge, bool& ready, laneg::CaptureSig& sig) {
+    if (!ready || !sig.stale(lg_kgpu_now(gp))) return;
+    if (ge != nullptr) CK(cudaGraphExecDestroy(ge));
+    if (g != nullptr) CK(cudaGraphDestroy(g));
+    ge = nullptr;
+    g = nullptr;
+    ready = false;
+    sig.clear();
+    if (lg_recaptures_++ == 0)
+        std::fprintf(stderr, "ling lane-graph: a layer's GPU-fetch share moved (busy CPU) - the window's graph is "
+                             "recorded again (counted in graphs=)\n");
+}
+
+void Model::lg_complete_promos() {
+    for (auto& gp : gpus_) {
+        set_dev(gp.dev);
+        for (int il = gp.l0; il < gp.l1; ++il)
+            if (lane_layer(layers_[(size_t) il])) lg_complete_promo(gp, layers_[(size_t) il]);
+    }
+}
+
+void Model::lg_issue_promos() {
+    for (auto& gp : gpus_) {
+        set_dev(gp.dev);
+        for (int il = gp.l0; il < gp.l1; ++il) {
+            LgStore& st = lg_store_[(size_t) il];
+            if (!st.valid) continue;
+            // (the k_gpu the graph that just ran was recorded with - not k_gpu_for now: the lane's run_cpu_entries
+            // may have moved busy_pc_shift_ inside the window, and the card adapted with the baked value)
+            const int k_cap = gp.lg_run_sig != nullptr ? gp.lg_run_sig->at(il - gp.l0) : -1;
+            promo_layer_block(gp, layers_[(size_t) il], il, st.rows, k_cap, st.ids.data(), st.entries);
+            st.valid = false;
+        }
+    }
+}
+
+
 void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm) {
     const Config& c = c_;
     const int E = c.n_embd, FE = c.n_ff_exp, FS = c.n_ff_shexp, NU = c.n_used;
     cudaStream_t s = gp.s;
 
-    const bool use_lane = (l.n_res < c.n_expert) && lane_ok(l) &&
-                          (active_offload_ == OffloadMode::kCpu || active_offload_ == OffloadMode::kMix || !l.host_pinned);
+    const bool use_lane = lane_layer(l);
+    Gpu::LaneSlot* lgsl = (lg_armed_ && use_lane) ? &gp.lg_slots[(size_t) (il - gp.l0)] : nullptr;
+
+    // ---- part H ----
+    // The layer's FFN pair on the GPU timeline closes on every path out of this function (the FFN start is the
+    // attention's end event, recorded by decode_segment / mtp_step); the lane pair brackets the host's lane work.
+    const bool probe = prof_on_ && !prof_suspend_ && !gp.prof_ev.empty() && il >= 0 && il < prof_slots() - 1;
+    auto ev = [&](int which) {
+        if (!probe) return;
+        CK(cudaEventRecord(gp.prof_ev[(size_t) il * 5 + (size_t) which], s));
+        if (which == 4) gp.prof_live[(size_t) il] |= 4u;
+    };
+    struct FfnEnd {
+        Gpu& g;
+        int il;
+        bool on;
+        ~FfnEnd() {
+            if (!on) return;
+            (void) cudaEventRecord(g.prof_ev[(size_t) il * 5 + 2], g.s);
+            g.prof_live[(size_t) il] |= 2u;
+        }
+    } ffn_end{gp, il, probe};
 
     auto run_shared = [&](cudaStream_t st) {
+        LING_PROF_SCOPE(Shared);
         iq::MvJob sj[2] = {
             {l.fg.p, l.fg.ld, l.fg.type, E, FS, 1, gp.xq, gp.xd, gp.gu, (size_t) FS, nullptr, 1.0f},
             {l.fu.p, l.fu.ld, l.fu.type, E, FS, 1, gp.xq, gp.xd, gp.gu + FS, (size_t) FS, nullptr, 1.0f},
@@ -2589,7 +3364,10 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     if (use_lane) {
         CK(cudaEventRecord(gp.ev_norm, s));
         CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_norm, 0));
-        CK(cudaMemcpyAsync(gp.h_cur, gp.cur, (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, gp.s_d2h));
+        // (--lane-graph: into the layer's slot, whose rows the lane reads; the fork joins before the publish)
+        CK(cudaMemcpyAsync(lgsl != nullptr ? lgsl->h_x : gp.h_cur, gp.cur, (size_t) E * sizeof(float),
+                           cudaMemcpyDeviceToHost, gp.s_d2h));
+        if (lgsl != nullptr) CK(cudaEventRecord(gp.ev_lg_join, gp.s_d2h));
     } else if (!seam) {
         // In kGpu / full-VRAM mode, overlap shared expert on s_copy with router + fetch_resolve + fetch_copy!
         CK(cudaEventRecord(gp.ev_norm, s));
@@ -2598,16 +3376,19 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         CK(cudaEventRecord(gp.ev_sh, gp.s_copy));
     }
 
-    if (l.router_type == 0)
-        hy::gemv_f32w((const float*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog,
-                      (size_t) c.n_expert, 1.0f, s);
-    else
-        hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog,
-                       (size_t) c.n_expert, 1.0f, s);
+    {
+        LING_PROF_SCOPE(Router);
+        if (l.router_type == 0)
+            hy::gemv_f32w((const float*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog,
+                          (size_t) c.n_expert, 1.0f, s);
+        else
+            hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog,
+                           (size_t) c.n_expert, 1.0f, s);
 
-    last_kernel_ = "router_grouped";
-    k::router_grouped(gp.rlog, l.rb_dev, 1, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids,
-                      gp.d_w, s, gp.d_route_err);
+        last_kernel_ = "router_grouped";
+        k::router_grouped(gp.rlog, l.rb_dev, 1, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids,
+                          gp.d_w, s, gp.d_route_err);
+    }
     if (seam) dump_seam_i32(gp, "ffn_moe_topk-" + std::to_string(il), gp.d_ids, (size_t) NU);
 
     iq::Args a;
@@ -2632,14 +3413,18 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
 
     if (l.n_res == c.n_expert) {
         if (l.d_prof != nullptr) k::count_ids(gp.d_ids, NU, c.n_expert, l.d_prof, s);
-        hy::plan_experts(gp.d_ids, NU, l.fl.vram, l.blob, gp.d_plan, s);
-        if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
-        if (seam && c.clamp_exp[il] > 1e-6f)
-            dump_seam_f32(gp, "ffn_moe_swiglu_limited-" + std::to_string(il), gp.eh, (size_t) NU * FE);
-        if (o_.lane_parity) k::q8k_rows(gp.eh, NU, FE, gp.ehq, gp.ehd, s);
-        else hy::q8_rows(gp.eh, (size_t) FE, NU, FE, gp.ehq, gp.ehd, s);
-        if (!iq::down(a, NU, 1, s)) throw std::runtime_error("moe: down failed");
-        hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
+        {
+            LING_PROF_SCOPE(Resident);
+            hy::plan_experts(gp.d_ids, NU, l.fl.vram, l.blob, gp.d_plan, s);
+            if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
+            if (seam && c.clamp_exp[il] > 1e-6f)
+                dump_seam_f32(gp, "ffn_moe_swiglu_limited-" + std::to_string(il), gp.eh, (size_t) NU * FE);
+            if (o_.lane_parity) k::q8k_rows(gp.eh, NU, FE, gp.ehq, gp.ehd, s);
+            else hy::q8_rows(gp.eh, (size_t) FE, NU, FE, gp.ehq, gp.ehd, s);
+            if (!iq::down(a, NU, 1, s)) throw std::runtime_error("moe: down failed");
+            hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
+        }
+        if (prof_on_) prof::g().add_layer_pick(il, NU, NU);   // (every expert of this layer is resident)
         if (seam) run_shared(s);
         else CK(cudaStreamWaitEvent(s, gp.ev_sh, 0));
         finish_add();
@@ -2651,18 +3436,25 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         //  feed the same kernel the same bytes)
         l.score_dev = true;
         if (l.d_prof != nullptr) k::count_ids(gp.d_ids, NU, c.n_expert, l.d_prof, s);
-        k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, -1,
-                              l.n_res > 0 && (!o_.repeatable || o_.promote_async > 0) && !o_.no_promo,
-                              o_.cpol.promo_decay, s);
-        hy::fetch_copy(gp.fxs, l.blob, 32, s);
-        hy::plan_experts(gp.d_ids, NU, nullptr, 0, gp.d_plan, s, nullptr, gp.d_w, gp.fxs.eptr, gp.fxs.who);
-        if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
-        if (seam && c.clamp_exp[il] > 1e-6f)
-            dump_seam_f32(gp, "ffn_moe_swiglu_limited-" + std::to_string(il), gp.eh, (size_t) NU * FE);
-        if (o_.lane_parity) k::q8k_rows(gp.eh, NU, FE, gp.ehq, gp.ehd, s);
-        else hy::q8_rows(gp.eh, (size_t) FE, NU, FE, gp.ehq, gp.ehd, s);
-        if (!iq::down(a, NU, 1, s)) throw std::runtime_error("moe: down failed");
-        hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
+        fx_stage(gp, l, il, 1);   // (part H: the routing and the VRAM table as the resolve finds them)
+        {
+            LING_PROF_SCOPE(Resolve);
+            k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, -1,
+                                  l.n_res > 0 && (!o_.repeatable || o_.promote_async > 0) && !o_.no_promo,
+                                  o_.cpol.promo_decay, s);
+            hy::fetch_copy(gp.fxs, l.blob, 32, s);
+        }
+        {
+            LING_PROF_SCOPE(Resident);
+            hy::plan_experts(gp.d_ids, NU, nullptr, 0, gp.d_plan, s, nullptr, gp.d_w, gp.fxs.eptr, gp.fxs.who);
+            if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
+            if (seam && c.clamp_exp[il] > 1e-6f)
+                dump_seam_f32(gp, "ffn_moe_swiglu_limited-" + std::to_string(il), gp.eh, (size_t) NU * FE);
+            if (o_.lane_parity) k::q8k_rows(gp.eh, NU, FE, gp.ehq, gp.ehd, s);
+            else hy::q8_rows(gp.eh, (size_t) FE, NU, FE, gp.ehq, gp.ehd, s);
+            if (!iq::down(a, NU, 1, s)) throw std::runtime_error("moe: down failed");
+            hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
+        }
         if (seam) run_shared(s);
         else CK(cudaStreamWaitEvent(s, gp.ev_sh, 0));
         finish_add();
@@ -2670,7 +3462,8 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     }
 
     // Complete any finished race-free async background VRAM promotion from an earlier token (zero stall!)
-    if (l.promo_pending_e >= 0 && cudaEventQuery(l.ev_promo) == cudaSuccess) {
+    // (--lane-graph: the completion is lg_complete_promos', before the window: the slot's addresses are the capture's)
+    if (lgsl == nullptr && l.promo_pending_e >= 0 && cudaEventQuery(l.ev_promo) == cudaSuccess) {
         const int pe = l.promo_pending_e, psl = l.promo_pending_sl;
         l.h_slot[(size_t) pe] = psl;
         l.h_owner[(size_t) psl] = pe;
@@ -2684,22 +3477,31 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         ++cpu_admitted_;
     }
 
-    const int k_gpu = (!o_.repeatable && l.host_pinned && !l.sparse && (active_offload_ == OffloadMode::kMix || busy_pc_shift_ > 0))
-                          ? std::max(o_.mix_k_gpu, busy_pc_shift_)
-                          : 0;
+    const int k_gpu = k_gpu_for(l);
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
     l.score_dev = false;
-    k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, k_gpu, adapt, o_.cpol.promo_decay, s);
-    k::pack_route_cpu(gp.d_ids, gp.d_w, gp.fxs.who, NU, gp.d_route_pack, s);
-    CK(cudaEventRecord(gp.ev_route, s));
+    {
+        LING_PROF_SCOPE(Resolve);
+        k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, k_gpu, adapt, o_.cpol.promo_decay, s);
+        if (lgsl != nullptr) {
+            // part M: the pack goes straight into the layer's mapped slot and rings the doorbell - no D2H copy, no
+            // host
+            CK(cudaStreamWaitEvent(s, gp.ev_lg_join, 0));   // (the slot's input rows have landed; the fork rejoins)
+            k::lane_publish(gp.d_ids, gp.d_w, gp.fxs.who, NU, lgsl->m_pack, lgsl->m_db, lgsl->d_ctr, s);
+        } else {
+            k::pack_route_cpu(gp.d_ids, gp.d_w, gp.fxs.who, NU, gp.d_route_pack, s);
+            CK(cudaEventRecord(gp.ev_route, s));
 
-    // Single 96-byte D2H transfer on dedicated s_d2h (NEVER blocked by s_copy background H2D promos!)
-    CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
-    CK(cudaMemcpyAsync(gp.h_route_pack, gp.d_route_pack, sizeof(k::RoutePack), cudaMemcpyDeviceToHost, gp.s_d2h));
-    CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
+            // Single 96-byte D2H transfer on dedicated s_d2h (NEVER blocked by s_copy background H2D promos!)
+            CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
+            CK(cudaMemcpyAsync(gp.h_route_pack, gp.d_route_pack, sizeof(k::RoutePack), cudaMemcpyDeviceToHost, gp.s_d2h));
+            CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
+        }
+    }
 
     if (k_gpu > 0) hy::fetch_copy(gp.fxs, l.blob, 32, s);
     if (l.n_res > 0 || k_gpu > 0) {
+        LING_PROF_SCOPE(Resident);
         hy::plan_experts(gp.d_ids, NU, nullptr, 0, gp.d_plan, s, nullptr, o_.lane_parity ? gp.rlog : gp.d_w, gp.fxs.eptr, gp.fxs.who);
         if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
         if (seam && c.clamp_exp[il] > 1e-6f)
@@ -2713,7 +3515,20 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     }
     run_shared(s);
 
-    CK(cudaEventSynchronize(gp.ev_d2h));
+    if (lgsl != nullptr) {
+        // part M: the wait for the lane's ack and the add of its rows, both on the card - nothing on the host
+        lg_wait_add(gp, *lgsl, 1, s);
+        finish_add();
+        return;
+    }
+
+    // part H: the GPU is idle from the end of the shared expert until the lane's results come back - the lane pair
+    // measures exactly that gap on the timeline (the host's own share of it is lane_wait/lane_cpu/lane_h2d).
+    ev(3);
+    {
+        LING_PROF_SCOPE(LaneWait);
+        CK(cudaEventSynchronize(gp.ev_d2h));
+    }
     const k::RoutePack& rp = *gp.h_route_pack;
     std::vector<hy4::CpuEntry> entries;
     std::vector<int> entry_slots;
@@ -2726,6 +3541,16 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
             entries.push_back({o_.lane_parity ? (int) entry_slots.size() : 0, eid, o_.lane_parity ? 1.0f : rp.w[j2]});
             entry_slots.push_back(j2);
         }
+    }
+    // part H: the trace's routing row for this position and the layer's VRAM hit rate
+    tr_stage_row(0, il, rp.ids, NU, l.h_slot);
+    if (prof_on_) {
+        int hits = 0;
+        for (int j2 = 0; j2 < NU; ++j2) {
+            const int e = rp.ids[j2];
+            if (e >= 0 && (size_t) e < l.h_slot.size() && l.h_slot[(size_t) e] >= 0) ++hits;
+        }
+        prof::g().add_layer_pick(il, hits, NU);
     }
     if (lookahead_on_ && il + 1 < gp.l1 && !o_.repeatable && rp.ids[0] >= 0 && rp.ids[0] < c.n_expert) {
         Layer& nxt = layers_[(size_t) (il + 1)];
@@ -2755,92 +3580,34 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
             for (size_t k = 0; k < entry_slots.size(); ++k)
                 std::memcpy(h_x_rep.data() + k * (size_t) E, gp.h_cur, (size_t) E * sizeof(float));
             std::vector<float> h_part_cpu(entry_slots.size() * (size_t) E, 0.0f);
-            run_cpu_entries(l, entries, h_x_rep.data(), (int) entry_slots.size(), h_part_cpu.data());
-            for (size_t k = 0; k < entry_slots.size(); ++k) {
-                CK(cudaMemcpyAsync(gp.part + (size_t) entry_slots[k] * E, h_part_cpu.data() + k * (size_t) E,
-                                   (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s));
+            {
+                LING_PROF_SCOPE(LaneCpu);
+                run_cpu_entries(l, entries, h_x_rep.data(), (int) entry_slots.size(), h_part_cpu.data());
             }
-            CK(cudaStreamSynchronize(s));
-            hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
+            {
+                LING_PROF_SCOPE(LaneH2d);
+                for (size_t k = 0; k < entry_slots.size(); ++k) {
+                    CK(cudaMemcpyAsync(gp.part + (size_t) entry_slots[k] * E, h_part_cpu.data() + k * (size_t) E,
+                                       (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s));
+                }
+                CK(cudaStreamSynchronize(s));
+                hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
+            }
         } else {
-            run_cpu_entries(l, entries, gp.h_cur, 1, gp.h_cpu_out);
+            {
+                LING_PROF_SCOPE(LaneCpu);
+                run_cpu_entries(l, entries, gp.h_cur, 1, gp.h_cpu_out);
+            }
+            LING_PROF_SCOPE(LaneH2d);
             CK(cudaMemcpyAsync(gp.d_cpu_out, gp.h_cpu_out, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s));
             hy::add(gp.moe, gp.d_cpu_out, (size_t) E, s);
         }
     } else if (o_.lane_parity) {
         hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
     }
+    ev(4);   // (closes the lane's idle pair)
 
-    const bool pa_layer = promo_async_layer(l);
-    if ((!o_.repeatable || pa_layer) && k_gpu == 0 && l.n_res > 0 && l.n_res < c.n_expert && l.host_blobs != nullptr &&
-        l.host_pinned) {
-        if (!l.cpu_cache_ready) {
-            if ((int) l.h_owner.size() != l.n_res) l.h_owner.assign((size_t) l.n_res, -1);
-            if ((int) l.h_score.size() != c.n_expert) l.h_score.assign((size_t) c.n_expert, 0.0f);
-            for (int e = 0; e < c.n_expert; ++e) {
-                const int sl = l.h_slot[(size_t) e];
-                if (sl >= 0 && sl < l.n_res) l.h_owner[(size_t) sl] = e;
-            }
-            l.cpu_cache_ready = true;
-        }
-        const int NE = c.n_expert;
-        const float dec1 = o_.cpol.promo_decay;
-        for (int e = 0; e < NE; ++e) l.h_score[(size_t) e] *= dec1;
-        uint8_t active_mask[512] = {};
-        for (int j2 = 0; j2 < NU; ++j2) {
-            const int e = rp.ids[j2];
-            l.h_score[(size_t) e] += 1.0f;
-            if (e >= 0 && e < 512) active_mask[e] = 1;
-        }
-        const int layer_dist = (il - promo_rr_ + c.n_layers) % c.n_layers;
-        const bool rr_eligible = (tok_promo_budget_ > 0) && (layer_dist < 40);
-        if (!entries.empty() && l.promo_pending_e < 0 && !l.apromo.active() && rr_eligible) {
-            int best_m = -1;
-            float best_ms = -1.0f;
-            for (const auto& ce : entries) {
-                const float sc_e = l.h_score[(size_t) ce.e];
-                if (sc_e > best_ms) {
-                    best_ms = sc_e;
-                    best_m = ce.e;
-                }
-            }
-            int worst_v = -1, worst_sl = -1;
-            float worst_vs = 1e30f;
-            for (int sl = 0; sl < l.n_res; ++sl) {
-                const int ve = l.h_owner[(size_t) sl];
-                if (ve < 0 || (ve < 512 && active_mask[ve])) continue;
-                const float sv = l.h_score[(size_t) ve];
-                if (sv < worst_vs) {
-                    worst_vs = sv;
-                    worst_v = ve;
-                    worst_sl = sl;
-                }
-            }
-            if (best_m >= 0 && worst_v >= 0 && cpol::promo_beats(best_ms, worst_vs, o_.cpol) && pa_layer) {
-                // --promote-async: into a spare buffer, the victim stays resident until the switch between tokens
-                if (promo_async_issue(gp, l, best_m, worst_v, worst_sl)) --tok_promo_budget_;
-            } else if (best_m >= 0 && worst_v >= 0 && cpol::promo_beats(best_ms, worst_vs, o_.cpol)) {
-                // Race-free eviction: mark victim slot=-1 on s BEFORE s_copy overwrites worst_sl!
-                l.h_slot[(size_t) worst_v] = -1;
-                l.h_owner[(size_t) worst_sl] = -1;
-                CK(cudaMemcpyAsync(l.fl.slot + worst_v, gp.h_neg1, sizeof(int), cudaMemcpyHostToDevice, s));
-                CK(cudaEventRecord(gp.ev_comp[0], s));
-                CK(cudaStreamWaitEvent(gp.s_copy, gp.ev_comp[0], 0));
-                if (l.sparse) {
-                    sparse_swap(gp, l, best_m, worst_v, worst_sl, gp.s_copy);
-                    l.promo_pending_hs = l.hslot[(size_t) best_m];
-                } else {
-                    CK(cudaMemcpyAsync(l.fl.vram + (size_t) worst_sl * l.blob, l.host_blobs + (size_t) best_m * l.blob,
-                                       l.blob, cudaMemcpyHostToDevice, gp.s_copy));
-                }
-                CK(cudaEventRecord(l.ev_promo, gp.s_copy));
-                l.promo_pending_e = best_m;
-                l.promo_pending_v = worst_v;
-                l.promo_pending_sl = worst_sl;
-                --tok_promo_budget_;
-            }
-        }
-    }
+    promo_layer_block(gp, l, il, 1, k_gpu, rp.ids, entries);   // (k_gpu: before run_cpu_entries)
 
     finish_add();
 }
@@ -2851,6 +3618,22 @@ void Model::decode_segment(int gi, bool capture_safe) {
     const int E = c.n_embd;
     const bool seam = !capture_safe && !o_.seam_dir.empty();
     cudaStream_t s = gp.s;
+    LING_PROF_SCOPE(DecodeSeg);
+
+    // part H probes: an event pair around each layer's attention and its FFN, and one around the whole segment.  A
+    // graph capture may not record events, so the probes are off there (the run's mode is then the graph's own).
+    prof_suspend_ = capture_safe;
+    const bool probe = prof_on_ && !capture_safe && !gp.prof_ev.empty();
+    const int wslot = prof_slots() - 1;
+    auto ev = [&](int slot, int which) {
+        if (!probe) return;
+        CK(cudaEventRecord(gp.prof_ev[(size_t) slot * 5 + (size_t) which], s));
+        if (which == 1) gp.prof_live[(size_t) slot] |= 1u;   // (the attention pair end: live bit 0)
+    };
+    if (probe) {
+        CK(cudaEventRecord(gp.prof_ev[(size_t) wslot * 5 + 0], s));
+        gp.prof_live[(size_t) wslot] |= 8u;
+    }
 
     if (gi == 0) {
         if (!k::emb_rows(emb_.p, emb_.type, emb_.k, gp.d_step, 1, gp.x, s))
@@ -2866,8 +3649,10 @@ void Model::decode_segment(int gi, bool capture_safe) {
         }
         if (seam) dump_seam_f32(gp, "attn_norm-" + std::to_string(il), gp.cur, (size_t) E);
         const bool fuse_attn = !seam;
+        ev(il, 0);
         if (l.kda) kda_decode(gp, l, il, seam, !fuse_attn);
         else mla_decode(gp, l, il, seam, !fuse_attn);
+        ev(il, 1);   // (attention end = FFN start: the pair 1->2 is written by ffn_moe_decode's end)
         if (fuse_attn) {
             k::add_rmsnorm_q8(gp.x, gp.out, l.ffn_norm, 1, E, c.eps, gp.cur, gp.xq, gp.xd, s);
         } else {
@@ -2895,17 +3680,27 @@ void Model::decode_segment(int gi, bool capture_safe) {
                     nullptr, 1.0f};
         if (!iq::mv(&j, 1, s)) throw std::runtime_error("output: type not supported");
     }
+    if (probe) CK(cudaEventRecord(gp.prof_ev[(size_t) wslot * 5 + 1], s));   // (bit 8 already set: the window pair)
 }
 
 const float* Model::step(int token, int pos) {
     wait_warmup();
+    prof::Scope step_scope(prof::Ph::Step, !prof_suspend_);
     check_token_id(token, "step");
     promo_async_switch(o_.repeatable);   // (between tokens: before any layer of this one)
+    if (lg_active()) lg_complete_promos();   // (--lane-graph: the layer's block, at the two points of the window)
     tok_promo_budget_ = (o_.no_promo || (o_.repeatable && o_.promote_async <= 0)) ? 0 : o_.cpol.promo_budget;
     promo_rr_ = c_.n_dense_lead + ((pos * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
+    // part H: this token is its own window for the routing trace (one position, accepted by definition)
+    tr_open_ = prof::gtr().on();
+    tr_w_ = 1;
+    tr_pos0_ = pos;
     const int ngpu = (int) gpus_.size();
-    const bool graph_ok = o_.use_graph && active_offload_ == OffloadMode::kGpu && !any_host_unpinned_ &&
+    const bool lg = lg_active();
+    const bool graph_ok = o_.use_graph && (active_offload_ == OffloadMode::kGpu || lg) && !any_host_unpinned_ &&
                           o_.seam_dir.empty();
+    bool lg_launched = false;
+    lg_rows_ = 1;   // (the lane's slots hold this window's rows)
 
     for (int gi = 0; gi < ngpu; ++gi) {
         Gpu& gp = gpus_[(size_t) gi];
@@ -2914,24 +3709,45 @@ const float* Model::step(int token, int pos) {
         if (gi > 0) transfer_x(gi - 1, gi, 1, false);
 
         if (graph_ok) {
+            if (lg) lg_refresh_graph(gp, gp.graph, gp.graph_exec, gp.graph_ready, gp.lg_sig);
             if (!gp.graph_ready) {
                 if (pos == 0) {
+                    lg_armed_ = false;   // (not captured: the plain lane path, which the host serves as it goes)
                     decode_segment(gi, true);
                 } else {
+                    lg_armed_ = lg;      // (--lane-graph: record the doorbell variant)
+                    lg_rows_ = 1;
+                    if (lg) gp.lg_sig.record(lg_kgpu_now(gp));   // (what the capture below bakes in)
                     CK(cudaStreamBeginCapture(gp.s, cudaStreamCaptureModeThreadLocal));
                     decode_segment(gi, true);
                     CK(cudaStreamEndCapture(gp.s, &gp.graph));
+                    lg_armed_ = false;
                     CK(cudaGraphInstantiate(&gp.graph_exec, gp.graph, nullptr, nullptr, 0));
                     gp.graph_ready = true;
                     ++graph_captures_;
-                    CK(cudaGraphLaunch(gp.graph_exec, gp.s));
+                    if (lg) {
+                        gp.lg_run_sig = &gp.lg_sig;
+                        lg_launch_->post(gp.graph_exec);   // (the launch thread: this one serves the doorbells)
+                        lg_launched = true;
+                    } else {
+                        CK(cudaGraphLaunch(gp.graph_exec, gp.s));
+                    }
                 }
+            } else if (lg) {
+                gp.lg_run_sig = &gp.lg_sig;
+                lg_launch_->post(gp.graph_exec);
+                lg_launched = true;
             } else {
                 CK(cudaGraphLaunch(gp.graph_exec, gp.s));
             }
         } else {
+            lg_armed_ = false;
             decode_segment(gi, false);
         }
+    }
+    if (lg_launched) {
+        lg_serve_window();
+        lg_issue_promos();
     }
     if (mtp_loaded_) {
         Gpu& gl = gpus_.back();
@@ -2942,6 +3758,7 @@ const float* Model::step(int token, int pos) {
     }
     launches_per_tok_ = graph_ok ? (unsigned long long) ngpu * 2ULL : (unsigned long long) c_.n_layers * 14ULL;
     check_route_and_fault("decode");
+    if (tr_open_) tr_flush_window(1);
     return gpus_.back().logits;
 }
 
@@ -3265,6 +4082,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
     set_dev(gp.dev);
 
     // 1. RMSNorm + Router across all B tokens (tiled by P to reuse pf_tmp for router logits)
+    LING_PROF_SCOPE(PfMoe);
     for (int t0 = 0; t0 < B; t0 += P) {
         const int T = std::min(P, B - t0);
         float* x_t = mb.x + (size_t) t0 * E;
@@ -3304,6 +4122,9 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
         CK(cudaStreamSynchronize(s));
         // Recency-weight prompt expert counts across macro-blocks so tail document warms decode cache
         for (int e = 0; e < NE; ++e) l.pf_counts[(size_t) e] >>= 1;
+        // (part H: the block's row for this layer; h_slot was just read from the card unless the block treats the
+        //  layer as all-miss (n_res_eff 0) or as all-resident (rep_sets) - then the bits say so)
+        pf_tr_stage(il, B, gp.h_pf_ids, l.h_slot, rep_sets ? 1 : (n_res_eff > 0 ? -1 : 0));
         for (int i = 0; i < B * NU; ++i) {
             const int e = gp.h_pf_ids[i];
             l.pf_counts[(size_t) e]++;
@@ -3479,6 +4300,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
     };
 
     auto stage_batch_on = [&](Gpu& g, const std::vector<std::vector<int>>& batches, size_t bi) {
+        LING_PROF_SCOPE(PfStream);
         const int buf = (int) (bi & 1u);
         const uint64_t seq = g.pf_pmap_seq++;
         const int ring = (int) (seq % (uint64_t) kPfPmapRing);
@@ -3517,6 +4339,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
             }
         } else {
             CK(cudaEventSynchronize(g.ev_copy[buf]));
+            LING_PROF_SCOPE(Ssd);
             std::atomic<bool> rd_ok{true};
             auto cp = [&](int b) {
                 const int e = blist[(size_t) b];
@@ -3535,6 +4358,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                                g.s_copy));
         }
         CK(cudaEventRecord(g.ev_copy[buf], g.s_copy));
+        if (prof::enabled()) prof::g().add_bytes(prof::Ph::PfStream, (uint64_t) Bn * (uint64_t) l.blob);
     };
 
     if (o_.repeatable || o_.lane_parity) std::sort(miss_list.begin(), miss_list.end());
@@ -3716,7 +4540,10 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                 if (n_res_eff == 0 || l.h_slot[(size_t) e] < 0) entries.push_back({t, e, gp.h_pf_w[t * NU + j]});
             }
         }
-        run_cpu_entries(l, entries, h_x.data(), B, h_o.data());
+        {
+            LING_PROF_SCOPE(PfLane);
+            run_cpu_entries(l, entries, h_x.data(), B, h_o.data());
+        }
         CK(cudaMemcpyAsync(gp.pf_out, h_o.data(), (size_t) B * E * 4, cudaMemcpyHostToDevice, s));
         CK(cudaStreamSynchronize(s));
         if (accum) hy::add(mb.moe, gp.pf_out, (size_t) B * E, s);
@@ -3813,6 +4640,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
 
     set_dev(gp.dev);
     if (do_warm_commit) {
+        LING_PROF_SCOPE(PfWarm);
         for (int e = 0; e < NE; ++e) {
             const int sl = promote_slot[(size_t) e];
             if (sl >= 0 && l.sparse) {
@@ -4091,6 +4919,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                             const std::function<bool(int, int)>& on_progress,
                             const std::atomic<bool>* stop_flag, std::vector<CutCapture>* cut_caps) {
     wait_warmup();
+    LING_PROF_SCOPE(Prefill);
     if (n <= 0) throw std::runtime_error("prefill: empty prompt");
     if (cut_caps != nullptr && !cut_caps->empty() && (!prefill_cuts_ok() || all_logits_host != nullptr))
         throw std::logic_error("prefill: cuts need the batched path without images or all-logits output");
@@ -4427,6 +5256,19 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         local_mb[(size_t) gi].x = x_buf;
         const int cp0 = pos0 + off;
         set_dev(gp.dev);
+        // part H: one trace macro block (single GPU: this lambda runs on the calling thread, one block after the other)
+        if (gi == 0 && prof::gtr().on() && ngpu == 1) {
+            const size_t M = (size_t) moe_rec_layers();
+            const size_t NU = (size_t) c.n_used;
+            const size_t need = (size_t) B * M * NU;
+            if (pf_tr_ids_.size() < need) pf_tr_ids_.assign(need, 0xffffu);
+            if (pf_tr_mask_.size() < (size_t) B * M) pf_tr_mask_.assign((size_t) B * M, 0);
+            if (pf_tr_pos_.size() < (size_t) B) pf_tr_pos_.assign((size_t) B, 0);
+            std::fill(pf_tr_ids_.begin(), pf_tr_ids_.begin() + (ptrdiff_t) need, 0xffffu);
+            std::fill(pf_tr_mask_.begin(), pf_tr_mask_.begin() + (ptrdiff_t) ((size_t) B * M), 0);
+            for (int t = 0; t < B; ++t) pf_tr_pos_[(size_t) t] = (uint32_t) (cp0 + t);
+            pf_tr_open_ = true;
+        }
         if (gi == 0) {
             for (int t0 = 0; t0 < B; t0 += P) {
                 const int T = std::min(P, B - t0);
@@ -4462,9 +5304,16 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                 float* x_t = x_buf + (size_t) t0 * E;
                 hy::rmsnorm(x_t, (size_t) E, T, E, l.attn_norm, c.eps, gp.pf_cur, (size_t) E, gp.s);
                 if (l.kda) {
-                    kda_prefill(gp, l, T, x_t);
+                    {
+                        LING_PROF_SCOPE(PfAttnKda);
+                        kda_prefill(gp, l, T, x_t);
+                    }
                     capture_kda(gp, l, il, ci);
-                } else mla_prefill(gp, l, T, cp0 + t0, x_t, use_mrope ? (gp.d_mrope_pos + (cp0 - pos0) + t0) : nullptr, use_mrope ? n : 0);
+                } else {
+                    LING_PROF_SCOPE(PfAttnMla);
+                    mla_prefill(gp, l, T, cp0 + t0, x_t, use_mrope ? (gp.d_mrope_pos + (cp0 - pos0) + t0) : nullptr,
+                                use_mrope ? n : 0);
+                }
             }
             if (il < c.n_dense_lead) {
                 for (int ci = bl.c0; ci < bl.c1; ++ci) {
@@ -4507,6 +5356,8 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                         nullptr, 1.0f};
             if (!iq::mv(&j, 1, gp.s)) throw std::runtime_error("prefill: output failed");
         }
+        // part H: the block's trace rows are complete once its last layer has staged its routing
+        if (gi == ngpu - 1 && pf_tr_open_) pf_tr_flush(B);
     };
 
     if (use_stage_pipe) {
@@ -4930,10 +5781,29 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     const Config& c = c_;
     const int E = c.n_embd, FE = c.n_ff_exp, FS = c.n_ff_shexp, NU = c.n_used;
     cudaStream_t s = gp.s;
-    const bool use_lane = (l.n_res < c.n_expert) && lane_ok(l) &&
-                          (active_offload_ == OffloadMode::kCpu || active_offload_ == OffloadMode::kMix || !l.host_pinned);
+    const bool use_lane = lane_layer(l);
+    Gpu::LaneSlot* lgsl = (lg_armed_ && use_lane) ? &gp.lg_slots[(size_t) (il - gp.l0)] : nullptr;
+
+    // ---- part H ---- (see ffn_moe_decode: the FFN pair and the lane pair of this layer)
+    const bool probe = prof_on_ && !prof_suspend_ && !gp.prof_ev.empty() && il >= 0 && il < prof_slots() - 1;
+    auto ev = [&](int which) {
+        if (!probe) return;
+        CK(cudaEventRecord(gp.prof_ev[(size_t) il * 5 + (size_t) which], s));
+        if (which == 4) gp.prof_live[(size_t) il] |= 4u;
+    };
+    struct FfnEnd {
+        Gpu& g;
+        int il;
+        bool on;
+        ~FfnEnd() {
+            if (!on) return;
+            (void) cudaEventRecord(g.prof_ev[(size_t) il * 5 + 2], g.s);
+            g.prof_live[(size_t) il] |= 2u;
+        }
+    } ffn_end{gp, il, probe};
 
     auto run_shared = [&](cudaStream_t st) {
+        LING_PROF_SCOPE(Shared);
         iq::MvJob sj[2] = {
             {l.fg.p, l.fg.ld, l.fg.type, E, FS, W, gp.xq, gp.xd, gp.gu, (size_t) FS, nullptr, 1.0f},
             {l.fu.p, l.fu.ld, l.fu.type, E, FS, W, gp.xq, gp.xd, gp.gu + (size_t) W * FS, (size_t) FS, nullptr, 1.0f},
@@ -4955,7 +5825,10 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     if (use_lane) {
         CK(cudaEventRecord(gp.ev_norm, s));
         CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_norm, 0));
-        CK(cudaMemcpyAsync(gp.h_cur, gp.cur, (size_t) W * E * sizeof(float), cudaMemcpyDeviceToHost, gp.s_d2h));
+        // (--lane-graph: into the layer's slot, whose rows the lane reads; the fork joins before the publish)
+        CK(cudaMemcpyAsync(lgsl != nullptr ? lgsl->h_x : gp.h_cur, gp.cur, (size_t) W * E * sizeof(float),
+                           cudaMemcpyDeviceToHost, gp.s_d2h));
+        if (lgsl != nullptr) CK(cudaEventRecord(gp.ev_lg_join, gp.s_d2h));
     } else {
         CK(cudaEventRecord(gp.ev_norm, s));
         CK(cudaStreamWaitEvent(gp.s_copy, gp.ev_norm, 0));
@@ -4963,12 +5836,15 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         CK(cudaEventRecord(gp.ev_sh, gp.s_copy));
     }
 
-    if (l.router_type == 0)
-        hy::gemv_f32w((const float*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
-    else
-        hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
-    last_kernel_ = "router_grouped_win";
-    k::router_grouped(gp.rlog, l.rb_dev, W, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids, gp.d_w, s, gp.d_route_err);
+    {
+        LING_PROF_SCOPE(Router);
+        if (l.router_type == 0)
+            hy::gemv_f32w((const float*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
+        else
+            hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
+        last_kernel_ = "router_grouped_win";
+        k::router_grouped(gp.rlog, l.rb_dev, W, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids, gp.d_w, s, gp.d_route_err);
+    }
 
     hy::dup_rows_q8(gp.xq, gp.xd, W, E, gp.x2q, gp.x2d, s);
     iq::Args a;
@@ -4997,12 +5873,16 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
 
     if (l.n_res == c.n_expert) {
         if (l.d_prof != nullptr) k::count_ids(gp.d_ids, W * NU, c.n_expert, l.d_prof, s);
-        hy::group_experts(gp.d_ids, W, NU, c.n_expert, l.fl.vram, l.blob, gp.grp_ptr, gp.grp_start, gp.grp_ent, gp.n_groups, s);
-        if (!iq::gate_up(a, groups, W, s)) throw std::runtime_error("moe_win: gate_up failed");
-        if (o_.lane_parity) k::q8k_rows(gp.eh, W * 16, FE, gp.ehq, gp.ehd, s);
-        else hy::q8_rows(gp.eh, (size_t) FE, W * 16, FE, gp.ehq, gp.ehd, s);
-        if (!iq::down(a, groups, W, s)) throw std::runtime_error("moe_win: down failed");
-        hy::moe_sum(gp.part, W, NU, E, gp.d_w, gp.moe, s);
+        {
+            LING_PROF_SCOPE(Resident);
+            hy::group_experts(gp.d_ids, W, NU, c.n_expert, l.fl.vram, l.blob, gp.grp_ptr, gp.grp_start, gp.grp_ent, gp.n_groups, s);
+            if (!iq::gate_up(a, groups, W, s)) throw std::runtime_error("moe_win: gate_up failed");
+            if (o_.lane_parity) k::q8k_rows(gp.eh, W * 16, FE, gp.ehq, gp.ehd, s);
+            else hy::q8_rows(gp.eh, (size_t) FE, W * 16, FE, gp.ehq, gp.ehd, s);
+            if (!iq::down(a, groups, W, s)) throw std::runtime_error("moe_win: down failed");
+            hy::moe_sum(gp.part, W, NU, E, gp.d_w, gp.moe, s);
+        }
+        if (prof_on_) prof::g().add_layer_pick(il, W * NU, W * NU);   // (every expert of this layer is resident)
         CK(cudaStreamWaitEvent(s, gp.ev_sh, 0));
         finish_add();
         return;
@@ -5011,23 +5891,31 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     if (!use_lane) {
         l.score_dev = true;
         if (l.d_prof != nullptr) k::count_ids(gp.d_ids, W * NU, c.n_expert, l.d_prof, s);
-        k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, -1, l.n_res > 0 && (!o_.repeatable || o_.promote_async > 0),
-                              o_.cpol.promo_decay, s);
-        hy::fetch_copy(gp.fxs, l.blob, 32, s);
-        hy::group_experts(gp.d_ids, W, NU, c.n_expert, nullptr, 0, gp.grp_ptr, gp.grp_start, gp.grp_ent, gp.n_groups,
-                          s, nullptr, gp.d_w, gp.fxs.eptr, gp.fxs.who);
-        if (!iq::gate_up(a, groups, W, s)) throw std::runtime_error("moe_win: gate_up failed");
-        if (o_.lane_parity) k::q8k_rows(gp.eh, W * 16, FE, gp.ehq, gp.ehd, s);
-        else hy::q8_rows(gp.eh, (size_t) FE, W * 16, FE, gp.ehq, gp.ehd, s);
-        if (!iq::down(a, groups, W, s)) throw std::runtime_error("moe_win: down failed");
-        hy::moe_sum(gp.part, W, NU, E, gp.d_w, gp.moe, s);
+        fx_stage(gp, l, il, W);   // (part H: the routing and the VRAM table as the resolve finds them)
+        {
+            LING_PROF_SCOPE(Resolve);
+            k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, -1, l.n_res > 0 && (!o_.repeatable || o_.promote_async > 0),
+                                  o_.cpol.promo_decay, s);
+            hy::fetch_copy(gp.fxs, l.blob, 32, s);
+        }
+        {
+            LING_PROF_SCOPE(Resident);
+            hy::group_experts(gp.d_ids, W, NU, c.n_expert, nullptr, 0, gp.grp_ptr, gp.grp_start, gp.grp_ent, gp.n_groups,
+                              s, nullptr, gp.d_w, gp.fxs.eptr, gp.fxs.who);
+            if (!iq::gate_up(a, groups, W, s)) throw std::runtime_error("moe_win: gate_up failed");
+            if (o_.lane_parity) k::q8k_rows(gp.eh, W * 16, FE, gp.ehq, gp.ehd, s);
+            else hy::q8_rows(gp.eh, (size_t) FE, W * 16, FE, gp.ehq, gp.ehd, s);
+            if (!iq::down(a, groups, W, s)) throw std::runtime_error("moe_win: down failed");
+            hy::moe_sum(gp.part, W, NU, E, gp.d_w, gp.moe, s);
+        }
         CK(cudaStreamWaitEvent(s, gp.ev_sh, 0));
         finish_add();
         return;
     }
 
     // Complete any finished background promotion from an earlier step
-    if (l.promo_pending_e >= 0 && cudaEventQuery(l.ev_promo) == cudaSuccess) {
+    // (--lane-graph: the completion is lg_complete_promos', before the window)
+    if (lgsl == nullptr && l.promo_pending_e >= 0 && cudaEventQuery(l.ev_promo) == cudaSuccess) {
         const int pe = l.promo_pending_e, psl = l.promo_pending_sl;
         l.h_slot[(size_t) pe] = psl;
         l.h_owner[(size_t) psl] = pe;
@@ -5041,21 +5929,31 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         ++cpu_admitted_;
     }
 
-    const int k_gpu = (!o_.repeatable && l.host_pinned && !l.sparse && (active_offload_ == OffloadMode::kMix || busy_pc_shift_ > 0))
-                          ? std::max(o_.mix_k_gpu, busy_pc_shift_)
-                          : 0;
+    const int k_gpu = k_gpu_for(l);
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
     l.score_dev = false;
-    k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, k_gpu, adapt, o_.cpol.promo_decay, s);
-    k::pack_route_win_cpu(gp.d_ids, gp.d_w, gp.fxs.who, W * NU, gp.d_route_win, s);
-    CK(cudaEventRecord(gp.ev_route, s));
+    {
+        LING_PROF_SCOPE(Resolve);
+        k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, k_gpu, adapt, o_.cpol.promo_decay, s);
+        if (lgsl != nullptr) {
+            // part M: the pack goes straight into the layer's mapped slot and rings the doorbell - no D2H copy, no
+            // host
+            CK(cudaStreamWaitEvent(s, gp.ev_lg_join, 0));   // (the slot's input rows have landed; the fork rejoins)
+            k::lane_publish(gp.d_ids, gp.d_w, gp.fxs.who, W * NU, lgsl->m_pack, lgsl->m_db, lgsl->d_ctr, s);
+        } else {
+            k::pack_route_win_cpu(gp.d_ids, gp.d_w, gp.fxs.who, W * NU, gp.d_route_win, s);
+            CK(cudaEventRecord(gp.ev_route, s));
 
-    CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
-    CK(cudaMemcpyAsync(gp.h_route_win, gp.d_route_win, sizeof(k::RoutePackWin), cudaMemcpyDeviceToHost, gp.s_d2h));
-    CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
+            CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
+            CK(cudaMemcpyAsync(gp.h_route_win, gp.d_route_win, sizeof(k::RoutePackWin), cudaMemcpyDeviceToHost,
+                               gp.s_d2h));
+            CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
+        }
+    }
 
     if (k_gpu > 0) hy::fetch_copy(gp.fxs, l.blob, 32, s);
     if (l.n_res > 0 || k_gpu > 0) {
+        LING_PROF_SCOPE(Resident);
         hy::group_experts(gp.d_ids, W, NU, c.n_expert, nullptr, 0, gp.grp_ptr, gp.grp_start, gp.grp_ent, gp.n_groups,
                           s, nullptr, o_.lane_parity ? gp.rlog : gp.d_w, gp.fxs.eptr, gp.fxs.who);
         if (!iq::gate_up(a, groups, W, s)) throw std::runtime_error("moe_win: gate_up failed");
@@ -5068,7 +5966,19 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     }
     run_shared(s);
 
-    CK(cudaEventSynchronize(gp.ev_d2h));
+    if (lgsl != nullptr) {
+        // part M: the wait for the lane's ack and the add of its rows, both on the card - nothing on the host
+        lg_wait_add(gp, *lgsl, W, s);
+        finish_add();
+        return;
+    }
+
+    // part H: the GPU is idle between the shared expert and the lane's results (see ffn_moe_decode)
+    ev(3);
+    {
+        LING_PROF_SCOPE(LaneWait);
+        CK(cudaEventSynchronize(gp.ev_d2h));
+    }
     const k::RoutePackWin& rp = *gp.h_route_win;
     std::vector<hy4::CpuEntry> entries;
     std::vector<int> entry_slots;
@@ -5085,6 +5995,18 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
             }
         }
     }
+    // part H: one trace row per window position, and this layer's VRAM hit rate
+    if (prof::gtr().on() || prof_on_) {
+        for (int t = 0; t < W; ++t) tr_stage_row(t, il, rp.ids + (size_t) t * NU, NU, l.h_slot);
+    }
+    if (prof_on_) {
+        int hits = 0;
+        for (int t = 0; t < W * NU; ++t) {
+            const int e = rp.ids[t];
+            if (e >= 0 && (size_t) e < l.h_slot.size() && l.h_slot[(size_t) e] >= 0) ++hits;
+        }
+        prof::g().add_layer_pick(il, hits, W * NU);
+    }
     if (!entries.empty()) {
         cpu_lane_picks_ += (unsigned long long) entries.size();
         if (o_.lane_parity) {
@@ -5094,96 +6016,60 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
                 std::memcpy(h_x_rep.data() + k * (size_t) E, gp.h_cur + (size_t) t * E, (size_t) E * sizeof(float));
             }
             std::vector<float> h_part_cpu(entry_slots.size() * (size_t) E, 0.0f);
-            run_cpu_entries(l, entries, h_x_rep.data(), (int) entry_slots.size(), h_part_cpu.data());
-            for (size_t k = 0; k < entry_slots.size(); ++k) {
-                CK(cudaMemcpyAsync(gp.part + (size_t) entry_slots[k] * E, h_part_cpu.data() + k * (size_t) E,
-                                   (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s));
+            {
+                LING_PROF_SCOPE(LaneCpu);
+                run_cpu_entries(l, entries, h_x_rep.data(), (int) entry_slots.size(), h_part_cpu.data());
             }
-            CK(cudaStreamSynchronize(s));
-            hy::moe_sum(gp.part, W, NU, E, gp.d_w, gp.moe, s);
+            {
+                LING_PROF_SCOPE(LaneH2d);
+                for (size_t k = 0; k < entry_slots.size(); ++k) {
+                    CK(cudaMemcpyAsync(gp.part + (size_t) entry_slots[k] * E, h_part_cpu.data() + k * (size_t) E,
+                                       (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s));
+                }
+                CK(cudaStreamSynchronize(s));
+                hy::moe_sum(gp.part, W, NU, E, gp.d_w, gp.moe, s);
+            }
         } else {
-            run_cpu_entries(l, entries, gp.h_cur, W, gp.h_cpu_out);
+            {
+                LING_PROF_SCOPE(LaneCpu);
+                run_cpu_entries(l, entries, gp.h_cur, W, gp.h_cpu_out);
+            }
+            LING_PROF_SCOPE(LaneH2d);
             CK(cudaMemcpyAsync(gp.d_cpu_out, gp.h_cpu_out, (size_t) W * E * sizeof(float), cudaMemcpyHostToDevice, s));
             hy::add(gp.moe, gp.d_cpu_out, (size_t) W * E, s);
         }
     } else if (o_.lane_parity) {
         hy::moe_sum(gp.part, W, NU, E, gp.d_w, gp.moe, s);
     }
+    ev(4);   // (closes the lane's idle pair)
 
     // Async background promotion (same race-free policy as T=1)
-    const bool pa_layer = promo_async_layer(l);
-    if ((!o_.repeatable || pa_layer) && k_gpu == 0 && l.n_res > 0 && l.n_res < c.n_expert && l.host_blobs != nullptr &&
-        l.host_pinned) {
-        if (!l.cpu_cache_ready) {
-            if ((int) l.h_owner.size() != l.n_res) l.h_owner.assign((size_t) l.n_res, -1);
-            if ((int) l.h_score.size() != c.n_expert) l.h_score.assign((size_t) c.n_expert, 0.0f);
-            for (int e = 0; e < c.n_expert; ++e) {
-                const int sl = l.h_slot[(size_t) e];
-                if (sl >= 0 && sl < l.n_res) l.h_owner[(size_t) sl] = e;
-            }
-            l.cpu_cache_ready = true;
-        }
-        const float dec_w = powf(o_.cpol.promo_decay, (float) W);
-        for (int e = 0; e < c.n_expert; ++e) l.h_score[(size_t) e] *= dec_w;
-        uint8_t active_mask[512] = {};
-        for (int i = 0; i < W * NU; ++i) {
-            const int e = rp.ids[i];
-            l.h_score[(size_t) e] += 1.0f;
-            if (e >= 0 && e < 512) active_mask[e] = 1;
-        }
-        if (!entries.empty() && l.promo_pending_e < 0 && !l.apromo.active() && tok_promo_budget_ > 0) {
-            int best_m = -1;
-            float best_ms = -1.0f;
-            for (const auto& ce : entries) {
-                if (l.h_score[(size_t) ce.e] > best_ms) {
-                    best_ms = l.h_score[(size_t) ce.e];
-                    best_m = ce.e;
-                }
-            }
-            int worst_v = -1, worst_sl = -1;
-            float worst_vs = 1e30f;
-            for (int sl = 0; sl < l.n_res; ++sl) {
-                const int ve = l.h_owner[(size_t) sl];
-                if (ve < 0 || (ve < 512 && active_mask[ve])) continue;
-                if (l.h_score[(size_t) ve] < worst_vs) {
-                    worst_vs = l.h_score[(size_t) ve];
-                    worst_v = ve;
-                    worst_sl = sl;
-                }
-            }
-            if (best_m >= 0 && worst_v >= 0 && cpol::promo_beats(best_ms, worst_vs, o_.cpol) && pa_layer) {
-                if (promo_async_issue(gp, l, best_m, worst_v, worst_sl)) --tok_promo_budget_;
-            } else if (best_m >= 0 && worst_v >= 0 && cpol::promo_beats(best_ms, worst_vs, o_.cpol)) {
-                l.h_slot[(size_t) worst_v] = -1;
-                l.h_owner[(size_t) worst_sl] = -1;
-                CK(cudaMemcpyAsync(l.fl.slot + worst_v, gp.h_neg1, sizeof(int), cudaMemcpyHostToDevice, s));
-                CK(cudaEventRecord(gp.ev_comp[0], s));
-                CK(cudaStreamWaitEvent(gp.s_copy, gp.ev_comp[0], 0));
-                if (l.sparse) {
-                    sparse_swap(gp, l, best_m, worst_v, worst_sl, gp.s_copy);
-                    l.promo_pending_hs = l.hslot[(size_t) best_m];
-                } else {
-                    CK(cudaMemcpyAsync(l.fl.vram + (size_t) worst_sl * l.blob, l.host_blobs + (size_t) best_m * l.blob,
-                                       l.blob, cudaMemcpyHostToDevice, gp.s_copy));
-                }
-                CK(cudaEventRecord(l.ev_promo, gp.s_copy));
-                l.promo_pending_e = best_m;
-                l.promo_pending_v = worst_v;
-                l.promo_pending_sl = worst_sl;
-                --tok_promo_budget_;
-            }
-        }
-    }
+    promo_layer_block(gp, l, il, W, k_gpu, rp.ids, entries);   // (k_gpu: the fetch's)
 
     finish_add();
 }
 
 void Model::decode_segment_win(int gi, int W, bool capture_safe) {
-    (void) capture_safe;
     Gpu& gp = gpus_[(size_t) gi];
     const Config& c = c_;
     const int E = c.n_embd;
     cudaStream_t s = gp.s;
+    LING_PROF_SCOPE(DecodeSeg);
+
+    // part H probes (see decode_segment): pairs per layer's attention and FFN plus one around the segment, off inside a
+    // graph capture.
+    prof_suspend_ = capture_safe;
+    const bool probe = prof_on_ && !capture_safe && !gp.prof_ev.empty();
+    const int wslot = prof_slots() - 1;
+    auto ev = [&](int slot, int which) {
+        if (!probe) return;
+        CK(cudaEventRecord(gp.prof_ev[(size_t) slot * 5 + (size_t) which], s));
+        if (which == 1) gp.prof_live[(size_t) slot] |= 1u;   // (the attention pair end: live bit 0)
+    };
+    if (probe) {
+        CK(cudaEventRecord(gp.prof_ev[(size_t) wslot * 5 + 0], s));
+        gp.prof_live[(size_t) wslot] |= 8u;
+    }
 
     if (gi == 0) {
         if (!k::emb_rows(emb_.p, emb_.type, emb_.k, gp.d_tok_win, W, gp.x, s))
@@ -5194,8 +6080,10 @@ void Model::decode_segment_win(int gi, int W, bool capture_safe) {
     for (int il = gp.l0; il < gp.l1; ++il) {
         Layer& l = layers_[(size_t) il];
         if (!normed) hy::rmsnorm(gp.x, (size_t) E, W, E, l.attn_norm, c.eps, gp.cur, (size_t) E, s, {gp.xq, gp.xd});
+        ev(il, 0);
         if (l.kda) kda_decode_win(gp, l, il, W, false);
         else mla_decode_win(gp, l, il, W, false);
+        ev(il, 1);   // (the pair 1->2 is closed at the end of ffn_moe_decode_win)
         k::add_rmsnorm_q8(gp.x, gp.out, l.ffn_norm, W, E, c.eps, gp.cur, gp.xq, gp.xd, s);
         const float* next_norm = nullptr;
         if (!o_.repeatable && !o_.lane_parity) {
@@ -5213,6 +6101,7 @@ void Model::decode_segment_win(int gi, int W, bool capture_safe) {
                     nullptr, 1.0f};
         if (!iq::mv(&j, 1, s)) throw std::runtime_error("output_win: type not supported");
     }
+    if (probe) CK(cudaEventRecord(gp.prof_ev[(size_t) wslot * 5 + 1], s));   // (bit 8 already set: the window pair)
 }
 
 const float* Model::step_window(const int* tokens, int W, int pos0) {
@@ -5220,12 +6109,23 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
     if (W <= 1) return step(tokens[0], pos0);
     if (W > kMaxWin) throw std::runtime_error("step_window requires W <= 4");
     for (int t = 0; t < W; ++t) check_token_id(tokens[t], "step_window");
+    LING_PROF_SCOPE(StepWin);
+    // part H: the window stages W routing rows; the serve loop's commit_window writes them out (it knows how many of
+    // the drafts were accepted).
+    tr_open_ = prof::gtr().on();
+    tr_w_ = W;
+    tr_pos0_ = pos0;
     promo_async_switch(o_.repeatable);
+    if (lg_active()) lg_complete_promos();   // (--lane-graph: the layer's block, at the two points of the window)
     tok_promo_budget_ = (o_.no_promo || (o_.repeatable && o_.promote_async <= 0)) ? 0 : o_.cpol.promo_budget;
     promo_rr_ = c_.n_dense_lead + ((pos0 * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
     const int ngpu = (int) gpus_.size();
-    const bool graph_ok = o_.use_graph && active_offload_ == OffloadMode::kGpu && !any_host_unpinned_ && o_.seam_dir.empty();
+    const bool lg = lg_active();
+    const bool graph_ok = o_.use_graph && (active_offload_ == OffloadMode::kGpu || lg) && !any_host_unpinned_ &&
+                          o_.seam_dir.empty();
     const int wi = W - 1;
+    bool lg_launched = false;
+    lg_rows_ = W;   // (the lane's slots hold this window's rows)
 
     for (int gi = 0; gi < ngpu; ++gi) {
         Gpu& gp = gpus_[(size_t) gi];
@@ -5235,20 +6135,41 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
         if (gi > 0) transfer_x(gi - 1, gi, W, false);
 
         if (graph_ok) {
+            if (lg) lg_refresh_graph(gp, gp.wgraph[wi], gp.wgraph_exec[wi], gp.wgraph_ready[wi], gp.lg_wsig[wi]);
             if (!gp.wgraph_ready[wi]) {
+                lg_armed_ = lg;   // (--lane-graph: record the doorbell variant)
+                lg_rows_ = W;
+                if (lg) gp.lg_wsig[wi].record(lg_kgpu_now(gp));   // (what the capture below bakes in)
                 CK(cudaStreamBeginCapture(gp.s, cudaStreamCaptureModeThreadLocal));
                 decode_segment_win(gi, W, true);
                 CK(cudaStreamEndCapture(gp.s, &gp.wgraph[wi]));
+                lg_armed_ = false;
                 CK(cudaGraphInstantiate(&gp.wgraph_exec[wi], gp.wgraph[wi], nullptr, nullptr, 0));
                 gp.wgraph_ready[wi] = true;
                 ++graph_captures_;
-                CK(cudaGraphLaunch(gp.wgraph_exec[wi], gp.s));
+                if (lg) {
+                    gp.lg_run_sig = &gp.lg_wsig[wi];
+                    lg_launch_->post(gp.wgraph_exec[wi]);
+                    lg_launched = true;
+                } else {
+                    CK(cudaGraphLaunch(gp.wgraph_exec[wi], gp.s));
+                }
+            } else if (lg) {
+                lg_rows_ = W;
+                gp.lg_run_sig = &gp.lg_wsig[wi];
+                lg_launch_->post(gp.wgraph_exec[wi]);
+                lg_launched = true;
             } else {
                 CK(cudaGraphLaunch(gp.wgraph_exec[wi], gp.s));
             }
         } else {
+            lg_armed_ = false;
             decode_segment_win(gi, W, false);
         }
+    }
+    if (lg_launched) {
+        lg_serve_window();
+        lg_issue_promos();
     }
     Gpu& gl = gpus_.back();
     set_dev(gl.dev);
@@ -5259,6 +6180,7 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
 
 void Model::commit_window(int n_accept, int W, int pos0, const int* tokens) {
     if (W <= 1) return;
+    LING_PROF_SCOPE(Commit);
     const Config& c = c_;
     const int DI = c.d_inner(), H = c.n_head;
     for (int il = 0; il < c.n_layers; ++il) {
@@ -5282,6 +6204,7 @@ void Model::commit_window(int n_accept, int W, int pos0, const int* tokens) {
         if ((int) mtp_tokens_.size() < pos0 + n_accept) mtp_tokens_.resize((size_t) (pos0 + n_accept), 0);
         for (int t = 0; t < n_accept; ++t) mtp_tokens_[(size_t) (pos0 + t)] = tokens[t];
     }
+    if (tr_open_) tr_flush_window(n_accept);   // the trace's draft rows carry the verify's verdict
 }
 
 void Model::argmax_rows(const float* logits_dev, int W, int* out_ids) {
@@ -5294,6 +6217,7 @@ void Model::argmax_rows(const float* logits_dev, int W, int* out_ids) {
 }
 
 void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
+    LING_PROF_SCOPE(PfMtp);
     if (!mtp_loaded_ || n <= 1 || mtp_pf_h_host_.size() < (size_t) (n - 1) * (size_t) c_.n_embd) {
         mtp_done_ = pos0 + std::max(0, n - 1);
         return;
@@ -5430,6 +6354,7 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
     if (draft_logits_out) draft_logits_out->clear();
     if (!mtp_loaded_ || max_k <= 0 || base_pos <= 0) return;
     wait_warmup();
+    LING_PROF_SCOPE(MtpDraft);
     check_token_id(base_tok, "mtp_draft");
     Gpu& gl = gpus_.back();
     const int E = c_.n_embd;
@@ -5437,6 +6362,7 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
     const int lo = std::max(mtp_done_, std::max(0, base_pos - MtpWeights::kRing + 1));
     for (int p = lo; p < base_pos - 1; ++p) {
         if (p + 1 >= (int) mtp_tokens_.size()) break;
+        LING_PROF_SCOPE(MtpCatch);
         const float* h_p = mtp_.hring + (size_t) (p % MtpWeights::kRing) * E;
         const int next_t = mtp_tokens_[(size_t) (p + 1)];
         if (o_.mtp_catchup_kv) mtp_kv_row(h_p, next_t, p + 1);
@@ -5472,6 +6398,8 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
         k::top1_prob_f32(lg, c_.vocab, gl.d_arg_val, gl.d_arg_idx, gl.d_top_pair, gl.s);
         CK(cudaMemcpyAsync(gl.h_top_pair, gl.d_top_pair, 2 * sizeof(float), cudaMemcpyDeviceToHost, gl.s));
         CK(cudaStreamSynchronize(gl.s));
+        if (prof_on_) prof_gpu_readout();   // (the MTP block's pairs end here, at its own sync)
+        fx_collect(gl);                      // (the MTP block's hit count, when it is a GPU-fetch layer)
         int id = 0;
         std::memcpy(&id, &gl.h_top_pair[0], sizeof(int));
         const float prob = gl.h_top_pair[1];
@@ -5540,13 +6468,22 @@ void Model::mtp_kv_row(const float* h_nextn_dev, int next_token, int pos) {
 }
 
 const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) {
+    LING_PROF_SCOPE(MtpStep);   // (part H: the whole draft step, its preparation included)
     mtp_prepare(h_nextn_dev, next_token, pos);
     Gpu& gl = gpus_.back();
     const Config& c = c_;
     const int E = c.n_embd;
     const int start = spec::window_start(pos, o_.mtp_window);
     if (start) k::set_step(gl.d_step, next_token, pos, pos + 1 - start, rope_delta_, gl.s);
+    // part H: the MTP block is a layer of its own in the probes (slot n_layers); its FFN pair is closed inside
+    // ffn_moe_decode, which the MTP block calls with il == n_layers.
+    const bool probe = prof_on_ && !prof_suspend_ && !gl.prof_ev.empty();
+    if (probe) CK(cudaEventRecord(gl.prof_ev[(size_t) c.n_layers * 5 + 0], gl.s));
     mla_decode(gl, mtp_.layer, c.n_layers, false, true, start);
+    if (probe) {
+        CK(cudaEventRecord(gl.prof_ev[(size_t) c.n_layers * 5 + 1], gl.s));
+        gl.prof_live[(size_t) c.n_layers] |= 1u;
+    }
     hy::rmsnorm(gl.x, (size_t) E, 1, E, mtp_.layer.ffn_norm, c.eps, gl.cur, (size_t) E, gl.s, {gl.xq, gl.xd});
     ffn_moe_decode(gl, mtp_.layer, c.n_layers, false);
 
@@ -5591,6 +6528,10 @@ TierStats Model::stats() const {
     st.promo_async_switched = pa_switched_;
     st.promo_async_dropped = pa_dropped_;
     st.promo_async_no_buf = pa_no_buf_;
+    st.lane_graph_windows = lg_windows_;
+    st.lane_graph_served = lg_served_;
+    st.lane_graph_timeouts = lg_timeouts_;
+    st.lane_graph_stream_waits = lg_wait_stream_ ? 1 : 0;
     return st;
 }
 

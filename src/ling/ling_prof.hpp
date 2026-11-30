@@ -2,12 +2,13 @@
 //
 // Two independent switches, each read once from the environment (never re-read: the run's mode is fixed at start):
 //
-//   LING_PROF=1          one line "ling prof:" per request on stderr: ms per window and per token for every phase,
-//                        the window/token counts, the drafts offered and accepted split by source (MTP / prompt
-//                        lookup), the VRAM hit rate per layer, promotions per token and the GPU's idle time while
-//                        the CPU lane computed.  The GPU phases (attn_mla, attn_kda, moe, lane_idle, window) come
-//                        from cudaEvent pairs recorded by the model and read at the window's end; the rest are host
-//                        wall times of the phase (enqueue plus whatever it blocks on).
+//   LING_PROF=1          one line "ling prof:" per request on stderr: the decode phases as ms per window and per
+//                        token, the prompt's phases as ms per 1000 prompt tokens (with the expert stream's MiB), the
+//                        window/token counts, the drafts offered and accepted split by source (MTP / prompt lookup),
+//                        the VRAM hit list per layer, promotions per token and the GPU's idle time while the CPU
+//                        lane computed.  The GPU phases (attn_mla, attn_kda, moe, lane_idle, win_gpu) come from
+//                        cudaEvent pairs recorded by the model and read at the window's end; the rest are host wall
+//                        times of the phase (enqueue plus whatever it blocks on).
 //   LING_TRACE=<file>    a binary trace, one record per position: phase, window, accepted flag and, for every MoE
 //                        layer, its routed expert ids with a resident/miss bit (tools/ling_trace.py reads it).
 //                        LING_TRACE_MAX_MB (default 512) caps a file; a full file rotates to "<file>.1".
@@ -147,6 +148,26 @@ inline const char* phase_name(Ph p) {
     }
 }
 
+// The prompt's buckets: a prompt is one or a few macro blocks, not a "window", so the line gives them ms per 1000
+// prompt tokens instead of ms per window (a 140k prefill would otherwise swamp the per-window figures).
+inline bool is_prefill_phase(Ph p) {
+    switch (p) {
+        case Ph::Prefill:
+        case Ph::PfAttnMla:
+        case Ph::PfAttnKda:
+        case Ph::PfMoe:
+        case Ph::PfStream:
+        case Ph::PfLane:
+        case Ph::PfWarm:
+        case Ph::PfSnap:
+        case Ph::PfMtp:
+        case Ph::Segment:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Which buckets are GPU-measured (event pairs) - the line marks them "(gpu)".
 inline bool is_gpu_phase(Ph p) {
     return p == Ph::AttnMla || p == Ph::AttnKda || p == Ph::Moe || p == Ph::LaneIdle || p == Ph::WinGpu;
@@ -173,6 +194,7 @@ public:
         req_.store(0, std::memory_order_relaxed);
         wins_.store(0, std::memory_order_relaxed);
         tokens_.store(0, std::memory_order_relaxed);
+        pf_tokens_.store(0, std::memory_order_relaxed);
         draft_offers_[0].store(0, std::memory_order_relaxed);
         draft_offers_[1].store(0, std::memory_order_relaxed);
         draft_taken_[0].store(0, std::memory_order_relaxed);
@@ -210,6 +232,10 @@ public:
         wins_.fetch_add(1, std::memory_order_relaxed);
         tokens_.fetch_add((uint64_t) (tokens > 0 ? tokens : 0), std::memory_order_relaxed);
     }
+
+    // Prompt tokens of this request (the scale of the prefill buckets).
+    void add_prompt_tokens(uint64_t n) { pf_tokens_.fetch_add(n, std::memory_order_relaxed); }
+    uint64_t prompt_tokens() const { return pf_tokens_.load(std::memory_order_relaxed); }
 
     // Offered/accepted drafts of one verify window: source 0 = MTP, 1 = prompt lookup.
     void add_draft(bool lookup, int offered, int accepted) {
@@ -257,21 +283,35 @@ public:
         const uint64_t w = windows(), t = tokens();
         const double wd = w > 0 ? (double) w : 1.0;
         const double td = t > 0 ? (double) t : 1.0;
+        const uint64_t pf = prompt_tokens();
+        const double pfd = pf > 0 ? (double) pf / 1000.0 : 0.0;   // (per 1000 prompt tokens)
         const uint64_t wall_ns = ns(Ph::Step) + ns(Ph::StepWin);
         char buf[4096];
         int at = std::snprintf(buf, sizeof buf,
-                               "ling prof: req=%llu win=%llu tok=%llu tok/win=%.2f win_ms=%.2f tok_ms=%.2f | phases "
-                               "ms/win,ms/tok:",
+                               "ling prof: req=%llu win=%llu tok=%llu pf=%llu tok/win=%.2f win_ms=%.2f tok_ms=%.2f | "
+                               "decode ms/win,ms/tok:",
                                (unsigned long long) req_.load(std::memory_order_relaxed), (unsigned long long) w,
-                               (unsigned long long) t, t > 0 ? (double) t / wd : 0.0,
+                               (unsigned long long) t, (unsigned long long) pf, t > 0 ? (double) t / wd : 0.0,
                                w > 0 ? (double) wall_ns / 1e6 / wd : 0.0, (double) wall_ns / 1e6 / td);
         for (size_t i = 0; i < kPhases && at > 0 && at < (int) sizeof buf; ++i) {
             const Ph p = (Ph) i;
-            if (p == Ph::Count || count(p) == 0) continue;
+            if (p == Ph::Count || count(p) == 0 || is_prefill_phase(p)) continue;
             const uint64_t v = is_gpu_phase(p) ? gpu_ns(p) : ns(p);
             at += std::snprintf(buf + at, sizeof buf - (size_t) at, " %s%s=%.2f,%.2f", phase_name(p),
                                 is_gpu_phase(p) ? "(gpu)" : "", (double) v / 1e6 / wd, (double) v / 1e6 / td);
         }
+        if (at > 0 && at < (int) sizeof buf)
+            at += std::snprintf(buf + at, sizeof buf - (size_t) at, " | prefill ms/1k-pf-tok:");
+        for (size_t i = 0; i < kPhases && at > 0 && at < (int) sizeof buf; ++i) {
+            const Ph p = (Ph) i;
+            if (p == Ph::Count || count(p) == 0 || !is_prefill_phase(p)) continue;
+            const uint64_t v = ns(p);
+            at += std::snprintf(buf + at, sizeof buf - (size_t) at, " %s=%.2f", phase_name(p),
+                                pfd > 0.0 ? (double) v / 1e6 / pfd : 0.0);
+        }
+        if (at > 0 && at < (int) sizeof buf)
+            at += std::snprintf(buf + at, sizeof buf - (size_t) at, " | pf_stream=%.1f MiB",
+                                (double) bytes(Ph::PfStream) / 1048576.0);
         if (at > 0 && at < (int) sizeof buf)
             at += std::snprintf(buf + at, sizeof buf - (size_t) at, " | draft: win=%llu acc=%llu off=%llu (mtp %llu/%llu, "
                                                                    "lookup %llu/%llu) | promo/tok=%.3f | hits:",
@@ -299,6 +339,7 @@ private:
     std::atomic<uint64_t> req_{0};
     std::atomic<uint64_t> wins_{0};
     std::atomic<uint64_t> tokens_{0};
+    std::atomic<uint64_t> pf_tokens_{0};
     std::atomic<uint64_t> draft_offers_[2]{};
     std::atomic<uint64_t> draft_taken_[2]{};
     std::atomic<uint64_t> draft_wins_{0};
