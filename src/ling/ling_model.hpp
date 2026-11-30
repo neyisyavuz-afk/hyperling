@@ -188,6 +188,11 @@ public:
     int max_ctx() const { return o_.ctx; }
     int prefill_block() const { return prefill_block_; }
     size_t kda_snapshot_bytes() const;
+    // What the prompt path holds on the host right now (the drafter's segments and its token list); LING_MEMTRACE
+    // prints it next to the restore points' bytes, so a long run's growth can be attributed.
+    size_t prompt_host_bytes() const {
+        return mtp_pf_h_host_.size() * sizeof(float) + mtp_tokens_.size() * sizeof(int);
+    }
     int prefill_chunk_size() const { return gpus_.empty() ? o_.prefill_chunk : gpus_[0].pf_cap; }
 
     using KdaSnapshot = sys::RestoreSnapshotData;
@@ -497,7 +502,7 @@ private:
     std::string last_kernel_;
 
     void* dev_alloc(Gpu& g, size_t bytes);
-    void kv_reuse_begin(int pos0, int n);   // a prompt's kept K/V tiles: sized from free VRAM (or none)
+    void kv_reuse_begin(int pos0, int n, bool mtp_device_stage);   // a prompt's kept K/V tiles: sized from free VRAM (or none)
     void kv_reuse_release();
     void* host_alloc(Gpu& g, size_t bytes);
     void set_dev(int dev);
@@ -529,6 +534,25 @@ private:
     void ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr);
     void ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr);
     void mtp_prefill_prompt(const int* tokens, int n, int pos0);
+
+    // The drafter's prompt catch-up reads a macro block's final hidden states where the block computed them (pfmem::
+    // pair_span) - a tile of P tokens of device scratch for the whole prompt, not a host copy of its hidden states
+    struct MtpStage {
+        void* buf = nullptr;   // one allocation, carved into the pieces below
+        float* hn = nullptr;   // out_norm(x) of the tile
+        float* emb = nullptr;  // the next token's embedding
+        float* eh = nullptr;   // [enorm(emb) | hnorm(hn)], 2 * n_embd
+        uint16_t* eh16 = nullptr;
+        float* x2 = nullptr;   // eh_proj(eh)
+        float* n1 = nullptr;   // attn_norm(x2)
+        uint16_t* n16 = nullptr;
+        float* kv = nullptr;   // wkva(n1), kv_lora + n_rot
+        bool active() const { return buf != nullptr; }
+    };
+    MtpStage mtp_stage_;
+    void mtp_stage_alloc(Gpu& gl, int P);
+    void mtp_stage_release();
+    void mtp_stage_block(Gpu& gl, const float* h_dev, const int* tokens, int pos0, int n, int block_start, int B);
 
     void gemm_mat(Gpu& gp, const Mat& m, const uint16_t* a16, int T, float* out_f32);
     struct MacroBufs {

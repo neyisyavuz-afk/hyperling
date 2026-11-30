@@ -7,10 +7,12 @@
 //   6. DirectGgufReader O_DIRECT + buffered + deterministic fallback + /dev/shm tmpfs
 //   7. GGUF fingerprint: same size + same first 64 KiB but different quant bytes / tensor table never collide
 //   8. Full-precision (F32 / F16 / BF16) dense matrices -> Q8_0 at load (ling_dense.hpp)
+//   9. The prefill path's host memory: the drafter's catch-up pairs and the SSD tier's read stage (ling_prefill_mem.hpp)
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
+#include "ling_prefill_mem.hpp"
 #include "ling_restore.hpp"
 #include "ling_snapring.hpp"
 #include "ling_sys.hpp"
@@ -835,6 +837,97 @@ static void test_kv_reuse_plan() {
     std::printf("PASS test_kv_reuse_plan\n");
 }
 
+static void test_prefill_host_memory() {
+    namespace M = ling::pfmem;
+    // --- the drafter's catch-up pairs: block by block the same n - 1 positions a whole-prompt pass stored ---
+    M::PairSpan s = M::pair_span(0, 8, 0, 8);   // one block over the whole prompt
+    EXPECT(s.p0 == 1 && s.p1 == 7 && s.count() == 7, "one block: %d..%d", s.p0, s.p1);
+    int seen = 0;
+    for (int blk = 0; blk < 2; ++blk) {   // two blocks of 4: 1..4 then 5..7, no gap and no overlap
+        const M::PairSpan b = M::pair_span(blk * 4, 4, 0, 8);
+        EXPECT(b.p0 == blk * 4 + 1, "block %d starts at %d", blk, b.p0);
+        EXPECT(b.count() == (blk == 0 ? 4 : 3), "block %d count %d", blk, b.count());
+        seen += b.count();
+    }
+    EXPECT(seen == 7, "blocks together store %d pairs, not n - 1", seen);
+    // a serve segment deep in the context: positions pos0 + 1 .. pos0 + n - 1
+    s = M::pair_span(16384, 16384, 16384, 16384);
+    EXPECT(s.p0 == 16385 && s.p1 == 32767 && s.count() == 16383, "segment pairs %d..%d", s.p0, s.p1);
+    // the block that ends the prompt stores one position fewer (its last token has no next token)
+    s = M::pair_span(12, 3, 10, 5);
+    EXPECT(s.p0 == 13 && s.p1 == 14 && s.count() == 2, "last block %d..%d", s.p0, s.p1);
+    // the block after the prompt's last pair stores nothing, and a one-token prompt has no pair at all
+    EXPECT(M::pair_span(15, 3, 10, 5).count() == 0, "past the last pair");
+    EXPECT(M::pair_span(0, 1, 0, 1).count() == 0, "one-token prompt");
+    EXPECT(M::pair_span(0, 0, 0, 8).count() == 0, "empty block");
+
+    // --- the host mirror this replaces: 10 KiB a token at n_embd 2560, 2.6 GiB for a 258K prompt ---
+    EXPECT(M::host_mirror_bytes(1, 2560) == 10240, "per token %zu", M::host_mirror_bytes(1, 2560));
+    EXPECT(M::host_mirror_bytes(258000, 2560) == 2641920000ull, "258K prompt %zu", M::host_mirror_bytes(258000, 2560));
+    EXPECT(M::host_mirror_bytes(0, 2560) == 0, "empty prompt");
+
+    // --- the catch-up's device scratch: (4 + 2) floats + 3 halves a token * n_embd, plus the projected latent ---
+    const size_t per_tok = 2560 * (6 * sizeof(float) + 3 * sizeof(uint16_t)) + (512 + 64) * sizeof(float);
+    EXPECT(M::stage_bytes(1, 2560, 512, 64) == per_tok, "stage per token %zu vs %zu", M::stage_bytes(1, 2560, 512, 64),
+           per_tok);
+    EXPECT(M::stage_bytes(2048, 2560, 512, 64) == 2048 * per_tok, "stage for one tile");
+    EXPECT(M::stage_bytes(2048, 2560, 512, 64) < 1ull << 28, "a tile stays under 256 MiB");
+    EXPECT(M::stage_bytes(0, 2560, 512, 64) == 0 && M::stage_bytes(8, 0, 512, 64) == 0, "degenerate shapes");
+
+    // --- the SSD tier's read stage: kept while layers are alike, given back on a clear drop ---
+    const size_t MiB = 1ull << 20;
+    EXPECT(!M::ssd_stage_release(200 * MiB, 180 * MiB), "a small change keeps the stage");
+    EXPECT(!M::ssd_stage_release(200 * MiB, 60 * MiB), "just under a quarter keeps the stage");
+    EXPECT(M::ssd_stage_release(400 * MiB, 40 * MiB), "a tenth of the stage is given back");
+    EXPECT(M::ssd_stage_release(1400 * MiB, 180 * MiB), "a whole layer's misses are not held for later layers");
+    EXPECT(!M::ssd_stage_release(48 * MiB, 1 * MiB), "a small stage is not churned token by token");
+    EXPECT(!M::ssd_stage_release(0, 0), "nothing kept");
+    std::printf("PASS test_prefill_host_memory\n");
+}
+
+// The serve loop reads a long prompt in segments cut every 16K tokens (ling_main.cu), and each segment in macro
+// blocks.  With the drafter's catch-up on the device every block stores its own pairs, so the segments and blocks
+// together must store the n - 1 pairs the old whole-prompt pass stored - no position twice and no position but a
+// segment's last one missing: that one pair (hidden at pos0+n-1, token at pos0+n, which belongs to the next segment)
+// is not stored today, exactly as it was not stored before (mtp_prefill_prompt's pairs = n - 1 per segment), and the
+// drafter pays for it only in draft acceptance, never in the answer (the target verifies every draft).
+static void test_mtp_pair_coverage_over_a_request() {
+    namespace M = ling::pfmem;
+    const int n = 20000;                      // one request, longer than one 16K cut
+    std::vector<int> segments;                // (segment end positions: every 16K, then the prompt)
+    for (int c = 16384; c < n; c += 16384) segments.push_back(c);
+    segments.push_back(n);
+    for (int block : {2048, 4096, 8192, 16384, 40000}) {   // (the macro blocks the plan can pick)
+        std::vector<int> hits((size_t) n, 0);
+        int pos0 = 0;
+        for (int seg_end : segments) {
+            const int seg_n = seg_end - pos0;
+            for (int off = 0; off < seg_n; off += block) {
+                const int B = std::min(block, seg_n - off);
+                const M::PairSpan sp = M::pair_span(pos0 + off, B, pos0, seg_n);
+                for (int p = sp.p0; p <= sp.p1; ++p) ++hits[(size_t) p];
+            }
+            pos0 = seg_end;
+        }
+        int missing = 0, twice = 0, missing_at_boundary = 0;
+        for (int p = 1; p < n; ++p) {
+            if (hits[(size_t) p] == 0) {
+                ++missing;
+                if (std::find(segments.begin(), segments.end(), p) != segments.end()) ++missing_at_boundary;
+            } else if (hits[(size_t) p] > 1) {
+                ++twice;
+            }
+        }
+        EXPECT(twice == 0, "block %d: %d positions stored twice", block, twice);
+        EXPECT(missing == missing_at_boundary, "block %d: %d of %d gaps are not at a segment boundary", block,
+               missing - missing_at_boundary, missing);
+        EXPECT(missing == (int) segments.size() - 1, "block %d: %d gaps for %zu segments", block, missing,
+               segments.size());
+        EXPECT(hits[0] == 0, "block %d stored position 0", block);
+    }
+    std::printf("PASS test_mtp_pair_coverage_over_a_request\n");
+}
+
 static void test_drafting_values() {
     namespace D = ling::drafting;
     for (const char* v : {"on", "mtp", "1"}) {
@@ -1105,6 +1198,8 @@ int main() {
     test_moe_tiles_bound_rows();
     test_drafting_values();
     test_kv_reuse_plan();
+    test_prefill_host_memory();
+    test_mtp_pair_coverage_over_a_request();
     test_numa_helpers();
     test_direct_reader();
     test_os_layer();

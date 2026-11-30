@@ -1053,6 +1053,32 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     uint64_t req_counter = 0;
     std::string line;
 
+    // Host memory a long run adds, attributed (LING_MEMTRACE=1): the restore points' bytes, what the prompt path
+    // holds, and the process' RSS - so a run's growth can be assigned instead of guessed at.
+    static const bool memtrace = [] {
+        const char* e = std::getenv("LING_MEMTRACE");
+        return e != nullptr && e[0] != '0';
+    }();
+    auto snaps_bytes = [&]() -> size_t {
+        size_t b = 0;
+        for (const auto& s : snaps) {
+            b += s.tokens.size() * sizeof(int);
+            for (const auto& v : s.states) b += v.size() * sizeof(float);
+            for (const auto& v : s.convs) b += v.size() * sizeof(float);
+            for (const auto& v : s.mla_lat) b += v.size();
+            for (const auto& v : s.mla_kpe) b += v.size() * sizeof(uint16_t);
+        }
+        return b;
+    };
+    auto trace_mem = [&](const char* at) {
+        if (!memtrace) return;
+        std::fprintf(stderr,
+                     "ling mem: %s rss=%.2fGiB restore_points=%zu:%.2fGiB prompt_host=%.1fMiB live_tokens=%zu\n", at,
+                     (double) ling::sys::process_rss_bytes() / (double) (1ULL << 30), snaps.size(),
+                     (double) snaps_bytes() / (double) (1ULL << 30),
+                     (double) model.prompt_host_bytes() / (double) (1ULL << 20), live_tokens.size());
+    };
+
     while (!g_sig_quit.load() && in.next(line)) {
         if (line == "QUIT") break;
         if (line == "VLEND") {
@@ -1287,6 +1313,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         live_tokens = r.ids;
         live_pics = req_pic_sig;
         push_snap(live_tokens, live_pics, !rdir.empty());
+        trace_mem("prompt");
 
         const ling::TierStats st0 = model.stats();
         ++req_counter;
@@ -1536,6 +1563,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
 
         if (produced > 0 && (produced & 7) != 0) emit_stat();
         push_snap(live_tokens, live_pics, false);
+        trace_mem("end");
 
         const double decode_ms = now_ms() - t1;
         const ling::TierStats st1 = model.stats();

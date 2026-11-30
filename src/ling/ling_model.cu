@@ -7,6 +7,7 @@
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_parity.hpp"
+#include "ling_prefill_mem.hpp"
 #include "ling_sys.hpp"
 #include "ds4_iq.cuh"
 #include "hy4_kernels.cuh"
@@ -19,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <regex>
@@ -2026,9 +2028,24 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
         for (const auto& ce : entries) {
             if (std::find(uniq.begin(), uniq.end(), ce.e) == uniq.end()) uniq.push_back(ce.e);
         }
-        thread_local std::vector<uint8_t> ssd_buf;
-        ssd_buf.resize(uniq.size() * l.blob);
-        uint8_t* ssd_p = ssd_buf.data();
+        // The SSD tier's read stage: one buffer per calling thread, reused from call to call, so a decode does not
+        // read a layer's misses into a fresh allocation every token.  A layer whose misses were far wider than the
+        // next one's gives the difference back (pfmem::ssd_stage_release) instead of holding a whole tier's worth of
+        // expert bytes for the rest of the run.
+        struct SsdStage {
+            uint8_t* p = nullptr;
+            size_t cap = 0;
+            ~SsdStage() { std::free(p); }
+        };
+        thread_local SsdStage stage;
+        const size_t need = uniq.size() * l.blob;
+        if (stage.cap < need || pfmem::ssd_stage_release(stage.cap, need)) {
+            std::free(stage.p);
+            stage.p = need > 0 ? (uint8_t*) std::malloc(need) : nullptr;
+            stage.cap = stage.p != nullptr ? need : 0;
+            if (stage.p == nullptr) throw std::bad_alloc();
+        }
+        uint8_t* ssd_p = stage.p;
         std::atomic<bool> io_ok{true};
         auto rd = [&, ssd_p](int idx) {
             if (!read_expert_blob(l, uniq[(size_t) idx], ssd_p + (size_t) idx * l.blob)) io_ok.store(false);
@@ -2046,7 +2063,7 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
         if (o_.lane_parity && par::supported(l.etg) && par::supported(l.etd)) {
             std::vector<const uint8_t*> gp_v(uniq.size()), up_v(uniq.size()), dp_v(uniq.size());
             for (size_t i = 0; i < uniq.size(); ++i) {
-                const uint8_t* b = ssd_buf.data() + i * l.blob;
+                const uint8_t* b = ssd_p + i * l.blob;
                 gp_v[i] = b + l.tr[0];
                 up_v[i] = b + l.tr[1];
                 dp_v[i] = b + l.tr[2];
@@ -2055,9 +2072,9 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
                                     dp_v.data(), x, T, out);
         } else {
             hy4::CpuExperts tmp = l.cex;
-            tmp.gate = ssd_buf.data() + l.tr[0];
-            tmp.up = ssd_buf.data() + l.tr[1];
-            tmp.down = ssd_buf.data() + l.tr[2];
+            tmp.gate = ssd_p + l.tr[0];
+            tmp.up = ssd_p + l.tr[1];
+            tmp.down = ssd_p + l.tr[2];
             tmp.step = l.blob;
             hy4::cpu_experts(*lane_, tmp, remapped, x, T, out);
         }
@@ -3513,7 +3530,7 @@ void Model::kv_reuse_release() {
     }
 }
 
-void Model::kv_reuse_begin(int pos0, int n) {
+void Model::kv_reuse_begin(int pos0, int n, bool mtp_device_stage) {
     kv_reuse_release();
     static const bool off = [] {
         const char* e = std::getenv("LING_KV_REUSE");
@@ -3542,9 +3559,13 @@ void Model::kv_reuse_begin(int pos0, int n) {
             continue;
         }
         // What this prompt still allocates itself: the M-RoPE table, and the drafter's prompt buffers on the last GPU
+        // (its catch-up's device scratch, one tile of pf_cap tokens - or, where the hidden states are mirrored on the
+        // host instead, the drafter's own per-tile buffers)
         size_t keep = reserve_b + (size_t) 3 * (size_t) n * sizeof(int);
-        if (mtp_loaded_ && gi == (int) gpus_.size() - 1)
-            keep += (size_t) gp.pf_cap * (size_t) E * (2 * 4 + 2 * 2 + 4 + 4);
+        if (mtp_loaded_ && gi == (int) gpus_.size() - 1) {
+            keep += mtp_device_stage ? pfmem::stage_bytes(gp.pf_cap, E, c.kv_lora, c.n_rot)
+                                     : (size_t) gp.pf_cap * (size_t) E * (2 * 4 + 2 * 2 + 4 + 4);
+        }
         const kv_reuse::Plan pl = kv_reuse::plan(n_mla, c.n_head, c.qk_nope, c.v_head, pos0, n, gp.pf_cap, fb, keep, tb);
         if (pl.tiles_per_layer <= 0) continue;
         void* buf = nullptr;
@@ -3621,16 +3642,8 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) free_before_gib[(size_t) gi] = (double) fb / (double) (1ULL << 30);
     }
     // Expanded K/V tiles of earlier chunks kept for the later ones, in VRAM the plan left free; freed when the prompt
-    // ends (every return and exception), so decode and the expert pool never see it
-    kv_reuse_begin(pos0, n);
-    struct KvReuseEnd {
-        Model* m;
-        ~KvReuseEnd() { m->kv_reuse_release(); }
-    } kv_reuse_end{this};
-    if (mtp_loaded_) {
-        mtp_pf_h_host_.assign((size_t) n * (size_t) E, 0.0f);
-        mtp_pf_pos0_ = pos0;
-    }
+    // ends (every return and exception), so decode and the expert pool never see it.  Planned further down, once the
+    // macro-block size and the drafter's own per-prompt buffers are known (keeping room for them).
 
     // Build 3D M-RoPE position table [3][n] if this prompt has multimodal images (body-diagonal symmetry).
     bool use_mrope = false;
@@ -3792,6 +3805,46 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
     const int n_blocks = (n + B_max - 1) / B_max;
     const bool use_stage_pipe = (ngpu >= 2 && n_blocks >= 2 && has_pipe_x && all_logits_host == nullptr && !o_.ep_prefill);
 
+    // The drafter's prompt catch-up (blk.42's latent cache over the prompt): a macro block hands its token pairs
+    // (pfmem::pair_span) straight from the device buffer the trunk computed its hidden states in, so a prompt's
+    // hidden states never go through the host.  The multi-GPU stage pipeline is the exception - each stage runs in a
+    // thread of its own and the embedding matrix lives on GPU 0 only - there the segment's normalized hidden states
+    // are still mirrored on the host and the catch-up runs at its end (mtp_prefill_prompt).
+    // Both are freed with the prompt, on every return and exception (prompt_bufs).  LING_MTP_PF_HOST=1 keeps the old
+    // host mirror in place (an A/B on the card: same prompt, both paths, the same draft acceptance and text).
+    static const bool mtp_host_mirror_forced = [] {
+        const char* e = std::getenv("LING_MTP_PF_HOST");
+        return e != nullptr && e[0] == '1';
+    }();
+    const bool mtp_stage_wanted = mtp_loaded_ && !use_stage_pipe && !mtp_host_mirror_forced;
+    bool mtp_inline = false;
+    struct PromptBufs {
+        Model* m;
+        bool stage = false, host = false;
+        ~PromptBufs() {
+            if (stage) m->mtp_stage_release();
+            if (host) {
+                m->mtp_pf_h_host_.clear();
+                m->mtp_pf_h_host_.shrink_to_fit();
+            }
+        }
+    } prompt_bufs{this, false, false};
+    struct KvReuseEnd {
+        Model* m;
+        ~KvReuseEnd() { m->kv_reuse_release(); }
+    } kv_reuse_end{this};
+    kv_reuse_begin(pos0, n, mtp_stage_wanted);
+    if (mtp_stage_wanted) {
+        mtp_stage_alloc(gpus_.back(), P);
+        prompt_bufs.stage = mtp_stage_.active();
+        mtp_inline = mtp_stage_.active();
+    }
+    if (mtp_loaded_ && !mtp_inline) {
+        mtp_pf_h_host_.assign((size_t) n * (size_t) E, 0.0f);
+        mtp_pf_pos0_ = pos0;
+        prompt_bufs.host = true;
+    }
+
     auto run_gpu_stage = [&](int gi, int off, int B, bool is_last, float* x_buf) {
         Gpu& gp = gpus_[(size_t) gi];
         std::vector<MacroBufs> local_mb = mbufs;
@@ -3842,7 +3895,11 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                 ffn_moe_prefill_macro(gi, l, il, B, is_last, layer_borrowed[(size_t) il], local_mb);
             }
         }
-        if (gi == ngpu - 1 && mtp_loaded_ && mtp_pf_h_host_.size() >= (size_t) (off + B) * (size_t) E) {
+        if (gi == ngpu - 1 && mtp_inline) {
+            // the block's own token pairs, straight from the hidden states in x_buf (no host round trip)
+            set_dev(gp.dev);
+            mtp_stage_block(gp, x_buf, tokens, pos0, n, cp0, B);
+        } else if (gi == ngpu - 1 && mtp_loaded_ && mtp_pf_h_host_.size() >= (size_t) (off + B) * (size_t) E) {
             set_dev(gp.dev);
             for (int t0 = 0; t0 < B; t0 += P) {
                 const int T = std::min(P, B - t0);
@@ -4128,7 +4185,8 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
     if (mtp_loaded_) {
         if ((int) mtp_tokens_.size() < pos0 + n) mtp_tokens_.resize((size_t) (pos0 + n), 0);
         for (int i = 0; i < n; ++i) mtp_tokens_[(size_t) (pos0 + i)] = tokens[i];
-        mtp_prefill_prompt(tokens, n, pos0);
+        if (mtp_inline) mtp_done_ = pos0 + n - 1;   // (every pair of the segment went to the drafter's cache)
+        else mtp_prefill_prompt(tokens, n, pos0);
     }
     {
         const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf_start).count();
@@ -4148,9 +4206,11 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         const double idle_pct = pf_ms > 0.0 ? std::min(100.0, 100.0 * warm_ms / pf_ms) : 0.0;
         std::fprintf(stderr,
                      "ling prompt: tok=%d pos0=%d B=%d P=%d total=%.1fms (compute=%.1fms warm=%.1fms, %.1f t/s) "
-                     "free_vram_before=[%s] free_vram_after=[%s] idle=%.1f%%\n",
+                     "free_vram_before=[%s] free_vram_after=[%s] idle=%.1f%% rss=%.2fGiB mtp=%s\n",
                      n, pos0, B_max, P, pf_ms, std::max(0.0, pf_ms - warm_ms), warm_ms,
-                     pf_ms > 0.0 ? 1000.0 * (double) n / pf_ms : 0.0, vbefore.str().c_str(), vafter.str().c_str(), idle_pct);
+                     pf_ms > 0.0 ? 1000.0 * (double) n / pf_ms : 0.0, vbefore.str().c_str(), vafter.str().c_str(), idle_pct,
+                     (double) sys::process_rss_bytes() / (double) (1ULL << 30),
+                     mtp_loaded_ ? (mtp_inline ? "device" : "host-mirror") : "off");
         if (n >= 1024 && B_max < 512) {
             std::fprintf(stderr, "ling prompt: WARNING tiny prefill window (B=%d for n=%d tokens)\n", B_max, n);
         }
@@ -4661,6 +4721,83 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
     mtp_pf_h_host_.clear();
     mtp_pf_h_host_.shrink_to_fit();
     mtp_done_ = pos0 + pairs;
+}
+
+// ------------------------------ The drafter's prompt catch-up on the device ------------------------------
+
+// One tile's worth of device scratch for mtp_stage_block: a prompt's hidden states are handed over where the trunk
+// computed them, so the only buffers are hn / emb / eh / eh16 / x2 / n1 / n16 / kv for pf_cap tokens (pfmem::
+// stage_bytes).  One allocation, carved 256-byte aligned; released with the prompt (mtp_stage_release).
+void Model::mtp_stage_alloc(Gpu& gl, int P) {
+    mtp_stage_release();
+    const Config& c = c_;
+    const size_t bytes = pfmem::stage_bytes(P, c.n_embd, c.kv_lora, c.n_rot);
+    if (bytes == 0) return;
+    set_dev(gl.dev);
+    void* p = nullptr;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) {   // (the caller mirrors the hidden states on the host instead)
+        cudaGetLastError();
+        return;
+    }
+    uint8_t* cur = (uint8_t*) p;
+    auto take = [&](size_t n) -> void* {
+        void* r = cur;
+        cur += (n + 255u) & ~(size_t) 255u;
+        return r;
+    };
+    const size_t pd = (size_t) std::max(1, P), e = (size_t) c.n_embd;
+    mtp_stage_.buf = p;
+    mtp_stage_.hn = (float*) take(pd * e * sizeof(float));
+    mtp_stage_.emb = (float*) take(pd * e * sizeof(float));
+    mtp_stage_.x2 = (float*) take(pd * e * sizeof(float));
+    mtp_stage_.n1 = (float*) take(pd * e * sizeof(float));
+    mtp_stage_.eh = (float*) take(pd * 2 * e * sizeof(float));
+    mtp_stage_.eh16 = (uint16_t*) take(pd * 2 * e * sizeof(uint16_t));
+    mtp_stage_.n16 = (uint16_t*) take(pd * e * sizeof(uint16_t));
+    mtp_stage_.kv = (float*) take(pd * ((size_t) c.kv_lora + (size_t) c.n_rot) * sizeof(float));
+}
+
+void Model::mtp_stage_release() {
+    if (mtp_stage_.buf == nullptr) return;
+    Gpu& gl = gpus_.back();
+    set_dev(gl.dev);
+    if (cudaFree(mtp_stage_.buf) != cudaSuccess) cudaGetLastError();
+    mtp_stage_ = MtpStage{};
+}
+
+// A macro block's token pairs into the drafter's latent cache (blk.42): at position p the MTP block reads
+// out_norm(hidden at p - 1) and the embedding of token p - exactly the pair a whole-prompt pass took from its host
+// mirror (mtp_prefill_prompt), block by block (pfmem::pair_span).  h_dev: the block's final hidden states, on gl.
+void Model::mtp_stage_block(Gpu& gl, const float* h_dev, const int* tokens, int pos0, int n, int block_start, int B) {
+    if (!mtp_stage_.active() || h_dev == nullptr || tokens == nullptr) return;
+    const Config& c = c_;
+    const int E = c.n_embd, KL = c.kv_lora, R = c.n_rot;
+    const int P = std::max(1, gl.pf_cap);
+    const pfmem::PairSpan span = pfmem::pair_span(block_start, B, pos0, n);
+    if (span.count() == 0) return;
+    Gpu& g0 = gpus_[0];
+    for (int p0 = span.p0; p0 <= span.p1; p0 += P) {
+        const int T = std::min(P, span.p1 - p0 + 1);
+        const float* h_src = h_dev + (size_t) (p0 - 1 - block_start) * (size_t) E;
+        const int* tok_src = tokens + (p0 - pos0);
+        set_dev(g0.dev);
+        CK(cudaMemcpyAsync(g0.pf_tok_ids, tok_src, (size_t) T * sizeof(int), cudaMemcpyHostToDevice, g0.s));
+        float* emb_dst = (g0.dev == gl.dev) ? mtp_stage_.emb : g0.pf_out;
+        if (!k::emb_rows(emb_.p, emb_.type, emb_.k, g0.pf_tok_ids, T, emb_dst, g0.s))
+            throw std::runtime_error("mtp prompt: emb_rows failed");
+        if (g0.dev != gl.dev) transfer_buf(0, (int) gpus_.size() - 1, g0.pf_out, mtp_stage_.emb, (size_t) T * (size_t) E);
+        set_dev(gl.dev);
+        hy::rmsnorm(h_src, (size_t) E, T, E, out_norm_, c.eps, mtp_stage_.hn, (size_t) E, gl.s);
+        hy::rmsnorm(mtp_stage_.emb, (size_t) E, T, E, mtp_.enorm, c.eps, mtp_stage_.eh, (size_t) (2 * E), gl.s);
+        hy::rmsnorm(mtp_stage_.hn, (size_t) E, T, E, mtp_.hnorm, c.eps, mtp_stage_.eh + E, (size_t) (2 * E), gl.s);
+        hy::to_f16(mtp_stage_.eh, (size_t) (2 * E), T, 2 * E, mtp_stage_.eh16, (size_t) (2 * E), gl.s);
+        gemm_mat(gl, mtp_.eh_proj, mtp_stage_.eh16, T, mtp_stage_.x2);
+        hy::rmsnorm(mtp_stage_.x2, (size_t) E, T, E, mtp_.layer.attn_norm, c.eps, mtp_stage_.n1, (size_t) E, gl.s);
+        hy::to_f16(mtp_stage_.n1, (size_t) E, T, E, mtp_stage_.n16, (size_t) E, gl.s);
+        gemm_mat(gl, mtp_.layer.wkva, mtp_stage_.n16, T, mtp_stage_.kv);
+        k::kv_store_split(mtp_stage_.kv, T, KL, R, mtp_.layer.kv_a_norm, c.eps, nullptr, p0, c.rope_base,
+                          mtp_.layer.lat, o_.kv_q8, mtp_.layer.k_pe, gl.s);
+    }
 }
 
 void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::vector<int>& drafts,
