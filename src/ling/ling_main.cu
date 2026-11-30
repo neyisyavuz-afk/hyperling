@@ -14,6 +14,7 @@
 #include "ling_model.hpp"
 #include "ling_parity.hpp"
 #include "ling_snapring.hpp"
+#include "ling_sample.hpp"
 #include "ling_sys.hpp"
 #include "ds4_watchdog.hpp"
 
@@ -443,7 +444,7 @@ static void log_env_settings() {
     // serve/test_ling_shared.py checks that every name here is read.
     static const char* kVars[] = {
         "CUDA_VISIBLE_DEVICES", "LING_PROFILE", "LING_CAL_FILE", "LING_SEAM_DIR",
-        "LING_WATCHDOG_S", "LING_PYTHON"
+        "LING_WATCHDOG_S", "LING_PYTHON", "LING_SAMPLE_CHECK"
     };
     std::ostringstream os;
     os << "ling env:";
@@ -665,6 +666,20 @@ struct ServeReq {
     size_t tail_mark = 0;
     std::string file;
     std::vector<int> ids;
+
+    // the request's sampling as the sampler takes it (ling_sample.hpp)
+    ling::sample::Params samp() const {
+        ling::sample::Params p;
+        p.temperature = temperature;
+        p.top_p = top_p;
+        p.min_p = min_p;
+        p.top_k = top_k;
+        p.pen_n = pen_n;
+        p.pen_repeat = pen_repeat;
+        p.pen_freq = pen_freq;
+        p.pen_present = pen_present;
+        return p;
+    }
 };
 
 static bool parse_serve_gen(const std::string& line, ServeReq& r) {
@@ -733,116 +748,26 @@ static bool parse_serve_gen(const std::string& line, ServeReq& r) {
 }
 
 static bool has_penalties(const ServeReq& r) {
-    return (r.pen_n != 0) &&
-           (std::fabs(r.pen_repeat - 1.0f) > 1e-6f || std::fabs(r.pen_freq) > 1e-6f || std::fabs(r.pen_present) > 1e-6f);
+    return ling::sample::penalised(r.samp());
 }
 
-// Compute filtered probability distribution over top candidates (returns sorted (id, prob) pairs summing to 1.0).
-static std::vector<std::pair<int, double>> build_target_dist(const float* logits, int V, const ServeReq& r,
-                                                             const std::vector<int>& hist) {
-    std::vector<float> pen_buf;
-    const float* lg = logits;
-    if (has_penalties(r) && !hist.empty()) {
-        pen_buf.assign(logits, logits + V);
-        std::unordered_map<int, int> cnt;
-        const size_t n_h = hist.size();
-        const size_t start = (r.pen_n > 0 && (size_t) r.pen_n < n_h) ? (n_h - (size_t) r.pen_n) : 0;
-        for (size_t i = start; i < n_h; ++i) {
-            const int id = hist[i];
-            if (id >= 0 && id < V) cnt[id]++;
-        }
-        for (const auto& kv : cnt) {
-            float& v = pen_buf[(size_t) kv.first];
-            if (std::fabs(r.pen_repeat - 1.0f) > 1e-6f) v = v > 0.0f ? (v / r.pen_repeat) : (v * r.pen_repeat);
-            v -= (float) kv.second * r.pen_freq + r.pen_present;
-        }
-        lg = pen_buf.data();
+// LING_SAMPLE_CHECK: the card's distribution of a row against the host's - the same ids in the same order (true),
+// and the largest difference of their probabilities in max_dp (the card's exp() may differ from the host's in its
+// last bit, and only there)
+static bool same_dist(const std::vector<std::pair<int, double>>& a, const std::vector<std::pair<int, double>>& b,
+                      double& max_dp) {
+    if (a.size() != b.size()) return false;
+    bool same = true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].first != b[i].first) same = false;
+        const double d = std::fabs(a[i].second - b[i].second);
+        if (d > max_dp) max_dp = d;
     }
-
-    int best_id = 0;
-    float best_v = lg[0];
-    for (int i = 1; i < V; ++i) {
-        if (lg[i] > best_v) {
-            best_v = lg[i];
-            best_id = i;
-        }
-    }
-    if (r.temperature <= 0.0f) return {{best_id, 1.0}};
-
-    const float inv_t = 1.0f / r.temperature;
-    const float cut = best_v - 40.0f * r.temperature;
-    std::vector<std::pair<int, float>> cands;
-    cands.reserve(256);
-    for (int i = 0; i < V; ++i) {
-        if (lg[i] >= cut) cands.push_back({i, lg[i]});
-    }
-    if (cands.empty()) return {{best_id, 1.0}};
-
-    auto cmp_desc = [](const std::pair<int, float>& a, const std::pair<int, float>& b) {
-        return a.second > b.second || (a.second == b.second && a.first < b.first);
-    };
-    if (r.top_k > 0 && (int) cands.size() > r.top_k) {
-        std::nth_element(cands.begin(), cands.begin() + r.top_k, cands.end(), cmp_desc);
-        cands.resize((size_t) r.top_k);
-    }
-    std::sort(cands.begin(), cands.end(), cmp_desc);
-
-    std::vector<std::pair<int, double>> dist;
-    dist.reserve(cands.size());
-    double sum = 0.0;
-    const float m = cands[0].second;
-    for (const auto& kv : cands) {
-        const double p = std::exp((double) (kv.second - m) * (double) inv_t);
-        dist.push_back({kv.first, p});
-        sum += p;
-    }
-    if (sum <= 0.0) return {{best_id, 1.0}};
-    for (auto& kv : dist) kv.second /= sum;
-
-    if (r.min_p > 0.0f && dist.size() > 1) {
-        const double thr = (double) r.min_p * dist[0].second;
-        size_t keep = 1;
-        while (keep < dist.size() && dist[keep].second >= thr) ++keep;
-        dist.resize(keep);
-    }
-    if (r.top_p > 0.0f && r.top_p < 1.0f && dist.size() > 1) {
-        double cum = 0.0;
-        size_t keep = 0;
-        for (size_t i = 0; i < dist.size(); ++i) {
-            cum += dist[i].second;
-            keep = i + 1;
-            if (cum >= (double) r.top_p) break;
-        }
-        dist.resize(std::max<size_t>(1, keep));
-    }
-    double norm = 0.0;
-    for (const auto& kv : dist) norm += kv.second;
-    if (norm > 0.0) {
-        for (auto& kv : dist) kv.second /= norm;
-    }
-    return dist;
-}
-
-static int draw_from_dist(const std::vector<std::pair<int, double>>& dist, std::mt19937_64& rng, int exclude_id = -1) {
-    if (dist.empty()) return 0;
-    double total = 0.0;
-    for (const auto& kv : dist)
-        if (kv.first != exclude_id) total += kv.second;
-    if (total <= 0.0) return dist[0].first;
-    std::uniform_real_distribution<double> u(0.0, total);
-    double r = u(rng);
-    for (const auto& kv : dist) {
-        if (kv.first == exclude_id) continue;
-        r -= kv.second;
-        if (r <= 0.0) return kv.first;
-    }
-    for (auto it = dist.rbegin(); it != dist.rend(); ++it)
-        if (it->first != exclude_id) return it->first;
-    return dist[0].first;
+    return same;
 }
 
 static int serve_loop(ling::Model& model, int default_spec_k, float default_floor, float default_cum,
-                      int default_lookup, bool recalibrate_draft, bool draft_measure) {
+                      int default_lookup, bool recalibrate_draft, bool draft_measure, bool gpu_sample) {
     const ling::Config& c = model.cfg();
     const bool has_mtp = model.has_mtp();
 
@@ -925,6 +850,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     std::printf("READY %d stop pause\n", model.max_ctx());
     std::fflush(stdout);
     std::fprintf(stderr, "maya generate: maya-ling serve (GEN/GENI/VLEND/VRECLAIM/STOP/WRAP/QUIT)\n");
+    std::fprintf(stderr, "ling sample: %s\n",
+                 gpu_sample ? "gpu (top_k and top_p on the card, its candidates to the host)"
+                            : "host (each row's distribution on the host)");
 
     ServeLines& in = *new ServeLines;
     in.start();
@@ -1049,7 +977,23 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     };
 
     std::vector<float> h_logits((size_t) c.vocab);
-    std::vector<float> h_wlogits((size_t) ling::Model::kMaxWin * (size_t) c.vocab);
+    // --sampling gpu: the window's rows' candidates as the card leaves them (kMaxWin rows at most), and its answer
+    // (LING_SAMPLE_CHECK: the host's reference beside it)
+    const bool sample_check = std::getenv("LING_SAMPLE_CHECK") != nullptr;
+    struct CudaRows {
+        ling::k::SampleRow* p = nullptr;
+        ~CudaRows() {
+            if (p != nullptr) cudaFree(p);
+        }
+    } samp_buf;
+    std::vector<ling::k::SampleRow> h_samp((size_t) ling::Model::kMaxWin);
+    if (gpu_sample || sample_check) {
+        cudaSetDevice(model.output_dev());
+        if (cudaMalloc(&samp_buf.p, sizeof(ling::k::SampleRow) * (size_t) ling::Model::kMaxWin) != cudaSuccess) {
+            samp_buf.p = nullptr;
+            std::fprintf(stderr, "ling sample: no room for the card's candidates - the host's distributions\n");
+        }
+    }
     uint64_t req_counter = 0;
     std::string line;
 
@@ -1333,17 +1277,77 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         const float f0 = auto_spec ? 0.25f : 0.0f;
         const float cum_cut = r.spec_cum >= 0.0f ? r.spec_cum : default_cum;
 
+        // this request's sampling, and whether the card takes its distributions (--sampling gpu: its top_k and top_p
+        // on the card, its candidates to the host)
+        const ling::sample::Params sp = r.samp();
+        const bool card = gpu_sample && samp_buf.p != nullptr && !ling::sample::penalised(sp) && sp.top_k > 0 &&
+                          sp.top_k <= ling::sample::kCandMax && sp.temperature > 0.0f;
+        if (gpu_sample && samp_buf.p != nullptr && !card) {
+            std::fprintf(stderr, "ling sample: this request keeps the host's distributions (%s)\n",
+                         ling::sample::penalised(sp) ? "penalties"
+                         : !(sp.temperature > 0.0f) ? "a temperature of 0"
+                         : sp.top_k <= 0           ? "no top_k"
+                                                   : "a top_k above 64");
+        }
+        int chk_rows = 0, chk_bad = 0;
+        double chk_dp = 0.0;
+
         auto fetch_row = [&](const float* dev_lg) {
             cudaSetDevice(model.output_dev());
             cudaMemcpyAsync(h_logits.data(), dev_lg, (size_t) c.vocab * sizeof(float), cudaMemcpyDeviceToHost,
                             model.output_stream());
             cudaStreamSynchronize(model.output_stream());
         };
+        // The distribution of `rows` rows of logits (the window's or one row's): with --sampling gpu its top_k
+        // candidates and the distribution over them are the card's (k::sample_rows), so only kCandMax ids and their
+        // probabilities come back; without, or for a row the card leaves to us (a value that is not finite, more tied
+        // candidates than kCandMax), the whole row is built as before.
+        auto dists_for = [&](const float* dev_lg, int rows, const std::vector<int>& hist) {
+            std::vector<std::vector<std::pair<int, double>>> out((size_t) rows);
+            if (card) {
+                cudaSetDevice(model.output_dev());
+                ling::k::sample_rows(dev_lg, rows, c.vocab, sp, samp_buf.p, model.output_stream());
+                cudaMemcpyAsync(h_samp.data(), samp_buf.p, (size_t) rows * sizeof(ling::k::SampleRow),
+                                cudaMemcpyDeviceToHost, model.output_stream());
+                cudaStreamSynchronize(model.output_stream());
+                bool left = false;
+                for (int t = 0; t < rows; ++t) {
+                    const ling::k::SampleRow& s = h_samp[(size_t) t];
+                    if (s.n <= 0) {
+                        left = true;
+                        break;
+                    }
+                    out[(size_t) t].reserve((size_t) s.n);
+                    for (int i = 0; i < s.n; ++i) out[(size_t) t].push_back({s.id[i], s.p[i]});
+                }
+                if (!left) {
+                    if (sample_check) {
+                        // LING_SAMPLE_CHECK: the host's own distribution of the same rows against the card's
+                        std::vector<float> h_rows((size_t) rows * (size_t) c.vocab);
+                        cudaMemcpyAsync(h_rows.data(), dev_lg, h_rows.size() * sizeof(float), cudaMemcpyDeviceToHost,
+                                        model.output_stream());
+                        cudaStreamSynchronize(model.output_stream());
+                        for (int t = 0; t < rows; ++t) {
+                            const auto ref = ling::sample::dist_row(h_rows.data() + (size_t) t * c.vocab, c.vocab, sp,
+                                                                    hist);
+                            if (!same_dist(ref, out[(size_t) t], chk_dp)) ++chk_bad;
+                            ++chk_rows;
+                        }
+                    }
+                    return out;
+                }
+                for (auto& d : out) d.clear();
+            }
+            for (int t = 0; t < rows; ++t) {
+                fetch_row(dev_lg + (size_t) t * c.vocab);
+                out[(size_t) t] = ling::sample::dist_row(h_logits.data(), c.vocab, sp, hist);
+            }
+            return out;
+        };
         auto sample_one = [&](const float* dev_lg, const std::vector<int>& hist) -> int {
             if (r.temperature <= 0.0f && !has_penalties(r)) return model.argmax_logits(dev_lg);
-            fetch_row(dev_lg);
-            const auto dist = build_target_dist(h_logits.data(), c.vocab, r, hist);
-            return draw_from_dist(dist, rng);
+            const auto d = dists_for(dev_lg, 1, hist);
+            return ling::sample::draw_from_dist(d[0], rng);
         };
 
         int produced = 0;
@@ -1478,15 +1482,11 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         } else {
                             // Exact lossless rejection sampling for deterministic drafter q(x)=delta(x, d):
                             // accept d with prob p(d); else draw from p(x | x != d).
-                            cudaSetDevice(model.output_dev());
-                            cudaMemcpyAsync(h_wlogits.data(), wlogits, (size_t) W * (size_t) c.vocab * sizeof(float),
-                                            cudaMemcpyDeviceToHost, model.output_stream());
-                            cudaStreamSynchronize(model.output_stream());
+                            const auto dists = dists_for(wlogits, W, live_tokens);
                             std::uniform_real_distribution<double> u01(0.0, 1.0);
                             bool rejected = false;
                             for (int i = 0; i < K; ++i) {
-                                const auto dist =
-                                    build_target_dist(h_wlogits.data() + (size_t) i * c.vocab, c.vocab, r, live_tokens);
+                                const auto& dist = dists[(size_t) i];
                                 double pd = 0.0;
                                 for (const auto& kv : dist) {
                                     if (kv.first == drafts[(size_t) i]) { pd = kv.second; break; }
@@ -1494,16 +1494,12 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                                 if (u01(rng) < pd) {
                                     ++kept;
                                 } else {
-                                    bonus_tok = draw_from_dist(dist, rng, drafts[(size_t) i]);
+                                    bonus_tok = ling::sample::draw_from_dist(dist, rng, drafts[(size_t) i]);
                                     rejected = true;
                                     break;
                                 }
                             }
-                            if (!rejected) {
-                                const auto dist =
-                                    build_target_dist(h_wlogits.data() + (size_t) K * c.vocab, c.vocab, r, live_tokens);
-                                bonus_tok = draw_from_dist(dist, rng);
-                            }
+                            if (!rejected) bonus_tok = ling::sample::draw_from_dist(dists[(size_t) K], rng);
                         }
                         verify_ms_tot += now_ms() - tv0;
 
@@ -1572,6 +1568,10 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         std::fprintf(stderr, "ling stat: decode %.2f ms/tok (%.2f t/s) prompt %.1f ms\n",
                      produced > 0 ? decode_ms / (double) produced : 0.0,
                      decode_ms > 0.0 ? 1000.0 * (double) produced / decode_ms : 0.0, prompt_ms);
+        if (sample_check && chk_rows > 0) {
+            std::fprintf(stderr, "ling sample check: %d rows, %d differ from the host's, max |dp| %.2e\n", chk_rows,
+                         chk_bad, chk_dp);
+        }
         std::printf("DONE %d %zu %.1f %.1f %s %llu %llu %zu %llu %llu\n", produced, r.ids.size(), prompt_ms, decode_ms,
                     finish, d_acc, d_off, reused, dh, dp);
         std::fflush(stdout);
@@ -1589,7 +1589,7 @@ static void print_usage(FILE* f) {
                  "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]]\n"
                  "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8]\n"
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm]\n"
-                 "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop]\n"
+                 "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop] [--sampling host|gpu]\n"
                  "          [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
                  "          [--restore-dir DIR [--restore-dir-max-mb N]] [--restore-ram-mib N]\n"
@@ -1604,6 +1604,7 @@ int main(int argc, char** argv) {
     int top_k = 40;
     unsigned seed = 42;
     bool print_text = false, no_stop = false, mtp_check = false, serve_mode = false;
+    bool gpu_sample = false;     // --sampling gpu: top_k and top_p on the card (default: the whole row to the host)
     int spec_k = 0;           // 0=off, 1..3=fixed max drafts, -1=auto
     bool draft_measure = true;   // spec_k -1: measured at the first start (--drafting auto), or used as is (on)
     int lookup_mode = -1;     // -1=auto (on where wins), 0=off, 1=on
@@ -1723,7 +1724,12 @@ int main(int argc, char** argv) {
         else if (a == "--temp") temp = (float) std::atof(val("--temp").c_str());
         else if (a == "--top-k") top_k = std::atoi(val("--top-k").c_str());
         else if (a == "--top-p") top_p = (float) std::atof(val("--top-p").c_str());
-        else if (a == "--seed") seed = (unsigned) std::strtoul(val("--seed").c_str(), nullptr, 10);
+        else if (a == "--sampling") {
+            const std::string m = val("--sampling");
+            if (m == "host") gpu_sample = false;
+            else if (m == "gpu") gpu_sample = true;
+            else throw std::runtime_error("unknown --sampling " + m);
+        } else if (a == "--seed") seed = (unsigned) std::strtoul(val("--seed").c_str(), nullptr, 10);
         else if (a == "--print-text") print_text = true;
         else if (a == "--no-stop") no_stop = true;
         else throw std::runtime_error("unknown argument " + a);
@@ -1754,7 +1760,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%s\nload: %.2f s\n", model.info().c_str(), load_s);
         print_mem(opt.gpus);
         if (serve_mode)
-            return serve_loop(model, spec_k, draft_floor, draft_cum, lookup_mode, opt.recalibrate, draft_measure);
+            return serve_loop(model, spec_k, draft_floor, draft_cum, lookup_mode, opt.recalibrate, draft_measure,
+                              gpu_sample);
 
         if (!vision_dump_emb.empty()) {
             const ling::VisionGeo* vg = model.vision();

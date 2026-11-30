@@ -2400,6 +2400,200 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+// ---- a logit row's candidates and the distribution over them (--sampling gpu: sample_rows) ----
+
+__device__ __forceinline__ int warp_sum_int(int v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+struct SelScratch {              // (shared memory: a histogram a warp, the k-th key's digits, the gathered candidates)
+    uint32_t wh[32][256];
+    uint32_t hist[256];
+    uint32_t sh[2];
+    uint32_t skey[sample::kCandMax];
+    int sid[sample::kCandMax];
+    int cnt;
+};
+
+// the k-th largest of val(0 .. V - 1)'s keys (a block; every thread calls it and all get it): four rounds of an 8-bit
+// histogram over the keys whose digits so far match, each warp's counts into its own histogram, then summed - the
+// selection mm3's topk_rows uses
+template <class F>
+__device__ uint32_t kth_key(const F& val, int V, int k, SelScratch& S) {
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nw = blockDim.x >> 5;
+    uint32_t prefix = 0, mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = lane; i < 256; i += 32) S.wh[w][i] = 0;
+        __syncwarp();
+        for (int i0 = 0; i0 < V; i0 += blockDim.x) {
+            const int i = i0 + tid;
+            bool in = false;
+            uint32_t bin = 0;
+            if (i < V) {
+                const uint32_t key = sample::key_of(val(i));
+                in = (key & mask) == prefix;
+                bin = (key >> shift) & 255u;
+            }
+            const unsigned act = __ballot_sync(0xffffffffu, in);
+#if defined(MAYA_USE_HIP)
+            // (HIP has no 32-lane-mask __match_any_sync: the same peer masks from one ballot per distinct bin, the
+            //  whole warp in the loop - act and rest are the warp's own, so every lane takes the same turns)
+            unsigned peers = 0;
+            for (unsigned rest = act; rest != 0u;) {
+                const uint32_t sv = __shfl_sync(0xffffffffu, bin, __ffs(rest) - 1);
+                const bool same = in && bin == sv;
+                const unsigned m = __ballot_sync(0xffffffffu, same);
+                if (same) peers = m;
+                rest &= ~m;
+            }
+            if (in && __ffs(peers) - 1 == lane) S.wh[w][bin] += __popc(peers);
+#else
+            if (in) {
+                const unsigned peers = __match_any_sync(act, bin);
+                if (__ffs(peers) - 1 == lane) S.wh[w][bin] += __popc(peers);
+            }
+#endif
+            __syncwarp();
+        }
+        __syncthreads();
+        for (int b = tid; b < 256; b += blockDim.x) {
+            unsigned c = 0;
+            for (int j = 0; j < nw; ++j) c += S.wh[j][b];
+            S.hist[b] = c;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned cum = 0;
+            int b = 255;
+            for (; b > 0; --b) {
+                if (cum + S.hist[b] >= (unsigned) k) break;
+                cum += S.hist[b];
+            }
+            S.sh[0] = prefix | ((uint32_t) b << shift);
+            S.sh[1] = (uint32_t) k - cum;
+        }
+        __syncthreads();
+        prefix = S.sh[0];
+        k = (int) S.sh[1];
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    return prefix;
+}
+
+// every i whose key is >= thr into S.skey / S.sid (at most kCandMax stored, S.cnt the count - more: more ties than
+// room), sorted by key desc, id asc (bitonic over kCandMax, the rest padded last); returns the count
+template <class F>
+__device__ int gather_sorted(const F& val, int V, uint32_t thr, SelScratch& S) {
+    if (threadIdx.x == 0) S.cnt = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        const uint32_t key = sample::key_of(val(i));
+        if (key >= thr) {
+            const int at = atomicAdd(&S.cnt, 1);
+            if (at < sample::kCandMax) {
+                S.skey[at] = key;
+                S.sid[at] = i;
+            }
+        }
+    }
+    __syncthreads();
+    const int n = S.cnt;
+    const int nc = n < sample::kCandMax ? n : sample::kCandMax;
+    for (int i = nc + threadIdx.x; i < sample::kCandMax; i += blockDim.x) {
+        S.skey[i] = 0u;
+        S.sid[i] = 0x7fffffff;
+    }
+    for (int size = 2; size <= sample::kCandMax; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            __syncthreads();
+            for (int i = threadIdx.x; i < sample::kCandMax; i += blockDim.x) {
+                const int j = i ^ stride;
+                if (j <= i) continue;
+                const uint32_t ka = S.skey[i], kb = S.skey[j];
+                const int ia = S.sid[i], ib = S.sid[j];
+                const bool a_first = ka > kb || (ka == kb && ia < ib);
+                if (((i & size) == 0) != a_first) {
+                    S.skey[i] = kb;
+                    S.skey[j] = ka;
+                    S.sid[i] = ib;
+                    S.sid[j] = ia;
+                }
+            }
+        }
+    __syncthreads();
+    return n;
+}
+
+// one row a block: its top_k candidates (the serve loop's cut: its largest minus 40 * temperature, ties to the lower
+// id) and the distribution over them - ling_sample.hpp's row_cands + dist_from_cands, so the host gets kCandMax ids
+// and their probabilities instead of the whole row.  n = -1: the row is the host's (a value that is not finite, a
+// top_k beyond kCandMax, more tied candidates than room)
+__global__ void __launch_bounds__(1024)
+    sample_rows_kernel(const float* __restrict__ lg, int V, ling::sample::Params p, sample::Row* out) {
+    __shared__ SelScratch S;
+    __shared__ float smax[32];
+    __shared__ int scnt[32];
+    const int tid = threadIdx.x;
+    const float* x = lg + (size_t) blockIdx.x * (size_t) V;
+    const auto val = [x](int i) { return x[i]; };
+    sample::Row* o = out + blockIdx.x;
+
+    // the row's largest, and whether every one of its values can have a key at all
+    float best = -INFINITY;
+    int bad = 0;
+    for (int i = tid; i < V; i += blockDim.x) {
+        const float v = x[i];
+        best = fmaxf(best, v);
+        bad |= isfinite(v) ? 0 : 1;
+    }
+    best = warp_max_f(best);
+    if ((tid & 31) == 0) smax[tid >> 5] = best;
+    __syncthreads();
+    if (tid < 32) {
+        float v = tid < (blockDim.x >> 5) ? smax[tid] : -INFINITY;
+        v = warp_max_f(v);
+        if (tid == 0) smax[0] = v;
+    }
+    const bool cant = __syncthreads_or(bad != 0);
+    if (cant || p.top_k > sample::kCandMax || !(p.temperature > 0.0f)) {
+        if (tid == 0) o->n = -1;
+        return;
+    }
+    // the cut and how many candidates it keeps (row_cands' count)
+    const float cut = smax[0] - 40.0f * p.temperature;
+    int cnt = 0;
+    for (int i = tid; i < V; i += blockDim.x) cnt += (x[i] >= cut) ? 1 : 0;
+    cnt = warp_sum_int(cnt);
+    if ((tid & 31) == 0) scnt[tid >> 5] = cnt;
+    __syncthreads();
+    if (tid < 32) {
+        int v = tid < (blockDim.x >> 5) ? scnt[tid] : 0;
+        v = warp_sum_int(v);
+        if (tid == 0) scnt[0] = v;
+    }
+    __syncthreads();
+    const int k = scnt[0] < p.top_k ? scnt[0] : p.top_k;
+    if (k <= 0) {
+        if (tid == 0) o->n = -1;
+        return;
+    }
+    const uint32_t thr = kth_key(val, V, k, S);
+    int n = gather_sorted(val, V, thr, S);
+    if (n > sample::kCandMax) {
+        if (tid == 0) o->n = -1;
+        return;
+    }
+    if (n > k) n = k;   // (more candidates than top_k: the ties the cut kept beyond it, the lower ids first)
+    if (tid == 0) {
+        float vals[sample::kCandMax];
+        for (int i = 0; i < n; ++i) vals[i] = x[S.sid[i]];
+        if (sample::dist_from_cands(S.sid, vals, n, p, o) <= 0) o->n = -1;
+    }
+}
+
 
 }  // namespace
 
@@ -2671,6 +2865,11 @@ void argmax_rows_f32(const float* logits, int W, int n, float* scratch_val, int*
         argmax_stage1_kernel<<<kBlocks, 256, 0, s>>>(logits + (size_t) t * n, n, scratch_val, scratch_idx);
         argmax_stage2_kernel<<<1, 128, 0, s>>>(scratch_val, scratch_idx, kBlocks, out_ids + t);
     }
+}
+
+void sample_rows(const float* lg, int rows, int V, const ling::sample::Params& p, sample::Row* out, cudaStream_t s) {
+    if (rows <= 0 || V <= 0) return;
+    sample_rows_kernel<<<(unsigned) rows, 1024, 0, s>>>(lg, V, p, out);
 }
 
 void store_hring(const float* src, int W, int E, float* ring, int R, int pos0, cudaStream_t s) {

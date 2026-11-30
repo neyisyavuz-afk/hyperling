@@ -1291,6 +1291,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_include_directories(ling_unit_test PRIVATE include src/ling src/ds4)
     target_link_libraries(ling_unit_test PRIVATE Threads::Threads)
     add_test(NAME ling_unit_test COMMAND ling_unit_test)
+    # the sampler (ling_sample.hpp): the card's candidates and distribution (k::sample_rows' code) against the host's
+    # row, bit for bit, and its draws against that distribution
+    add_executable(ling_sample_test tests/ling_sample_test.cpp)
+    target_include_directories(ling_sample_test PRIVATE src/ling)
+    add_test(NAME ling_sample_test COMMAND ling_sample_test)
   endif()
 
   if(MAYA_ENABLE_HIP)

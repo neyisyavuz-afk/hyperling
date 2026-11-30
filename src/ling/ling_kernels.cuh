@@ -7,6 +7,7 @@
 #include <string>
 #include <cuda_runtime.h>
 #include "hy4_kernels.cuh"
+#include "ling_sample.hpp"
 
 namespace ling::k {
 
@@ -59,6 +60,14 @@ void swiglu_clamp_out(const float* g, const float* u, int rows, int n, float lim
 
 /// Batch embedding lookup for T device token IDs (F32=0, F16=1, Q8_0=8, BF16=30).
 bool emb_rows(const uint8_t* w, int type, int64_t k, const int* ids_dev, int T, float* out, cudaStream_t s);
+
+/// A logit row's candidates and the distribution over them (ling_sample.hpp's Row: kCandMax ids and their share).
+using SampleRow = ling::sample::Row;
+/// One block a row: its top_k candidates (the serve loop's cut: its largest minus 40 * temperature, ties to the lower
+/// id) and their distribution (temperature, min_p, top_p) - ling_sample.hpp's row_cands + dist_from_cands on the card,
+/// so the host gets the candidates alone instead of the whole rows.  A row's n is -1 where the card leaves it to the
+/// host (a value that is not finite, a top_k beyond kCandMax, more tied candidates than room).
+void sample_rows(const float* lg, int rows, int V, const ling::sample::Params& p, SampleRow* out, cudaStream_t s);
 
 /// MTP prologue: concat [rms(emb) * enorm ; rms(h) * hnorm] (2 * E values) -> optional F32 + Q8.
 void concat_norm_eh(const float* emb, const float* enorm, const float* h, const float* hnorm, float eps, int E,

@@ -84,6 +84,12 @@ Nothing here is a fixed number for one machine: the setup reads the PC, and the 
 
 - **Sampling**: the model's own `generation_config.json` - temperature 1.0, top-p 0.95, top-k 20; no min-p and no
   penalties. Written into the config at every setup; a value you change on the Settings page is followed.
+  `--sampling gpu` in the config's arguments builds each row's distribution on the card instead: its top-k candidates
+  and the top-p cut over them, with only those candidates (up to 64) read back, so the whole row of 157,184 logits no
+  longer goes over PCIe - the same ids, and the same probabilities to the rounding of the card's exponential (the
+  draws are the host's own). Off by default; requests with penalties, with `top_k` 0 or above 64, and rows holding a
+  value that is not finite keep the host's own distribution. `LING_SAMPLE_CHECK=1` prints, per request, how the card's
+  distribution compared with the host's over that request's rows.
 - **Chat template**: inclusionAI's `chat_template.jinja`, the official text (`tools/ling/chat_template.jinja` adds a
   licence line above it). A `chat_template.jinja` you put in the model's folder is used instead.
 - **Thinking**: the template has one switch, on by default. Maya offers Off and High; Off is really off (the
