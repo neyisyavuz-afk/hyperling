@@ -9,9 +9,12 @@
 //   8. Full-precision (F32 / F16 / BF16) dense matrices -> Q8_0 at load (ling_dense.hpp)
 //  9b. --promote-async switch logic (ling_promo.hpp)
 //   9. The prefill path's host memory: the drafter's catch-up pairs and the SSD tier's read stage (ling_prefill_mem.hpp)
+//  10. The fused MLA prefill attention's arithmetic (ling_mla_pf.hpp, LING_MLA_PF=2): its tile loop and online softmax
+//      (steps of 32 keys) and the cuBLAS path's (steps of 1024) against a double reference
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
 #include "ling_kv_reuse.hpp"
+#include "ling_mla_pf.hpp"
 #include "ling_mla_plan.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_prefill_mem.hpp"
@@ -864,6 +867,18 @@ static void test_kv_reuse_plan() {
     EXPECT(K::plan(4, 32, 128, 128, 0, 200000, 2048, (2 * GiB) + 4 * tb - 1, 1 * GiB, 32 * GiB).tiles_per_layer == 0,
            "less than a tile a layer");
     EXPECT(K::plan(0, 32, 128, 128, 0, 200000, 2048, 20 * GiB, 0, 32 * GiB).tiles_per_layer == 0, "no MLA layer");
+    // an explicit budget caps the store and still leaves max(256 MiB, 1/64 of the card) for the driver / cuBLAS
+    EXPECT(K::explicit_headroom(24 * GiB) == 384ull << 20 && K::explicit_headroom(8 * GiB) == 256ull << 20,
+           "explicit headroom");
+    p = K::plan(4, 32, 128, 128, 0, 200000, 2048, GiB, 0, 24 * GiB, GiB / 4);
+    EXPECT(p.bytes == GiB / 4, "explicit budget: %zu", p.bytes);
+    p = K::plan(4, 32, 128, 128, 0, 200000, 2048, GiB, GiB / 4, 24 * GiB, GiB);
+    EXPECT(p.bytes == GiB - GiB / 4 - (384ull << 20), "explicit budget respects allocations and headroom: %zu", p.bytes);
+    p = K::plan(4, 32, 128, 128, 0, 200000, 2048, GiB / 2, 0, 24 * GiB, GiB);
+    EXPECT(p.bytes == (GiB / 2 - (384ull << 20)), "explicit budget never takes the headroom: %zu", p.bytes);
+    EXPECT(K::plan(4, 32, 128, 128, 0, 200000, 2048, 384ull << 20, 0, 24 * GiB, GiB).bytes == 0,
+           "explicit budget, only the headroom free");
+    EXPECT(K::plan(4, 32, 128, 128, 0, 200000, 2048, GiB, 0, 24 * GiB, 0).bytes == 0, "zero budget");
     std::printf("PASS test_kv_reuse_plan\n");
 }
 
@@ -1968,6 +1983,119 @@ static void test_prof_trace_roundtrip() {
 }
 
 
+// The prefill's tiled MLA attention as Model::mla_prefill runs it (tiles of min(S, 1024) keys, causal rows at pos0 + t),
+// each tile's update by ling::mla_pf::emulate_tile in steps of ks keys; then O / l.  Inputs FP16-exact.
+static void mla_pf_run(const std::vector<float>& q, const std::vector<float>& kall, const std::vector<float>& vall,
+                       int H, int T, int pos0, int ks, std::vector<float>& out) {
+    namespace P = ling::mla_pf;
+    namespace D = ling::dense;
+    const int S = pos0 + T;
+    const int BKt = std::min(S, 1024);
+    const float scale = 1.0f / std::sqrt((float) P::kQK);
+    std::vector<float> m((size_t) H * T, -INFINITY), l((size_t) H * T, 0.0f), o((size_t) H * T * P::kVH, 0.0f);
+    std::vector<float> kt, vt;
+    for (int k0 = 0; k0 < S; k0 += BKt) {
+        const int BK = std::min(BKt, S - k0);
+        kt.assign((size_t) H * BK * P::kQK, 0.0f);
+        vt.assign((size_t) H * BK * P::kVH, 0.0f);
+        for (int h = 0; h < H; ++h)
+            for (int j = 0; j < BK; ++j) {
+                std::memcpy(&kt[((size_t) h * BK + j) * P::kQK], &kall[((size_t) h * S + k0 + j) * P::kQK], P::kQK * 4);
+                std::memcpy(&vt[((size_t) h * BK + j) * P::kVH], &vall[((size_t) h * S + k0 + j) * P::kVH], P::kVH * 4);
+            }
+        P::emulate_tile(q.data(), kt.data(), vt.data(), H, T, k0, BK, pos0, scale, std::min(ks, BK), m.data(), l.data(),
+                        o.data(), [](float x) { return D::f16_to_f32(D::f32_to_f16(x)); });
+    }
+    out.resize(o.size());
+    for (size_t r = 0; r < (size_t) H * T; ++r)
+        for (int d = 0; d < P::kVH; ++d) out[r * P::kVH + d] = o[r * P::kVH + d] / l[r];
+}
+
+static void test_mla_pf_flash_emulation() {
+    namespace P = ling::mla_pf;
+    namespace D = ling::dense;
+    EXPECT(P::parse_mode(nullptr) == 1 && P::parse_mode("") == 1 && P::parse_mode("1") == 1 && P::parse_mode("0") == 1,
+           "LING_MLA_PF unset / 0 / 1: cuBLAS path");
+    EXPECT(P::parse_mode("2") == 2 && P::parse_mode("flash") == 2, "LING_MLA_PF=2 / flash: fused kernel");
+    EXPECT(P::shapes_ok(128, 64, 128) && !P::shapes_ok(192, 64, 128) && !P::shapes_ok(128, 64, 256), "head sizes");
+    EXPECT(P::kBQ % 16 == 0 && P::kKS % 16 == 0 && 1024 % P::kKS == 0, "block / step sizes fit the WMMA tiles");
+
+    struct Case { int H, T, pos0; float amp; bool ramp; };
+    const Case cases[] = {
+        {2, 37, 0, 0.5f, false},      // one partial tile, T not a multiple of 16
+        {2, 100, 900, 1.0f, false},   // S = 1000 < 1024: a single tile, rows deep in it
+        {2, 70, 2000, 0.5f, false},   // tiles 1024 / 1024 / 22, chunk across the last boundary
+        {1, 130, 1029, 3.0f, false},  // sharp softmax, chunk starts 5 keys into tile 2
+        {1, 64, 1984, 1.0f, true},    // scores grow with the key: the running max moves every step
+        {1, 17, 3071, 2.0f, true},    // the chunk ends exactly on a tile boundary
+    };
+    std::mt19937 rng(4711);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    auto r16 = [](float x) { return D::f16_to_f32(D::f32_to_f16(x)); };
+    double worst_f = 0.0, worst_c = 0.0, worst_fc = 0.0;
+    for (const Case& cs : cases) {
+        const int H = cs.H, T = cs.T, S = cs.pos0 + cs.T;
+        std::vector<float> q((size_t) H * T * P::kQK), k((size_t) H * S * P::kQK), v((size_t) H * S * P::kVH);
+        for (auto& x : q) x = r16(ud(rng));
+        for (auto& x : k) x = r16(cs.amp * ud(rng));
+        for (auto& x : v) x = r16(ud(rng));
+        if (cs.ramp)
+            for (int h = 0; h < H; ++h) {
+                for (int t = 0; t < T; ++t) q[((size_t) h * T + t) * P::kQK] = 2.0f;
+                for (int j = 0; j < S; ++j) k[((size_t) h * S + j) * P::kQK] = r16(0.004f * (float) j);
+            }
+        // double reference on the same FP16 operands
+        const double scale = 1.0 / std::sqrt((double) P::kQK);
+        std::vector<double> ref((size_t) H * T * P::kVH, 0.0), sc(S);
+        double ref_mx = 0.0;
+        for (int h = 0; h < H; ++h)
+            for (int t = 0; t < T; ++t) {
+                const int n = cs.pos0 + t + 1;
+                double mx = -INFINITY;
+                for (int j = 0; j < n; ++j) {
+                    double a = 0.0;
+                    for (int c = 0; c < P::kQK; ++c)
+                        a += (double) q[((size_t) h * T + t) * P::kQK + c] * (double) k[((size_t) h * S + j) * P::kQK + c];
+                    sc[j] = a * scale;
+                    mx = std::max(mx, sc[j]);
+                }
+                double z = 0.0;
+                for (int j = 0; j < n; ++j) z += std::exp(sc[j] - mx);
+                double* o = &ref[((size_t) h * T + t) * P::kVH];
+                for (int j = 0; j < n; ++j) {
+                    const double p = std::exp(sc[j] - mx) / z;
+                    for (int d = 0; d < P::kVH; ++d) o[d] += p * (double) v[((size_t) h * S + j) * P::kVH + d];
+                }
+                for (int d = 0; d < P::kVH; ++d) ref_mx = std::max(ref_mx, std::fabs(o[d]));
+            }
+        std::vector<float> of, oc;
+        mla_pf_run(q, k, v, H, T, cs.pos0, P::kKS, of);   // the fused kernel's order
+        mla_pf_run(q, k, v, H, T, cs.pos0, 1024, oc);     // the cuBLAS path's order
+        double ef = 0.0, ec = 0.0, efc = 0.0, cmx = 0.0;
+        bool finite = true;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            finite = finite && std::isfinite(of[i]);
+            ef = std::max(ef, std::fabs((double) of[i] - ref[i]));
+            ec = std::max(ec, std::fabs((double) oc[i] - ref[i]));
+            efc = std::max(efc, std::fabs((double) of[i] - (double) oc[i]));
+            cmx = std::max(cmx, std::fabs((double) oc[i]));
+        }
+        ef /= std::max(ref_mx, 1e-30);
+        ec /= std::max(ref_mx, 1e-30);
+        efc /= std::max(cmx, 1e-30);
+        EXPECT(finite, "fused order: finite output (H=%d T=%d pos0=%d)", H, T, cs.pos0);
+        EXPECT(ef < 2e-3, "fused order vs double: %.3g (H=%d T=%d pos0=%d)", ef, H, T, cs.pos0);
+        EXPECT(ec < 2e-3, "cuBLAS order vs double: %.3g (H=%d T=%d pos0=%d)", ec, H, T, cs.pos0);
+        EXPECT(efc < 1e-3, "fused vs cuBLAS order: %.3g (H=%d T=%d pos0=%d)", efc, H, T, cs.pos0);
+        EXPECT(ef < 2.0 * ec + 2e-4, "fused order no worse than rounding noise: %.3g vs %.3g", ef, ec);
+        worst_f = std::max(worst_f, ef);
+        worst_c = std::max(worst_c, ec);
+        worst_fc = std::max(worst_fc, efc);
+    }
+    std::printf("PASS test_mla_pf_flash_emulation (vs double: fused order %.2e, cuBLAS order %.2e; fused vs cuBLAS "
+                "%.2e)\n", worst_f, worst_c, worst_fc);
+}
+
 int main() {
     test_expert_slot_order_regression();
     test_ram_snapshot_restore_decision();
@@ -1985,6 +2113,7 @@ int main() {
     test_prefill_host_memory();
     test_mtp_pair_coverage_over_a_request();
     test_mla_dec_split_plan();
+    test_mla_pf_flash_emulation();
     test_numa_helpers();
     test_direct_reader();
     test_os_layer();

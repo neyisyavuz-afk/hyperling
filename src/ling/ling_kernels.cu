@@ -994,6 +994,229 @@ __global__ void __launch_bounds__(128)
     ((__half*) out16)[((size_t) t * H + h) * v_head + d] = __float2half_rn(v);
 }
 
+// ---- Fused (flash) MLA prefill attention over one expanded K/V tile (LING_MLA_PF=2, ling_mla_pf.hpp) ----
+// A block per (64 query rows, head), 4 warps of 16 rows.  The warp's query rows (192 = 128 nope + 64 rope, FP16)
+// stay in registers as WMMA operands; the tile's keys come through shared memory in steps of 32 (nope from the
+// expanded K, rope from k_pe, values from the expanded V).  Per step: S[16][32] = Q . K^T (FP32 accumulation), scaled
+// in FP32, causal mask, running row maximum, p = exp(s - m) in FP32, l += sum(p), O = O * alpha + FP16(p) . V (FP32
+// accumulation) - the cuBLAS path's arithmetic in another order of the sums; S and P never leave the SM.  The state
+// m, l [H][T] and O [H][T][128] is read at the start and written at the end (once per tile, as the cuBLAS path's
+// state), so mla_init_state / mla_o_finalize_gate and the tile loop (with its kv_reuse store) stay as they are.
+constexpr int kPfQLd = 200;   // Q / K rows in shared memory: 192 + 8 halves (400 B apart: fewer bank conflicts)
+constexpr int kPfVLd = 136;   // V rows: 128 + 8 halves
+constexpr int kPfSLd = 36;    // a warp's FP32 scores [16][32] (+4)
+constexpr int kPfPLd = 40;    // a warp's FP16 probabilities [16][32] (+8)
+constexpr int kPfUnion = 64 * kPfQLd * 2;   // the block's Q at the start, then a step's K [32][200] and V [32][136]
+static_assert(32 * kPfQLd * 2 + 32 * kPfVLd * 2 <= kPfUnion, "K/V step fits where Q was staged");
+constexpr int kPfWarp = 16 * kPfSLd * 4 + 16 * kPfPLd * 2 + 16 * 4;
+constexpr int kPfSmem = kPfUnion + 4 * kPfWarp;
+static_assert(kPfUnion % 32 == 0 && kPfWarp % 32 == 0 && (16 * kPfSLd * 4) % 32 == 0 &&
+                  (32 * kPfQLd * 2) % 32 == 0 && (16 * kPfPLd * 2) % 32 == 0,
+              "WMMA operands 32-byte aligned");
+static_assert(kPfSmem <= 48 * 1024, "static shared memory");
+
+__global__ void __launch_bounds__(128, 2)
+    mla_pf_flash_kernel(const __half* __restrict__ q_nope, const __half* __restrict__ q_pe,
+                        const __half* __restrict__ Kn, const __half* __restrict__ V, const __half* __restrict__ kpe,
+                        int T, int k0, int BK, int pos0, float scale, float* __restrict__ m_g,
+                        float* __restrict__ l_g, float* __restrict__ o_g) {
+#if __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    constexpr int QN = 128, R = 64, VH = 128, KS = 32, BQ = 64;
+    __shared__ __align__(128) unsigned char smem[kPfSmem];
+    __half* sQ = (__half*) smem;          // [64][kPfQLd] (staging only)
+    __half* sK = (__half*) smem;          // [32][kPfQLd]
+    __half* sV = sK + KS * kPfQLd;        // [32][kPfVLd]
+    const int tid = threadIdx.x;
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    unsigned char* wb = smem + kPfUnion + (size_t) w * kPfWarp;
+    float* sS = (float*) wb;                                              // [16][kPfSLd]
+    __half* sP = (__half*) (wb + 16 * kPfSLd * 4);                        // [16][kPfPLd]
+    float* sAl = (float*) (wb + 16 * kPfSLd * 4 + 16 * kPfPLd * 2);       // [16]
+
+    const int h = blockIdx.y;
+    const int qb = blockIdx.x * BQ;
+    const int q_last = min(T, qb + BQ) - 1;
+    const int k_end = min(BK, pos0 + q_last - k0 + 1);   // the tile's keys some row of the block sees
+    if (k_end <= 0) return;                              // (block-uniform: before any barrier)
+    const int r0 = qb + w * 16;
+    const int nr = min(16, T - r0);                      // this warp's rows (<= 0: none)
+    const int row = lane >> 1;                           // softmax: two lanes a row, 16 keys each
+    const int hl = lane & 1;
+    const size_t hT = (size_t) h * T;
+
+    // The block's query rows -> shared memory (zero past T), the WMMA accumulator's row of each element
+    for (int i = tid; i < BQ * 24; i += 128) {
+        const int r = i / 24, c8 = i - (i / 24) * 24;
+        const int t = qb + r;
+        uint4 val = make_uint4(0u, 0u, 0u, 0u);
+        if (t < T)
+            val = c8 < 16 ? ((const uint4*) (q_nope + (hT + t) * QN))[c8]
+                          : ((const uint4*) (q_pe + (hT + t) * R))[c8 - 16];
+        *(uint4*) (sQ + r * kPfQLd + c8 * 8) = val;
+    }
+    for (int i = lane; i < 256; i += 32) sS[i] = (float) (i >> 4);
+    __syncthreads();
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> rfrag;
+    wmma::load_matrix_sync(rfrag, sS, 16, wmma::mem_row_major);
+    int my_row[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) my_row[e] = (int) (rfrag.x[e] + 0.5f);
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qa[12];
+#pragma unroll
+    for (int i = 0; i < 12; ++i) wmma::load_matrix_sync(qa[i], sQ + (w * 16) * kPfQLd + i * 16, kPfQLd);
+    __syncwarp();
+
+    // The state of the warp's rows
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> o[8];
+    float m_r = -INFINITY, l_r = 0.0f;
+    if (nr > 0) {
+        if (nr == 16) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                wmma::load_matrix_sync(o[j], o_g + (hT + r0) * VH + j * 16, VH, wmma::mem_row_major);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                for (int i = lane; i < 256; i += 32) {
+                    const int rr = i >> 4, cc = i & 15;
+                    sS[rr * kPfSLd + cc] = rr < nr ? o_g[(hT + r0 + rr) * VH + j * 16 + cc] : 0.0f;
+                }
+                __syncwarp();
+                wmma::load_matrix_sync(o[j], sS, kPfSLd, wmma::mem_row_major);
+                __syncwarp();
+            }
+        }
+        if (row < nr) {
+            m_r = m_g[hT + r0 + row];
+            l_r = l_g[hT + r0 + row];
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) wmma::fill_fragment(o[j], 0.0f);
+    }
+    const int q_pos_hi = pos0 + r0 + max(nr, 1) - 1;    // the warp's last row
+    const int q_pos = pos0 + r0 + row;                  // this lane's row
+
+    const int n_steps = (k_end + KS - 1) / KS;
+    for (int st = 0; st < n_steps; ++st) {
+        const int kb = st * KS;
+        __syncthreads();   // the previous step's K/V (at st = 0: the staged Q) read by every warp
+        for (int i = tid; i < KS * 24; i += 128) {
+            const int r = i / 24, c8 = i - (i / 24) * 24;
+            const int j = kb + r;
+            uint4 val = make_uint4(0u, 0u, 0u, 0u);
+            if (j < BK)
+                val = c8 < 16 ? ((const uint4*) (Kn + ((size_t) h * BK + j) * QN))[c8]
+                              : ((const uint4*) (kpe + (size_t) j * R))[c8 - 16];
+            *(uint4*) (sK + r * kPfQLd + c8 * 8) = val;
+        }
+        for (int i = tid; i < KS * 16; i += 128) {
+            const int r = i >> 4, c8 = i & 15;
+            const int j = kb + r;
+            uint4 val = make_uint4(0u, 0u, 0u, 0u);   // zero past BK: p = 0 there, and 0 * garbage could be NaN
+            if (j < BK) val = ((const uint4*) (V + ((size_t) h * BK + j) * VH))[c8];
+            *(uint4*) (sV + r * kPfVLd + c8 * 8) = val;
+        }
+        __syncthreads();
+        if (nr <= 0 || q_pos_hi < k0 + kb) continue;   // warp-uniform: no row of this warp sees these keys
+
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> s0, s1;
+        wmma::fill_fragment(s0, 0.0f);
+        wmma::fill_fragment(s1, 0.0f);
+#pragma unroll
+        for (int i = 0; i < 12; ++i) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kf0, kf1;
+            wmma::load_matrix_sync(kf0, sK + i * 16, kPfQLd);
+            wmma::load_matrix_sync(kf1, sK + 16 * kPfQLd + i * 16, kPfQLd);
+            wmma::mma_sync(s0, qa[i], kf0, s0);
+            wmma::mma_sync(s1, qa[i], kf1, s1);
+        }
+        wmma::store_matrix_sync(sS, s0, kPfSLd, wmma::mem_row_major);
+        wmma::store_matrix_sync(sS + 16, s1, kPfSLd, wmma::mem_row_major);
+        __syncwarp();
+
+        float sv[16];
+        float mx = -INFINITY;
+#pragma unroll
+        for (int u = 0; u < 16; ++u) {
+            const int c = hl * 16 + u;
+            const int j = kb + c;
+            const bool ok = row < nr && j < BK && k0 + j <= q_pos;
+            sv[u] = ok ? sS[row * kPfSLd + c] * scale : -INFINITY;
+            mx = fmaxf(mx, sv[u]);
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        const float m_new = fmaxf(m_r, mx);
+        float alpha = 1.0f, sum = 0.0f;
+        if (m_new != -INFINITY) {
+            alpha = m_r == -INFINITY ? 0.0f : expf(m_r - m_new);
+#pragma unroll
+            for (int u = 0; u < 16; ++u) {
+                const float p = sv[u] == -INFINITY ? 0.0f : expf(sv[u] - m_new);
+                sP[row * kPfPLd + hl * 16 + u] = __float2half_rn(p);
+                sum += p;
+            }
+        } else {
+#pragma unroll
+            for (int u = 0; u < 16; ++u) sP[row * kPfPLd + hl * 16 + u] = __float2half_rn(0.0f);
+        }
+        sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+        l_r = l_r * alpha + sum;
+        m_r = m_new;
+        if (hl == 0) sAl[row] = alpha;
+        __syncwarp();
+
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float al = sAl[my_row[e]];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) o[j].x[e] *= al;
+        }
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pa0, pa1;
+        wmma::load_matrix_sync(pa0, sP, kPfPLd);
+        wmma::load_matrix_sync(pa1, sP + 16, kPfPLd);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vf0, vf1;
+            wmma::load_matrix_sync(vf0, sV + j * 16, kPfVLd);
+            wmma::load_matrix_sync(vf1, sV + 16 * kPfVLd + j * 16, kPfVLd);
+            wmma::mma_sync(o[j], pa0, vf0, o[j]);
+            wmma::mma_sync(o[j], pa1, vf1, o[j]);
+        }
+        __syncwarp();   // sS / sP / sAl are rewritten by the next step
+    }
+
+    if (nr <= 0) return;
+    if (nr == 16) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            wmma::store_matrix_sync(o_g + (hT + r0) * VH + j * 16, o[j], VH, wmma::mem_row_major);
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            wmma::store_matrix_sync(sS, o[j], kPfSLd, wmma::mem_row_major);
+            __syncwarp();
+            for (int i = lane; i < 256; i += 32) {
+                const int rr = i >> 4, cc = i & 15;
+                if (rr < nr) o_g[(hT + r0 + rr) * VH + j * 16 + cc] = sS[rr * kPfSLd + cc];
+            }
+            __syncwarp();
+        }
+    }
+    if (hl == 0 && row < nr) {
+        m_g[hT + r0 + row] = m_r;
+        l_g[hT + r0 + row] = l_r;
+    }
+#else
+    (void) q_nope; (void) q_pe; (void) Kn; (void) V; (void) kpe; (void) T; (void) k0; (void) BK; (void) pos0;
+    (void) scale; (void) m_g; (void) l_g; (void) o_g;
+#endif
+}
+
 // ---- Fast O(N) adaptive expert cache resolver (grid: 1, block: 512) ----
 __device__ __forceinline__ bool f_worse(float av, int ai, float bv, int bi) {
     return av < bv || (av == bv && ai < bi);
@@ -3229,6 +3452,37 @@ void mla_o_finalize_gate(const float* o_acc, const float* l, const float* gate, 
                          uint16_t* out16, cudaStream_t s) {
     if (T <= 0) return;
     mla_o_finalize_gate_kernel<<<dim3((unsigned) H, (unsigned) T), 128, 0, s>>>(o_acc, l, gate, T, H, v_head, out16);
+}
+
+bool mla_pf_flash_ok() {
+#if defined(MAYA_USE_HIP)
+    return false;
+#else
+    int dev = 0;
+    cudaGetDevice(&dev);
+    static int checked[64] = {};
+    int& st = checked[dev & 63];
+    if (st == 0) {
+        int cc_maj = 0;
+        if (cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) cudaGetLastError();
+        // and the binary really holds the sm_70+ body (an older arch's code is empty: m/l/O would stay untouched)
+        cudaFuncAttributes fa{};
+        const bool bin_ok = cudaFuncGetAttributes(&fa, mla_pf_flash_kernel) == cudaSuccess && fa.binaryVersion >= 70;
+        if (!bin_ok) cudaGetLastError();
+        st = cc_maj >= 7 && bin_ok ? 1 : -1;
+    }
+    return st > 0;
+#endif
+}
+
+void mla_pf_flash(const uint16_t* q_nope16, const uint16_t* q_pe16, const uint16_t* K_nope16, const uint16_t* V16,
+                  const uint16_t* kpe16, int H, int T, int k0, int BK, int pos0, float scale, float* m, float* l,
+                  float* o_acc, cudaStream_t s) {
+    if (T <= 0 || BK <= 0 || H <= 0) return;
+    const dim3 grid((unsigned) ((T + 63) / 64), (unsigned) H);
+    mla_pf_flash_kernel<<<grid, 128, 0, s>>>((const __half*) q_nope16, (const __half*) q_pe16, (const __half*) K_nope16,
+                                             (const __half*) V16, (const __half*) kpe16, T, k0, BK, pos0, scale, m, l,
+                                             o_acc);
 }
 
 void max_rows_from_bounds(const int* bounds, int n_slots, int* out_dev, cudaStream_t s) {

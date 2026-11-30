@@ -7,6 +7,7 @@
 #include "ling_spec_helpers.hpp"
 #include "ling_kernels.cuh"
 #include "ling_kv_reuse.hpp"
+#include "ling_mla_pf.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_parity.hpp"
 #include "ling_prefill_mem.hpp"
@@ -3130,6 +3131,18 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     const float one = 1.0f, zero = 0.0f;
     const float scale = 1.0f / sqrtf((float) c.qk_head);
 
+    // LING_MLA_PF=2 (ling_mla_pf.hpp): the fused attention kernel per tile instead of the cuBLAS calls; unset: as before
+    static const bool pf_flash_wanted = mla_pf::parse_mode(std::getenv("LING_MLA_PF")) == 2;
+    const bool pf_flash = pf_flash_wanted && mla_pf::shapes_ok(QN, R, VH) && k::mla_pf_flash_ok();
+    if (pf_flash_wanted) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "ling prefill: MLA attention %s (LING_MLA_PF=2)\n",
+                         pf_flash ? "fused kernel" : "cuBLAS path (fused kernel not available for this device/shape)");
+        }
+    }
+
     // Kept tiles (ling_kv_reuse.hpp): a full tile expanded once in this prompt is read from the store by the later
     // chunks; it is written by the same GEMM as the scratch tile, so the same bits
     const bool kvr = l.kvr_slot >= 0 && gp.kvr_buf != nullptr && BK_tile == kv_reuse::kTile;
@@ -3168,6 +3181,12 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
         }
 
         const uint16_t* kpe_cur = l.k_pe + (size_t) k0 * R;
+
+        if (pf_flash) {   // LING_MLA_PF=2: scores, softmax and P.V of every query row in one kernel, S/P on chip
+            k::mla_pf_flash(q_nope16, q_pe16, K_nope_cur, V_cur, kpe_cur, H, T, k0, BK, pos0, scale, m_buf, l_buf,
+                            O_acc, s);
+            continue;
+        }
 
         for (int q0 = 0; q0 < T; q0 += BQ_tile) {
             const int BQ = std::min(BQ_tile, T - q0);
@@ -3853,7 +3872,9 @@ void Model::kv_reuse_begin(int pos0, int n, bool mtp_device_stage) {
             keep += mtp_device_stage ? pfmem::stage_bytes(gp.pf_cap, E, c.kv_lora, c.n_rot)
                                      : (size_t) gp.pf_cap * (size_t) E * (2 * 4 + 2 * 2 + 4 + 4);
         }
-        const kv_reuse::Plan pl = kv_reuse::plan(n_mla, c.n_head, c.qk_nope, c.v_head, pos0, n, gp.pf_cap, fb, keep, tb);
+        const size_t budget = o_.kv_reuse_gib < 0 ? SIZE_MAX :
+            (size_t) std::min(o_.kv_reuse_gib * (double) (1ULL << 30), (double) fb);
+        const kv_reuse::Plan pl = kv_reuse::plan(n_mla, c.n_head, c.qk_nope, c.v_head, pos0, n, gp.pf_cap, fb, keep, tb, budget);
         if (pl.tiles_per_layer <= 0) continue;
         void* buf = nullptr;
         if (cudaMalloc(&buf, pl.bytes) != cudaSuccess) {
@@ -4459,6 +4480,9 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
             CK(cudaStreamSynchronize(gp.s));
         }
     }
+
+    // Drop the prompt tile store before restoring the borrowed expert layers.
+    kv_reuse_release();
 
     // Restore the 1-2 borrowed tail layers (warming them directly from pf_counts if cache_warm is enabled)
     if (borrow_bytes > 0) {

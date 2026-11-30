@@ -84,6 +84,7 @@ struct Options {
     int prefill_block = 0;           // <= 0: derive from GPU VRAM pool & expert count; > 0: explicit macro-block cap
     bool ep_prefill = false;         // opt-in multi-GPU EP prefill relay
     double expert_vram_gib = -1.0;   // < 0: free VRAM minus headroom per GPU
+    double kv_reuse_gib = -1.0;     // -1: automatic headroom, >=0: explicit per-GPU cap
     double reserve_gb = 0.0;         // extra VRAM held free per GPU (also used for 8/12/16 GB emulation)
     double pin_ram_gib = -1.0;       // < 0: derive from host available RAM; 0: off; > 0: explicit cap in GiB
     double ram_cap_gib = -1.0;       // < 0: auto (avail - 8 GiB); >= 0: cap RAM expert tier (remainder goes to NVMe SSD)

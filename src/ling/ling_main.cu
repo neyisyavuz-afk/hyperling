@@ -1610,6 +1610,7 @@ static void print_usage(FILE* f) {
                  "maya-ling --gguf MODEL.gguf [--prompt-ids ids.txt | --prompt text [--tokenize-bin PATH]] [--serve]\n"
                  "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]]\n"
                  "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8] [--lane-mixed] [--host-sparse]\n"
+                 "          [--kv-reuse-gib F]\n"
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm] [--promote-async N] [--mtp-ram] [--thp]\n"
                  "          [--warm-min-tokens N] [--warm-blend F] [--promo-hyst F] [--promo-margin F] [--promo-decay F]\n"
                  "          [--promo-budget N] [--profile-out PATH [--profile-save-every N]]\n"
@@ -1729,6 +1730,15 @@ int main(int argc, char** argv) {
         } else if (a == "--vision") {
             const std::string v = val("--vision");
             if (v == "off" || v == "0") opt.mmproj_path.clear();
+        } else if (a == "--kv-reuse-gib") {
+            const std::string value = val("--kv-reuse-gib");
+            char* end = nullptr;
+            const double parsed = std::strtod(value.c_str(), &end);
+            if (end == value.c_str() || *end != '\0' || !std::isfinite(parsed) || parsed < 0.0) {
+                std::fprintf(stderr, "--kv-reuse-gib requires a finite nonnegative number\n");
+                return 1;
+            }
+            opt.kv_reuse_gib = parsed;
         } else if (a == "--reserve-gb") opt.reserve_gb = std::atof(val("--reserve-gb").c_str());
         else if (a == "--ram-cap-gib") opt.ram_cap_gib = std::atof(val("--ram-cap-gib").c_str());
         else if (a == "--repeatable") opt.repeatable = true;

@@ -181,3 +181,9 @@ against `--restore-ram-mib` too). The files hold the conversation's tokens in pl
 
 `./maya.sh --bench` knows the model: it reads the config the setup wrote and prints one line with the prompt read
 and the answer speed for this PC.
+
+### Prefill expanded KV reuse
+
+`--kv-reuse-gib F` sets an explicit per-GPU cap in GiB for the temporary expanded MLA K/V tile store. The store uses currently free VRAM, after the configured reserve and expected prompt allocations; it is released after the prefill. A value of `0` disables the store. Without this option, the automatic planner also leaves one thirty-second of total VRAM free for the driver and BLAS. An explicit cap replaces that extra headroom, so choose a conservative value and retain sufficient workspace for the driver and BLAS. `LING_KV_REUSE=0` disables reuse regardless of the cap.
+
+`LING_MLA_PF=2` (or `LING_MLA_PF=flash`) computes the prefill's MLA attention per expanded K/V tile with one fused kernel instead of the cuBLAS score GEMMs, softmax kernel and P.V GEMM: scores and probabilities stay on chip instead of passing through global memory. The arithmetic is the cuBLAS path's (FP16 operands, FP32 accumulation, P rounded to FP16), only the order of the sums differs (online softmax in steps of 32 keys instead of 1024), so the output differs by rounding only. Default off. `ling_mla_pf_bench` checks it against the cuBLAS path and a double reference and times both per prefill block.
