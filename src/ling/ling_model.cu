@@ -1505,6 +1505,12 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         l.fl.score = (float*) dev_alloc(gp, (size_t) c.n_expert * sizeof(float));
         CK(cudaMemcpyAsync(l.fl.score, l.h_score.data(), (size_t) c.n_expert * sizeof(float), cudaMemcpyHostToDevice, gp.s));
         CK(cudaEventCreateWithFlags(&l.ev_promo, cudaEventDisableTiming));
+        if (!o_.profile_out.empty()) {
+            // (the routing counts of the paths that do not read the route back - GPU fetch, all experts in VRAM -
+            //  are kept on the card and added to profile_counts before a save: flush_dev_profile)
+            l.d_prof = (unsigned*) dev_alloc(gp, (size_t) c.n_expert * sizeof(unsigned));
+            CK(cudaMemsetAsync(l.d_prof, 0, (size_t) c.n_expert * sizeof(unsigned), gp.s));
+        }
 
         if (l.n_res > 0) {
             if (tk.il < c.n_layers) l.fl.vram = gp.vram_pool + l.vram_pool_off;
@@ -1768,12 +1774,29 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                      o_.promote_async, o_.promote_async, (double) max_blob_ / (double) (1ULL << 20), n_pa, n_lane_part,
                      o_.repeatable ? ", waited for: repeatable" : "");
     }
+    if (!o_.cpol.is_default()) {
+        std::fprintf(stderr,
+                     "INFO cache policy: warm-min-tokens=%d warm-blend=%.2f promo-hyst=%.2f promo-margin=%.2f "
+                     "promo-decay=%.4f promo-budget=%d%s\n",
+                     o_.cpol.warm_min_tokens, o_.cpol.warm_blend, o_.cpol.promo_hyst, o_.cpol.promo_margin,
+                     o_.cpol.promo_decay, o_.cpol.promo_budget,
+                     o_.no_promo ? " (--no-promo: no warm, no promotion - the options do nothing)"
+                                 : (o_.repeatable && o_.promote_async <= 0 ? " (--repeatable: no promotion)" : ""));
+    }
+    if (!o_.profile_out.empty())
+        std::fprintf(stderr, "INFO --profile-out %s: every MoE layer counted (GPU-fetch layers on the card)%s\n",
+                     o_.profile_out.c_str(), o_.profile_save_every > 0 ? ", saved every few requests" : "");
 }
 
 Model::~Model() {
     wait_warmup();
     if (!o_.profile_out.empty()) {
         std::string perr;
+        try {
+            flush_dev_profile();
+        } catch (const std::exception&) {
+            // (a failed device read leaves the host counts: the lane layers' rows are still worth saving)
+        }
         (void) save_profile_now(o_.profile_out, perr);
     }
     for (auto& gp : gpus_) {
@@ -2301,6 +2324,21 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
     }
 }
 
+void Model::flush_dev_profile() {
+    std::vector<unsigned> tmp((size_t) c_.n_expert);
+    auto one = [&](Layer& l) {
+        if (l.d_prof == nullptr || l.profile_counts.size() != (size_t) c_.n_expert) return;
+        Gpu& gp = gpus_[(size_t) l.dev_idx];
+        set_dev(gp.dev);
+        CK(cudaStreamSynchronize(gp.s));
+        CK(cudaMemcpy(tmp.data(), l.d_prof, tmp.size() * sizeof(unsigned), cudaMemcpyDeviceToHost));
+        CK(cudaMemset(l.d_prof, 0, tmp.size() * sizeof(unsigned)));
+        for (size_t e = 0; e < tmp.size(); ++e) l.profile_counts[e] += tmp[e];
+    };
+    for (int il = c_.n_dense_lead; il < c_.n_layers; ++il) one(layers_[(size_t) il]);
+    if (mtp_loaded_) one(mtp_.layer);
+}
+
 bool Model::save_profile_now(const std::string& path, std::string& err) const {
     const int n_moe = (c_.n_layers - c_.n_dense_lead) + (mtp_loaded_ ? 1 : 0);
     sys::ExpertProfile pr;
@@ -2575,6 +2613,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     a.pexp = o_.lane_parity ? 1 : 0;
 
     if (l.n_res == c.n_expert) {
+        if (l.d_prof != nullptr) k::count_ids(gp.d_ids, NU, c.n_expert, l.d_prof, s);
         hy::plan_experts(gp.d_ids, NU, l.fl.vram, l.blob, gp.d_plan, s);
         if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
         if (seam && c.clamp_exp[il] > 1e-6f)
@@ -2592,8 +2631,11 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     if (!use_lane) {
         // (--promote-async under --repeatable: the cache may admit too - a VRAM slot, a staging slot and pinned RAM
         //  feed the same kernel the same bytes)
+        l.score_dev = true;
+        if (l.d_prof != nullptr) k::count_ids(gp.d_ids, NU, c.n_expert, l.d_prof, s);
         k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, -1,
-                              l.n_res > 0 && (!o_.repeatable || o_.promote_async > 0) && !o_.no_promo, 0.98f, s);
+                              l.n_res > 0 && (!o_.repeatable || o_.promote_async > 0) && !o_.no_promo,
+                              o_.cpol.promo_decay, s);
         hy::fetch_copy(gp.fxs, l.blob, 32, s);
         hy::plan_experts(gp.d_ids, NU, nullptr, 0, gp.d_plan, s, nullptr, gp.d_w, gp.fxs.eptr, gp.fxs.who);
         if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
@@ -2628,7 +2670,8 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
                           ? std::max(o_.mix_k_gpu, busy_pc_shift_)
                           : 0;
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
-    k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, k_gpu, adapt, 0.98f, s);
+    l.score_dev = false;
+    k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, k_gpu, adapt, o_.cpol.promo_decay, s);
     k::pack_route_cpu(gp.d_ids, gp.d_w, gp.fxs.who, NU, gp.d_route_pack, s);
     CK(cudaEventRecord(gp.ev_route, s));
 
@@ -2723,7 +2766,8 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
             l.cpu_cache_ready = true;
         }
         const int NE = c.n_expert;
-        for (int e = 0; e < NE; ++e) l.h_score[(size_t) e] *= 0.98f;
+        const float dec1 = o_.cpol.promo_decay;
+        for (int e = 0; e < NE; ++e) l.h_score[(size_t) e] *= dec1;
         uint8_t active_mask[512] = {};
         for (int j2 = 0; j2 < NU; ++j2) {
             const int e = rp.ids[j2];
@@ -2754,10 +2798,10 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
                     worst_sl = sl;
                 }
             }
-            if (best_m >= 0 && worst_v >= 0 && best_ms > worst_vs && pa_layer) {
+            if (best_m >= 0 && worst_v >= 0 && cpol::promo_beats(best_ms, worst_vs, o_.cpol) && pa_layer) {
                 // --promote-async: into a spare buffer, the victim stays resident until the switch between tokens
                 if (promo_async_issue(gp, l, best_m, worst_v, worst_sl)) --tok_promo_budget_;
-            } else if (best_m >= 0 && worst_v >= 0 && best_ms > worst_vs) {
+            } else if (best_m >= 0 && worst_v >= 0 && cpol::promo_beats(best_ms, worst_vs, o_.cpol)) {
                 // Race-free eviction: mark victim slot=-1 on s BEFORE s_copy overwrites worst_sl!
                 l.h_slot[(size_t) worst_v] = -1;
                 l.h_owner[(size_t) worst_sl] = -1;
@@ -2839,7 +2883,7 @@ const float* Model::step(int token, int pos) {
     wait_warmup();
     check_token_id(token, "step");
     promo_async_switch(o_.repeatable);   // (between tokens: before any layer of this one)
-    tok_promo_budget_ = (o_.no_promo || (o_.repeatable && o_.promote_async <= 0)) ? 0 : 32;
+    tok_promo_budget_ = (o_.no_promo || (o_.repeatable && o_.promote_async <= 0)) ? 0 : o_.cpol.promo_budget;
     promo_rr_ = c_.n_dense_lead + ((pos * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
     const int ngpu = (int) gpus_.size();
     const bool graph_ok = o_.use_graph && active_offload_ == OffloadMode::kGpu && !any_host_unpinned_ &&
@@ -3237,8 +3281,10 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
     }
 
     // 3. Inline D2D cache warming plan on last macro-block (skipped for borrowed layers, restored post-prefill)
+    // (--warm-min-tokens: a shorter prefill call leaves the placement, its counts carry over to the next call)
     const bool warm_inline = is_last_block && !layer_borrowed && o_.cache_warm && !o_.no_promo &&
-                             n_res_eff > 0 && n_res_eff < NE && l.host_blobs != nullptr;
+                             n_res_eff > 0 && n_res_eff < NE && l.host_blobs != nullptr &&
+                             cpol::warm_due(pf_call_tokens_, o_.cpol);
     std::vector<int> promote_slot;
     std::vector<int> new_slot;
     std::vector<uint8_t> promoted_done;
@@ -3249,13 +3295,19 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
         for (uint32_t v : l.pf_counts) max_c = std::max(max_c, v);
         if (max_c > 0) {
             do_warm_commit = true;
-            std::vector<int> order((size_t) NE);
-            std::iota(order.begin(), order.end(), 0);
-            std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-                if (l.pf_counts[(size_t) a] != l.pf_counts[(size_t) b])
-                    return l.pf_counts[(size_t) a] > l.pf_counts[(size_t) b];
-                return (l.h_slot[(size_t) a] >= 0) > (l.h_slot[(size_t) b] >= 0);
-            });
+            // (--warm-blend < 1: the decode's scores share the rank; a GPU-fetch layer's live scores are on the card)
+            const float blend = o_.cpol.warm_blend;
+            if (blend < 1.0f) {
+                if ((int) l.h_score.size() != NE) l.h_score.assign((size_t) NE, 0.0f);
+                if (l.score_dev) {
+                    CK(cudaMemcpyAsync(l.h_score.data(), l.fl.score, (size_t) NE * sizeof(float),
+                                       cudaMemcpyDeviceToHost, s));
+                    CK(cudaStreamSynchronize(s));
+                }
+            }
+            std::vector<int> order;
+            cpol::warm_order(l.pf_counts.data(), l.h_slot.data(), blend < 1.0f ? l.h_score.data() : nullptr, NE,
+                             blend, order);
             std::vector<uint8_t> want_e((size_t) NE, 0);
             for (int i = 0; i < n_res_eff; ++i) want_e[(size_t) order[(size_t) i]] = 1;
 
@@ -3286,10 +3338,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                 l.h_owner[(size_t) sl] = e;
                 promote_slot[(size_t) e] = sl;
             }
-            l.h_score.resize((size_t) NE);
-            const float ref_c = std::max(1.0f, (float) l.pf_counts[(size_t) order[(size_t) (n_res_eff - 1)]]);
-            for (int e = 0; e < NE; ++e)
-                l.h_score[(size_t) e] = std::min(8.0f, 1.5f * (float) l.pf_counts[(size_t) e] / ref_c);
+            cpol::warm_scores_inline(l.pf_counts.data(), order, n_res_eff, NE, blend, l.h_score);
         }
     }
 
@@ -3818,6 +3867,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
     if (cut_caps != nullptr && !cut_caps->empty() && (!prefill_cuts_ok() || all_logits_host != nullptr))
         throw std::logic_error("prefill: cuts need the batched path without images or all-logits output");
     for (int i = 0; i < n; ++i) check_token_id(tokens[i], "prefill");
+    pf_call_tokens_ = n;        // (--warm-min-tokens: the warm of this call's last macro block asks for it)
     promo_async_switch(true);   // (before the prompt reads and re-plans the slot tables)
     for (auto& l : layers_) {
         if (l.promo_pending_e >= 0) {
@@ -4410,14 +4460,22 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
             for (uint32_t v : l.pf_counts) max_c = std::max(max_c, v);
             std::vector<int> pick;
             pick.reserve((size_t) l.n_res);
-            if (o_.cache_warm && max_c > 0) {
-                std::vector<int> order((size_t) NE);
-                std::iota(order.begin(), order.end(), 0);
-                std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-                    if (l.pf_counts[(size_t) a] != l.pf_counts[(size_t) b])
-                        return l.pf_counts[(size_t) a] > l.pf_counts[(size_t) b];
-                    return (l.h_slot[(size_t) a] >= 0) > (l.h_slot[(size_t) b] >= 0);
-                });
+            // (--warm-min-tokens: a short call puts the residents back as they were and keeps its counts)
+            const bool warm_skip = o_.cache_warm && max_c > 0 && !cpol::warm_due(pf_call_tokens_, o_.cpol);
+            const float blend = o_.cpol.warm_blend;
+            const bool warm_now = o_.cache_warm && max_c > 0 && !warm_skip;
+            if (warm_now) {
+                if (blend < 1.0f) {
+                    if ((int) l.h_score.size() != NE) l.h_score.assign((size_t) NE, 0.0f);
+                    if (l.score_dev) {
+                        CK(cudaMemcpyAsync(l.h_score.data(), l.fl.score, (size_t) NE * sizeof(float),
+                                           cudaMemcpyDeviceToHost, gp.s_copy));
+                        CK(cudaStreamSynchronize(gp.s_copy));
+                    }
+                }
+                std::vector<int> order;
+                cpol::warm_order(l.pf_counts.data(), l.h_slot.data(), blend < 1.0f ? l.h_score.data() : nullptr, NE,
+                                 blend, order);
                 for (int i = 0; i < l.n_res; ++i) pick.push_back(order[(size_t) i]);
             } else {
                 for (int e = 0; e < NE && (int) pick.size() < l.n_res; ++e)
@@ -4443,10 +4501,22 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                     }
                 }
             }
-            l.h_score.assign((size_t) NE, 0.0f);
-            if (max_c > 0) {
-                const float norm = 4.0f / (float) max_c;
-                for (int e = 0; e < NE; ++e) l.h_score[(size_t) e] = (float) l.pf_counts[(size_t) e] * norm;
+            if (warm_now && blend < 1.0f) {
+                cpol::warm_scores_norm(l.pf_counts.data(), max_c, NE, blend, l.h_score);
+            } else if (warm_skip) {
+                // (the scores stay; a GPU-fetch layer's live ones are on the card and go back unchanged)
+                if ((int) l.h_score.size() != NE) l.h_score.assign((size_t) NE, 0.0f);
+                if (l.score_dev) {
+                    CK(cudaMemcpyAsync(l.h_score.data(), l.fl.score, (size_t) NE * sizeof(float),
+                                       cudaMemcpyDeviceToHost, gp.s_copy));
+                    CK(cudaStreamSynchronize(gp.s_copy));
+                }
+            } else {
+                l.h_score.assign((size_t) NE, 0.0f);
+                if (max_c > 0) {
+                    const float norm = 4.0f / (float) max_c;
+                    for (int e = 0; e < NE; ++e) l.h_score[(size_t) e] = (float) l.pf_counts[(size_t) e] * norm;
+                }
             }
             CK(cudaMemcpyAsync(l.fl.slot, l.h_slot.data(), (size_t) NE * sizeof(int), cudaMemcpyHostToDevice,
                                gp.s_copy));
@@ -4454,7 +4524,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                                gp.s_copy));
             CK(cudaMemcpyAsync(l.fl.score, l.h_score.data(), (size_t) NE * sizeof(float), cudaMemcpyHostToDevice,
                                gp.s_copy));
-            std::fill(l.pf_counts.begin(), l.pf_counts.end(), 0);
+            if (!warm_skip) std::fill(l.pf_counts.begin(), l.pf_counts.end(), 0);
         }
         for (auto& gp : gpus_) {
             set_dev(gp.dev);
@@ -4672,6 +4742,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     const int groups = std::min(W * NU, c.n_expert);
 
     if (l.n_res == c.n_expert) {
+        if (l.d_prof != nullptr) k::count_ids(gp.d_ids, W * NU, c.n_expert, l.d_prof, s);
         hy::group_experts(gp.d_ids, W, NU, c.n_expert, l.fl.vram, l.blob, gp.grp_ptr, gp.grp_start, gp.grp_ent, gp.n_groups, s);
         if (!iq::gate_up(a, groups, W, s)) throw std::runtime_error("moe_win: gate_up failed");
         if (o_.lane_parity) k::q8k_rows(gp.eh, W * 16, FE, gp.ehq, gp.ehd, s);
@@ -4684,8 +4755,10 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     }
 
     if (!use_lane) {
+        l.score_dev = true;
+        if (l.d_prof != nullptr) k::count_ids(gp.d_ids, W * NU, c.n_expert, l.d_prof, s);
         k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, -1, l.n_res > 0 && (!o_.repeatable || o_.promote_async > 0),
-                              0.98f, s);
+                              o_.cpol.promo_decay, s);
         hy::fetch_copy(gp.fxs, l.blob, 32, s);
         hy::group_experts(gp.d_ids, W, NU, c.n_expert, nullptr, 0, gp.grp_ptr, gp.grp_start, gp.grp_ent, gp.n_groups,
                           s, nullptr, gp.d_w, gp.fxs.eptr, gp.fxs.who);
@@ -4718,7 +4791,8 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
                           ? std::max(o_.mix_k_gpu, busy_pc_shift_)
                           : 0;
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
-    k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, k_gpu, adapt, 0.98f, s);
+    l.score_dev = false;
+    k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, k_gpu, adapt, o_.cpol.promo_decay, s);
     k::pack_route_win_cpu(gp.d_ids, gp.d_w, gp.fxs.who, W * NU, gp.d_route_win, s);
     CK(cudaEventRecord(gp.ev_route, s));
 
@@ -4795,7 +4869,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
             }
             l.cpu_cache_ready = true;
         }
-        const float dec_w = powf(0.98f, (float) W);
+        const float dec_w = powf(o_.cpol.promo_decay, (float) W);
         for (int e = 0; e < c.n_expert; ++e) l.h_score[(size_t) e] *= dec_w;
         uint8_t active_mask[512] = {};
         for (int i = 0; i < W * NU; ++i) {
@@ -4823,9 +4897,9 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
                     worst_sl = sl;
                 }
             }
-            if (best_m >= 0 && worst_v >= 0 && best_ms > worst_vs && pa_layer) {
+            if (best_m >= 0 && worst_v >= 0 && cpol::promo_beats(best_ms, worst_vs, o_.cpol) && pa_layer) {
                 if (promo_async_issue(gp, l, best_m, worst_v, worst_sl)) --tok_promo_budget_;
-            } else if (best_m >= 0 && worst_v >= 0 && best_ms > worst_vs) {
+            } else if (best_m >= 0 && worst_v >= 0 && cpol::promo_beats(best_ms, worst_vs, o_.cpol)) {
                 l.h_slot[(size_t) worst_v] = -1;
                 l.h_owner[(size_t) worst_sl] = -1;
                 CK(cudaMemcpyAsync(l.fl.slot + worst_v, gp.h_neg1, sizeof(int), cudaMemcpyHostToDevice, s));
@@ -4893,7 +4967,7 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
     if (W > kMaxWin) throw std::runtime_error("step_window requires W <= 4");
     for (int t = 0; t < W; ++t) check_token_id(tokens[t], "step_window");
     promo_async_switch(o_.repeatable);
-    tok_promo_budget_ = (o_.no_promo || (o_.repeatable && o_.promote_async <= 0)) ? 0 : 32;
+    tok_promo_budget_ = (o_.no_promo || (o_.repeatable && o_.promote_async <= 0)) ? 0 : o_.cpol.promo_budget;
     promo_rr_ = c_.n_dense_lead + ((pos0 * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
     const int ngpu = (int) gpus_.size();
     const bool graph_ok = o_.use_graph && active_offload_ == OffloadMode::kGpu && !any_host_unpinned_ && o_.seam_dir.empty();

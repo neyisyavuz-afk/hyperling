@@ -38,6 +38,7 @@
 #include <vector>
 #include "ling_cuts.hpp"
 #include "ling_spec_helpers.hpp"
+#include "ling_cache_policy.hpp"
 
 static int g_fail = 0;
 #define EXPECT(cond, msg, ...)                                                                    \
@@ -1700,6 +1701,108 @@ static void test_spec_helpers() {
 }
 
 
+// part L: the cache's placement rules.  The defaults must make exactly the decisions of the code they replaced
+// (the comparator and score formula are copied here from the engine as it was); the options rank, mix, hold back
+// and budget as documented in ling_cache_policy.hpp.
+static void test_cache_policy() {
+    using namespace ling;
+    const cpol::Opts def;
+    EXPECT(def.is_default(), "default opts are the default");
+    std::mt19937 rng(7);
+    // 1. warm_order with blend 1 == the old stable_sort (counts desc, residents first on ties), many random layers
+    for (int it = 0; it < 200; ++it) {
+        const int NE = 64 + (int) (rng() % 200);
+        std::vector<uint32_t> pf((size_t) NE);
+        std::vector<int> slot((size_t) NE, -1);
+        std::vector<float> sc((size_t) NE);
+        for (int e = 0; e < NE; ++e) {
+            pf[(size_t) e] = rng() % 6;                  // many ties
+            if (rng() % 3 == 0) slot[(size_t) e] = e;
+            sc[(size_t) e] = (float) (rng() % 100) * 0.1f;
+        }
+        std::vector<int> old((size_t) NE);
+        std::iota(old.begin(), old.end(), 0);
+        std::stable_sort(old.begin(), old.end(), [&](int a, int b) {
+            if (pf[(size_t) a] != pf[(size_t) b]) return pf[(size_t) a] > pf[(size_t) b];
+            return (slot[(size_t) a] >= 0) > (slot[(size_t) b] >= 0);
+        });
+        std::vector<int> now;
+        cpol::warm_order(pf.data(), slot.data(), sc.data(), NE, 1.0f, now);
+        EXPECT(now == old, "blend 1 ranks like the old warm (iteration %d)", it);
+        // the inline warm's scores, old formula
+        const int n_res = 1 + (int) (rng() % (NE - 1));
+        std::vector<float> s_old((size_t) NE), s_new = sc;
+        const float ref_c = std::max(1.0f, (float) pf[(size_t) old[(size_t) (n_res - 1)]]);
+        for (int e = 0; e < NE; ++e) s_old[(size_t) e] = std::min(8.0f, 1.5f * (float) pf[(size_t) e] / ref_c);
+        cpol::warm_scores_inline(pf.data(), now, n_res, NE, 1.0f, s_new);
+        EXPECT(std::memcmp(s_old.data(), s_new.data(), (size_t) NE * sizeof(float)) == 0, "inline warm scores");
+        // the borrowed restore's scores, old formula
+        uint32_t mx = 0;
+        for (uint32_t v : pf) mx = std::max(mx, v);
+        if (mx > 0) {
+            std::vector<float> n_old((size_t) NE), n_new;
+            const float norm = 4.0f / (float) mx;
+            for (int e = 0; e < NE; ++e) n_old[(size_t) e] = (float) pf[(size_t) e] * norm;
+            cpol::warm_scores_norm(pf.data(), mx, NE, 1.0f, n_new);
+            EXPECT(std::memcmp(n_old.data(), n_new.data(), (size_t) NE * sizeof(float)) == 0, "norm warm scores");
+        }
+    }
+    // 2. blend: 0 = the decode scores alone, residents first on ties; 0.5 = both shares
+    {
+        const uint32_t pf[6] = {9, 0, 0, 5, 0, 0};
+        const int slot[6] = {-1, 0, -1, -1, 1, -1};
+        const float sc[6] = {0.0f, 4.0f, 0.0f, 0.0f, 2.0f, 2.0f};
+        std::vector<int> o;
+        cpol::warm_order(pf, slot, sc, 6, 0.0f, o);
+        EXPECT(o[0] == 1 && o[1] == 4 && o[2] == 5, "blend 0: decode rank, resident 4 before 5 on the tie");
+        cpol::warm_order(pf, slot, sc, 6, 0.5f, o);
+        // keys: 0: .5*9/14=.321, 1: .5*4/8=.25, 3: .5*5/14=.179, 4: .125, 5: .125
+        EXPECT(o[0] == 0 && o[1] == 1 && o[2] == 3 && o[3] == 4 && o[4] == 5, "blend 0.5 mixes both shares");
+        std::vector<float> s(sc, sc + 6);
+        cpol::warm_scores_inline(pf, o, 2, 6, 0.5f, s);
+        // ref = pf of the 2nd ranked (expert 1) = 0 -> 1; expert 0: .5*min(8,13.5) + .5*0 = 4
+        EXPECT(std::fabs(s[0] - 4.0f) < 1e-6f && std::fabs(s[1] - 2.0f) < 1e-6f, "blend keeps half the old score");
+    }
+    // 3. promotion test: default is best > worst (also at equal scores and at 0), hysteresis and margin hold back
+    {
+        const float vals[] = {0.0f, 1e-7f, 0.5f, 1.0f, 1.5f, 3.0f, 8.0f, 49.0f};
+        for (float b : vals)
+            for (float v : vals) EXPECT(cpol::promo_beats(b, v, def) == (b > v), "default promo %g vs %g", b, v);
+        cpol::Opts h;
+        h.promo_hyst = 1.5f;
+        EXPECT(!cpol::promo_beats(1.4f, 1.0f, h) && cpol::promo_beats(1.6f, 1.0f, h), "hyst 1.5");
+        EXPECT(cpol::promo_beats(0.1f, 0.0f, h), "hyst alone lets anything beat a zero victim");
+        cpol::Opts m;
+        m.promo_margin = 1.5f;
+        EXPECT(!cpol::promo_beats(1.4f, 0.0f, m) && cpol::promo_beats(1.6f, 0.0f, m), "margin 1.5 vs a zero victim");
+        EXPECT(!cpol::promo_beats(4.4f, 3.0f, m) && cpol::promo_beats(4.6f, 3.0f, m), "margin is additive");
+        EXPECT(!m.is_default() && !h.is_default(), "changed opts are not default");
+    }
+    // 4. decay and warm gate
+    {
+        EXPECT(cpol::decay_pow(def, 1) == 0.98f, "decay W=1 is the factor itself");
+        EXPECT(cpol::decay_pow(def, 3) == powf(0.98f, 3.0f), "decay W=3 like the window path");
+        EXPECT(cpol::warm_due(1, def) && cpol::warm_due(33, def), "default: every call warms");
+        cpol::Opts w;
+        w.warm_min_tokens = 2048;
+        EXPECT(!cpol::warm_due(512, w) && cpol::warm_due(2048, w) && cpol::warm_due(16384, w), "warm-min-tokens");
+    }
+    // 5. a tiny decode with the budget: 3 layers want to promote, budget 2 -> 2 promotions this token
+    {
+        cpol::Opts b;
+        b.promo_budget = 2;
+        int budget = b.promo_budget, done = 0;
+        const float best[3] = {3.0f, 2.0f, 5.0f}, worst[3] = {1.0f, 1.0f, 1.0f};
+        for (int L = 0; L < 3; ++L)
+            if (budget > 0 && cpol::promo_beats(best[L], worst[L], b)) {
+                --budget;
+                ++done;
+            }
+        EXPECT(done == 2 && budget == 0, "budget caps the token's promotions");
+    }
+}
+
+
 int main() {
     test_expert_slot_order_regression();
     test_ram_snapshot_restore_decision();
@@ -1722,6 +1825,7 @@ int main() {
     test_os_layer();
     test_onepass_cut_plan();
     test_spec_helpers();
+    test_cache_policy();
     if (g_fail != 0) {
         std::fprintf(stderr, "ling_unit_test: %d failure(s)\n", g_fail);
         return 1;

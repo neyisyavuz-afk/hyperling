@@ -103,6 +103,29 @@ Two flags are off by default and change only where the model's bytes sit:
 Without either flag a plan is what it was, `--mtp` loaded or not: the trunk's KV and its VRAM slots stay
 independent of the draft block (`tools/ling_fit.py`'s invariant).
 
+### The VRAM expert cache's rules
+
+Which experts hold the VRAM slots changes only where an expert is computed (a slot or the CPU lane), never what. The
+rules live in `src/ling/ling_cache_policy.hpp`; every default is the engine as it was:
+
+- `--warm-min-tokens N` (0): a prefill call shorter than N tokens leaves the placement as the decode left it; its
+  routing counts carry over into the next call's warm. With 0 every call re-ranks the cache, also a 33-token tool
+  result or the serve loop's 512-token tail call.
+- `--warm-blend a` (1): the warm ranks by `a * prompt share + (1 - a) * decode score share` instead of the prompt
+  counts alone (residents first on ties), and the new scores keep `(1 - a)` of the old ones.
+- `--promo-hyst g` (1), `--promo-margin m` (0): a CPU-lane expert takes a resident's slot only when
+  `score(best) > g * score(victim) + m`. The margin is Strata's `--adapt-min-gain` rule (MIT, Niko1221 and the Strata
+  contributors).
+- `--promo-decay d` (0.98): the routing scores' decay per position (CPU-lane scores and the GPU-fetch path's).
+- `--promo-budget n` (32): promotions a token over all layers.
+- `--profile-out PATH [--profile-save-every N]`: the learnt routing profile, now with the GPU-fetch layers (mixed
+  gate/up types, blk 8-11, counted on the card); with N > 0 the server writes it after every N requests (`.tmp`, then
+  renamed), not only when it stops.
+
+`--no-promo` turns warm and promotions off whatever these say; `--repeatable` keeps promotions off (unless
+`--promote-async`). `tools/ling_cache_sim.py` replays a routing trace (`LING_TRACE`) or a synthetic session against
+these rules and prints hit rate, promotions, PCIe and RAM bytes per token for each setting.
+
 ## 5. Defaults, template, thinking, tools
 
 - **Sampling**: the model's own `generation_config.json` - temperature 1.0, top-p 0.95, top-k 20; no min-p and no

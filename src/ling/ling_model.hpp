@@ -19,6 +19,7 @@
 
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
+#include "ling_cache_policy.hpp"
 #include "ling_kernels.cuh"
 #include "ling_promo.hpp"
 #include "ling_restore.hpp"
@@ -97,6 +98,10 @@ struct Options {
     bool no_promo = false;           // disable per-token async VRAM promotions (for isolated placement checks)
     bool onepass_cuts = false;       // --onepass-cuts: the serve loop's restore points are copied out inside one prefill
                                      // pass (same chunks as the cut-by-cut calls) instead of one prefill call per cut
+    cpol::Opts cpol;                 // the cache's placement rules (ling_cache_policy.hpp): --warm-min-tokens,
+                                     // --warm-blend, --promo-hyst, --promo-margin, --promo-decay, --promo-budget;
+                                     // the defaults are the engine as before
+    int profile_save_every = 0;      // --profile-save-every N: --profile-out is written after every N serve requests
     bool host_sparse = false;        // --host-sparse: a RAM-tier layer keeps only its experts outside VRAM in RAM
                                      // (plus one spare slot); a VRAM expert that is evicted is copied back from VRAM
     int promote_async = 0;           // --promote-async N: a CPU-lane promotion is copied into one of N spare VRAM
@@ -234,6 +239,8 @@ public:
     bool load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& out,
                            std::vector<std::string>* skipped_logs = nullptr) const;
     bool save_profile_now(const std::string& path, std::string& err) const;
+    // The GPU-fetch layers' device routing counts (mixed gate/up types) into profile_counts; before a save.
+    void flush_dev_profile();
 
     void reset();
 
@@ -331,6 +338,8 @@ private:
         std::vector<float> h_score;
         std::vector<uint32_t> pf_counts;
         std::vector<uint32_t> profile_counts;  // cumulative routing counts across session
+        unsigned* d_prof = nullptr;            // (--profile-out) the GPU-fetch path's routing counts on the device
+        bool score_dev = false;                // the live routing scores are fl.score (GPU-fetch path), not h_score
         bool cpu_cache_ready = false;
         int promo_pending_e = -1;
         int promo_pending_v = -1;
@@ -512,6 +521,7 @@ private:
     unsigned long long graph_captures_ = 0;
     unsigned long long launches_per_tok_ = 0;
     int tok_promo_budget_ = 0;
+    int pf_call_tokens_ = 0;   // the running prefill call's token count (--warm-min-tokens)
     unsigned long long pa_issued_ = 0, pa_switched_ = 0, pa_dropped_ = 0, pa_no_buf_ = 0;
     int promo_rr_ = 0;
     double last_warm_s_ = 0.0;

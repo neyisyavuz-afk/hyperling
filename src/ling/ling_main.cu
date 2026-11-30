@@ -1584,6 +1584,19 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         std::printf("DONE %d %zu %.1f %.1f %s %llu %llu %zu %llu %llu\n", produced, r.ids.size(), prompt_ms, decode_ms,
                     finish, d_acc, d_off, reused, dh, dp);
         std::fflush(stdout);
+        // --profile-save-every N: the learnt routing profile on disk every N requests (written to .tmp, then renamed),
+        // not only when the server stops - a killed server keeps what it counted up to its last save
+        const int pse = model.opts().profile_save_every;
+        if (pse > 0 && !model.opts().profile_out.empty() && req_counter % (uint64_t) pse == 0) {
+            std::string perr;
+            try {
+                model.flush_dev_profile();
+                if (!model.save_profile_now(model.opts().profile_out, perr))
+                    std::fprintf(stderr, "ling profile: save failed: %s\n", perr.c_str());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "ling profile: save failed: %s\n", e.what());
+            }
+        }
         g_wd_busy.store(false);
     }
     return 0;
@@ -1598,6 +1611,8 @@ static void print_usage(FILE* f) {
                  "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]]\n"
                  "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8]\n"
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm] [--promote-async N] [--mtp-ram] [--thp]\n"
+                 "          [--warm-min-tokens N] [--warm-blend F] [--promo-hyst F] [--promo-margin F] [--promo-decay F]\n"
+                 "          [--promo-budget N] [--profile-out PATH [--profile-save-every N]]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop] [--sampling host|gpu]\n"
                  "          [--mtp-catchup full|kv] [--mtp-window N] [--lookup-min-gram 2..8] [--lookup-gate on|off] [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
@@ -1730,6 +1745,14 @@ int main(int argc, char** argv) {
         else if (a == "--no-profile") opt.no_profile = true;
         else if (a == "--profile") opt.profile_path = val("--profile");
         else if (a == "--profile-out") opt.profile_out = val("--profile-out");
+        else if (a == "--profile-save-every") opt.profile_save_every = std::max(0, std::atoi(val("--profile-save-every").c_str()));
+        // the VRAM expert cache's placement rules (src/ling/ling_cache_policy.hpp; defaults = the engine before them)
+        else if (a == "--warm-min-tokens") opt.cpol.warm_min_tokens = std::max(0, std::atoi(val("--warm-min-tokens").c_str()));
+        else if (a == "--warm-blend") opt.cpol.warm_blend = std::max(0.0f, std::min(1.0f, (float) std::atof(val("--warm-blend").c_str())));
+        else if (a == "--promo-hyst") opt.cpol.promo_hyst = std::max(0.0f, (float) std::atof(val("--promo-hyst").c_str()));
+        else if (a == "--promo-margin") opt.cpol.promo_margin = std::max(0.0f, (float) std::atof(val("--promo-margin").c_str()));
+        else if (a == "--promo-decay") opt.cpol.promo_decay = std::max(0.5f, std::min(1.0f, (float) std::atof(val("--promo-decay").c_str())));
+        else if (a == "--promo-budget") opt.cpol.promo_budget = std::max(0, std::min(4096, std::atoi(val("--promo-budget").c_str())));
         else if (a == "--cal-file") opt.cal_file = val("--cal-file");
         else if (a == "--restore-dir") opt.restore_dir = val("--restore-dir");
         else if (a == "--restore-dir-max-mb") opt.restore_dir_max_mb = (size_t) std::max(0, std::atoi(val("--restore-dir-max-mb").c_str()));

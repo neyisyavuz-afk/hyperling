@@ -104,6 +104,10 @@ void mla_o_finalize_gate(const float* o_acc, const float* l, const float* gate, 
 /// Compute max_e (bounds[e+1] - bounds[e]) into *out_dev (1 int).
 void max_rows_from_bounds(const int* bounds, int n_slots, int* out_dev, cudaStream_t s);
 
+// Routing counts for the expert profile: ++cnt[ids[i]] for i < n (ids outside [0, n_exp) are skipped).  Only the
+// count buffer is written; the GPU-fetch layers' profile rows (part L, --profile-out).
+void count_ids(const int* ids, int n, int n_exp, unsigned* cnt, cudaStream_t s);
+
 /// Fast O(N) adaptive expert cache resolver (drop-in replacement for hy4::k::fetch_resolve):
 /// Immediate O(1) fast-exit when n_miss == 0; single-pass warp-parallel victim selection when n_miss > 0.
 void fetch_resolve_fast(const int* ids, int T, int n_used, const hy4::k::FetchLayer& fl, const hy4::k::FetchScratch& fs,

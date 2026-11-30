@@ -3235,6 +3235,19 @@ void max_rows_from_bounds(const int* bounds, int n_slots, int* out_dev, cudaStre
     max_rows_from_bounds_kernel<<<1, 256, 0, s>>>(bounds, n_slots, out_dev);
 }
 
+__global__ void count_ids_kernel(const int* __restrict__ ids, int n, int n_exp, unsigned* __restrict__ cnt) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const int e = ids[i];
+        if (e >= 0 && e < n_exp) atomicAdd(&cnt[e], 1u);
+    }
+}
+
+void count_ids(const int* ids, int n, int n_exp, unsigned* cnt, cudaStream_t s) {
+    if (n <= 0) return;
+    count_ids_kernel<<<(n + 127) / 128, 128, 0, s>>>(ids, n, n_exp, cnt);
+}
+
 void fetch_resolve_fast(const int* ids, int T, int n_used, const hy4::k::FetchLayer& fl, const hy4::k::FetchScratch& fs,
                         int k_gpu, bool cache, float decay, cudaStream_t s) {
     fetch_resolve_fast_kernel<<<1, 512, 0, s>>>(ids, T, n_used, fl, fs, k_gpu, cache ? 1 : 0, decay);
