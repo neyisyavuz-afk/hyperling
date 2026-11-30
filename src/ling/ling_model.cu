@@ -1862,6 +1862,9 @@ Model::~Model() {
         if (gp.ev_d2h != nullptr) cudaEventDestroy(gp.ev_d2h);
         if (gp.ev_norm != nullptr) cudaEventDestroy(gp.ev_norm);
         if (gp.ev_sh != nullptr) cudaEventDestroy(gp.ev_sh);
+        if (gp.ev_pre != nullptr) cudaEventDestroy(gp.ev_pre);
+        if (gp.ev_pfh_x != nullptr) cudaEventDestroy(gp.ev_pfh_x);
+        if (gp.ev_pfh_o != nullptr) cudaEventDestroy(gp.ev_pfh_o);
         for (cudaEvent_t ev : gp.pa_done)
             if (ev != nullptr) cudaEventDestroy(ev);
         for (cudaEvent_t ev : gp.pa_free)
@@ -3285,6 +3288,9 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
     // 2. Read back routing IDs and identify hits vs misses
     std::vector<int> miss_list;
     std::vector<int> chunk_counts((size_t) NE, 0);
+    // (--pf-hybrid: a block the lane may take a share of - its routing weights are read back as the tiny path's)
+    const bool hyb_may = o_.pf_hybrid && lane_ && ngpu == 1 && B > 48 && B <= o_.pf_hybrid_max && !o_.repeatable &&
+                         !o_.lane_parity && l.host_pinned && l.host_blobs != nullptr && lane_ok(l);
     int vram_hits = 0;
     int vram_max_rows = 0;
     if (n_res_eff < NE || rep_sets) {
@@ -3292,7 +3298,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
             CK(cudaMemcpyAsync(l.h_slot.data(), l.fl.slot, (size_t) NE * sizeof(int), cudaMemcpyDeviceToHost, s));
         }
         CK(cudaMemcpyAsync(gp.h_pf_ids, mb.ids, (size_t) B * NU * sizeof(int), cudaMemcpyDeviceToHost, s));
-        if (lane_ && B <= 48) {
+        if ((lane_ && B <= 48) || hyb_may) {
             CK(cudaMemcpyAsync(gp.h_pf_w, mb.w, (size_t) B * NU * sizeof(float), cudaMemcpyDeviceToHost, s));
         }
         CK(cudaStreamSynchronize(s));
@@ -3490,6 +3496,19 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
         CK(cudaEventRecord(g.ev_pmap[ring], g.s_copy));
         if (rep_sets) {
             // weights stay where they are in VRAM: nothing to stage
+        } else if (l.host_pinned && g.pre_pool != nullptr && g.pre.layer == il) {
+            // (--pf-prestream: the experts the pool holds VRAM -> VRAM into the same stage slots, the others as below)
+            for (const pfstream::Copy& cp : g.pre.stage_copies(il, blist)) {
+                uint8_t* dst = g.pf_stage[buf] + (size_t) cp.stage_b * l.blob;
+                if (cp.kind == pfstream::Copy::kPoolToStage) {
+                    CK(cudaMemcpyAsync(dst, g.pre_pool + (size_t) cp.pool_slot * max_blob_, l.blob,
+                                       cudaMemcpyDeviceToDevice, g.s_copy));
+                    ++pfs_.pre_used;
+                } else {
+                    CK(cudaMemcpyAsync(dst, l.hb(cp.e), l.blob, cudaMemcpyHostToDevice, g.s_copy));
+                    ++pfs_.stage_host;
+                }
+            }
         } else if (l.host_pinned) {
             for (int b = 0; b < Bn; ++b) {
                 const int e = blist[(size_t) b];
@@ -3522,6 +3541,43 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
     const bool cpu_miss = !o_.repeatable && !o_.lane_parity && !miss_list.empty() && lane_ && B <= 48 && lane_ok(l);
     const bool use_ep = !o_.repeatable && !o_.lane_parity && o_.ep_prefill && !cpu_miss && ngpu >= 2 && B >= 256 &&
                         (int) miss_list.size() >= 32 && l.host_pinned;
+
+    // --pf-hybrid: the misses with the fewest rows to the CPU lane, the others staged as before (ling_pf_stream.hpp);
+    // the block's activations go to the host now, on the copy stream the decode uses (the compute stream is idle)
+    std::vector<int> hyb_cpu;
+    double hyb_model_s = 0.0;
+    long long hyb_rows = 0;
+    if (hyb_may && !cpu_miss && !use_ep && !miss_list.empty()) {
+        std::vector<pfstream::Miss> ms;
+        ms.reserve(miss_list.size());
+        for (int e : miss_list) ms.push_back({e, chunk_counts[(size_t) e], gp.pre_pool != nullptr && gp.pre.holds(il, e)});
+        pfstream::Rates r = o_.pf_rates;
+        r.cpu_scale = pfh_cal_.scale;
+        const size_t io = (size_t) 2 * (size_t) B * (size_t) E * sizeof(float);
+        pfstream::Split sp = pfstream::plan_split(ms, l.blob, io, r, o_.pf_hybrid_gain);
+        if (!sp.cpu.empty() && gp.h_pfh_cap == 0) {   // (once: the largest block it can see, <= --pf-hybrid-max)
+            const int cap = std::max(B, std::min(o_.pf_hybrid_max, gp.h_pf_cap));
+            gp.h_pfh_x = (float*) host_alloc(gp, (size_t) cap * E * sizeof(float));
+            gp.h_pfh_o = (float*) host_alloc(gp, (size_t) cap * E * sizeof(float));
+            gp.h_pfh_cap = cap;
+            set_dev(gp.dev);
+            CK(cudaEventCreateWithFlags(&gp.ev_pfh_x, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&gp.ev_pfh_o, cudaEventDisableTiming));
+        }
+        if (!sp.cpu.empty() && gp.h_pfh_cap >= B) {
+            hyb_cpu = std::move(sp.cpu);
+            hyb_rows = sp.cpu_rows;
+            hyb_model_s = pfstream::lane_model_s((int) hyb_cpu.size(), hyb_rows, l.blob, r);
+            miss_list = std::move(sp.gpu);
+            set_dev(gp.dev);
+            // (mb.cur is written on the compute stream: the copy on s_d2h waits for it explicitly, not only through
+            // the routing read-back's synchronize; and h_pfh_x is not read by an earlier layer's lane any more - that
+            // ran synchronously on this thread)
+            CK(cudaEventRecord(gp.ev_pfh_x, s));
+            CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_pfh_x, 0));
+            CK(cudaMemcpyAsync(gp.h_pfh_x, mb.cur, (size_t) B * E * sizeof(float), cudaMemcpyDeviceToHost, gp.s_d2h));
+        }
+    }
 
     // 4. Partition misses across owner GPU + idle helper GPUs (EP Prefill Relay)
     std::vector<std::vector<int>> gpu_misses((size_t) ngpu);
@@ -3694,6 +3750,48 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
             if (bi + 1 < obatches.size()) stage_batch_on(gp, obatches, bi + 1);
         }
         if (!l.host_pinned) CK(cudaEventSynchronize(gp.ev_comp[(obatches.size() - 1) & 1u]));
+    }
+
+    // --pf-prestream: the next layer's experts behind this layer's copies (they move while the GPU computes)
+    pf_prestream_next(gi, il, B, is_last_block);
+
+    // --pf-hybrid: the lane's share while the GPU streams and runs the rest; its sums added into the block's MoE
+    if (!hyb_cpu.empty()) {
+        std::vector<uint8_t> on_cpu((size_t) NE, 0);
+        for (int e : hyb_cpu) on_cpu[(size_t) e] = 1;
+        std::vector<hy4::CpuEntry> entries;
+        entries.reserve((size_t) hyb_rows);
+        for (int t = 0; t < B; ++t)
+            for (int j = 0; j < NU; ++j) {
+                const int e = gp.h_pf_ids[t * NU + j];
+                if (on_cpu[(size_t) e]) entries.push_back({t, e, gp.h_pf_w[t * NU + j]});
+            }
+        CK(cudaStreamSynchronize(gp.s_d2h));
+        // (the last layer's sums are uploaded from h_pfh_o on the compute stream: the lane writes it only after them)
+        CK(cudaEventSynchronize(gp.ev_pfh_o));
+        const auto tl0 = std::chrono::steady_clock::now();
+        run_cpu_entries(l, entries, gp.h_pfh_x, B, gp.h_pfh_o);
+        const double lane_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
+        pfh_cal_.observe(hyb_model_s, lane_s);
+        ++pfs_.hyb_layers;
+        pfs_.hyb_experts += hyb_cpu.size();
+        pfs_.hyb_rows += (unsigned long long) entries.size();
+        pfs_.hyb_lane_s += lane_s;
+        pfs_.hyb_model_s += hyb_model_s;
+        set_dev(gp.dev);
+        for (int t0 = 0; t0 < B; t0 += P) {
+            const int T = std::min(P, B - t0);
+            if (accum) {
+                CK(cudaMemcpyAsync(gp.pf_out, gp.h_pfh_o + (size_t) t0 * E, (size_t) T * E * sizeof(float),
+                                   cudaMemcpyHostToDevice, s));
+                hy::add(mb.moe + (size_t) t0 * E, gp.pf_out, (size_t) T * E, s);
+            } else {
+                CK(cudaMemcpyAsync(mb.moe + (size_t) t0 * E, gp.h_pfh_o + (size_t) t0 * E,
+                                   (size_t) T * E * sizeof(float), cudaMemcpyHostToDevice, s));
+            }
+        }
+        CK(cudaEventRecord(gp.ev_pfh_o, s));
+        accum = true;
     }
     if (!accum) CK(cudaMemsetAsync(mb.moe, 0, (size_t) B * E * 4, s));
 
@@ -3892,6 +3990,101 @@ void Model::kv_reuse_begin(int pos0, int n, bool mtp_device_stage) {
             if (!l.kda) l.kvr_slot = slot++;
         }
     }
+}
+
+// --pf-prestream: one pool a GPU for the prompt, from the VRAM the K/V tile store left free (kv_reuse_begin runs
+// first: the same reserve and the prompt's own allocations kept free, plus 1/32 of the card for the driver / BLAS;
+// pfstream::pool_slots)
+void Model::pf_pool_begin(int n) {
+    pf_pool_release();
+    pfs_.reset();
+    if (!o_.pf_prestream || o_.repeatable || o_.lane_parity || o_.pf_prestream_gib <= 0.0 || max_blob_ == 0) return;
+    if (n < std::max(1, o_.pf_prestream_min)) return;
+    const Config& c = c_;
+    const int E = c.n_embd;
+    const size_t reserve_b = o_.reserve_gb > 0.0 ? (size_t) (o_.reserve_gb * (double) (1ULL << 30)) : 0u;
+    for (int gi = 0; gi < (int) gpus_.size(); ++gi) {
+        Gpu& gp = gpus_[(size_t) gi];
+        bool any = false;
+        for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
+            const Layer& l = layers_[(size_t) il];
+            if (l.host_blobs != nullptr && l.host_pinned) any = true;
+        }
+        if (!any) continue;
+        set_dev(gp.dev);
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) {
+            cudaGetLastError();
+            continue;
+        }
+        size_t keep = reserve_b + (size_t) 3 * (size_t) n * sizeof(int);
+        if (mtp_loaded_ && gi == (int) gpus_.size() - 1)
+            keep += pfmem::stage_bytes(gp.pf_cap, E, c.kv_lora, c.n_rot);
+        const size_t want = (size_t) (o_.pf_prestream_gib * (double) (1ULL << 30));
+        const int slots = pfstream::pool_slots(fb, keep, tb, want, max_blob_);
+        if (slots <= 0) continue;
+        void* buf = nullptr;
+        if (cudaMalloc(&buf, (size_t) slots * max_blob_) != cudaSuccess) {
+            cudaGetLastError();
+            continue;
+        }
+        if (gp.ev_pre == nullptr) CK(cudaEventCreateWithFlags(&gp.ev_pre, cudaEventDisableTiming));
+        gp.pre_pool = (uint8_t*) buf;
+        gp.pre_bytes = (size_t) slots * max_blob_;
+        gp.pre.reset(c.n_expert, slots);
+        std::fprintf(stderr, "ling prompt: GPU%d streams up to %d experts of the next layer ahead (%.2f GiB)\n", gp.dev,
+                     slots, (double) gp.pre_bytes / (double) (1ULL << 30));
+    }
+}
+
+void Model::pf_pool_release() {
+    for (auto& gp : gpus_) {
+        if (gp.pre_pool == nullptr) continue;
+        set_dev(gp.dev);
+        cudaStreamSynchronize(gp.s_copy);   // (its last copies read or write the pool)
+        if (cudaFree(gp.pre_pool) != cudaSuccess) cudaGetLastError();
+        gp.pre_pool = nullptr;
+        gp.pre_bytes = 0;
+        gp.pre.reset(0, 0);
+    }
+}
+
+// At the end of layer il's MoE (its sets' copies all issued): the next MoE layer of this GPU - the first one again for
+// the next block - has its non-resident experts copied into the pool, behind il's copies on the copy stream.  An
+// expert's bytes never change, so what the pool holds stays valid until it is refilled.
+void Model::pf_prestream_next(int gi, int il, int B, bool is_last_block) {
+    Gpu& gp = gpus_[(size_t) gi];
+    if (gp.pre_pool == nullptr || gp.pre.cap <= 0 || B < o_.pf_prestream_min) return;
+    const Config& c = c_;
+    const int NE = c.n_expert;
+    const int first = std::max(gp.l0, c.n_dense_lead);
+    int nl = il + 1;
+    if (nl >= gp.l1) {
+        if (is_last_block) return;
+        nl = first;
+    }
+    if (nl < first || nl >= gp.l1 || nl == il) return;
+    Layer& n = layers_[(size_t) nl];
+    if (n.host_blobs == nullptr || !n.host_pinned) return;
+    const bool borrowed = pf_borrowed_ != nullptr && (size_t) nl < pf_borrowed_->size() && (*pf_borrowed_)[(size_t) nl];
+    if (!borrowed && n.n_res >= NE) return;
+    if (gp.pre.layer == nl) return;   // (one layer a GPU: it holds them already)
+    const int* slot = (borrowed || n.n_res <= 0 || (int) n.h_slot.size() != NE) ? nullptr : n.h_slot.data();
+    // (host-sparse: an expert without a host slot lives only in VRAM - n.hb() would point at no blob of it)
+    const int* hslot = n.sparse && (int) n.hslot.size() == NE ? n.hslot.data() : nullptr;
+    if (n.sparse && hslot == nullptr) return;
+    const std::vector<int> picks = pfstream::prestream_pick(n.pf_counts.data(), slot, NE, gp.pre.cap, hslot);
+    if (picks.empty()) return;
+    set_dev(gp.dev);
+    if (n.sparse) {
+        // (a host slot's bytes can still be on their way from VRAM - a swap on the compute stream: after them)
+        CK(cudaEventRecord(gp.ev_pre, gp.s));
+        CK(cudaStreamWaitEvent(gp.s_copy, gp.ev_pre, 0));
+    }
+    for (const pfstream::Copy& cp : gp.pre.fill(nl, picks))
+        CK(cudaMemcpyAsync(gp.pre_pool + (size_t) cp.pool_slot * max_blob_, n.hb(cp.e), n.blob, cudaMemcpyHostToDevice,
+                           gp.s_copy));
+    pfs_.pre_issued += (unsigned long long) picks.size();
 }
 
 const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<float>* all_logits_host,
@@ -4195,7 +4388,26 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         Model* m;
         ~KvReuseEnd() { m->kv_reuse_release(); }
     } kv_reuse_end{this};
-    kv_reuse_begin(pos0, n, mtp_stage_wanted);
+    // --pf-prestream / --pf-hybrid: the pool (from what the K/V tile store's plan left) and the prompt's counts
+    struct PfStreamEnd {
+        Model* m;
+        ~PfStreamEnd() {
+            m->pf_pool_release();
+            m->pf_borrowed_ = nullptr;
+            const PfStreamStats& st = m->pfs_;
+            if (st.pre_issued > 0 || st.hyb_layers > 0)
+                std::fprintf(stderr,
+                             "ling pf-stream: %llu experts streamed ahead, %llu of them staged from the pool, %llu over "
+                             "PCIe at the sets; hybrid %llu layers, %llu experts / %llu rows on the lane in %.3f s "
+                             "(model %.3f s, scale %.2f)\n",
+                             (unsigned long long) st.pre_issued, (unsigned long long) st.pre_used,
+                             (unsigned long long) st.stage_host, st.hyb_layers, st.hyb_experts, st.hyb_rows,
+                             st.hyb_lane_s, st.hyb_model_s, m->pfh_cal_.scale);
+        }
+    } pf_stream_end{this};
+    pf_borrowed_ = &layer_borrowed;
+    kv_reuse_begin(pos0, n, mtp_stage_wanted);   // (first: at long prompts its tiles are worth more than the pool)
+    pf_pool_begin(n);
     if (mtp_stage_wanted) {
         mtp_stage_alloc(gpus_.back(), P);
         prompt_bufs.stage = mtp_stage_.active();
@@ -4238,6 +4450,9 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                 }
             }
         }
+        // (--pf-prestream: the prompt's first block streams its first MoE layer ahead too, under the attention
+        //  before it; later blocks get it from the last layer of the block before)
+        if (blk == 0) pf_prestream_next(gi, std::max(gp.l0, c.n_dense_lead) - 1, B, false);
         for (int il = gp.l0; il < gp.l1; ++il) {
             Layer& l = layers_[(size_t) il];
             set_dev(gp.dev);
@@ -4481,8 +4696,9 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         }
     }
 
-    // Drop the prompt tile store before restoring the borrowed expert layers.
+    // Drop the prompt tile store (and the prestream pool) before restoring the borrowed expert layers.
     kv_reuse_release();
+    pf_pool_release();
 
     // Restore the 1-2 borrowed tail layers (warming them directly from pf_counts if cache_warm is enabled)
     if (borrow_bytes > 0) {

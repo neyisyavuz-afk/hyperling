@@ -21,6 +21,7 @@
 #include "hy4_lane.hpp"
 #include "ling_cache_policy.hpp"
 #include "ling_kernels.cuh"
+#include "ling_pf_stream.hpp"
 #include "ling_promo.hpp"
 #include "ling_restore.hpp"
 #include "ling_sys.hpp"
@@ -121,6 +122,20 @@ struct Options {
     bool lane_mixed = false;         // --lane-mixed: a layer whose gate and up experts are of different types (Maya-L's
                                      // layers 8-11: gate IQ3_XXS, up IQ3_S) runs its experts outside VRAM on the CPU lane,
                                      // each matrix with its own rows; off: the GPU fetch from pinned RAM, as before
+    // --pf-prestream: a prompt block's next MoE layer's non-resident experts are copied into a VRAM pool (up to
+    // --pf-prestream-gib per GPU, taken before the K/V tile store) while this layer's last sets, the next attention
+    // and its router run; its sets then take them VRAM -> VRAM (bit-identical: only where the bytes come from changes).
+    // Blocks of fewer than --pf-prestream-min tokens do not stream ahead.  Off: as before.
+    bool pf_prestream = false;
+    double pf_prestream_gib = 0.5;
+    int pf_prestream_min = 256;
+    // --pf-hybrid: a block of 49..--pf-hybrid-max tokens gives the misses with the fewest rows to the CPU lane (the
+    // decode lane's numerics) while the GPU streams the others, when the planner (ling_pf_stream.hpp) models at
+    // least --pf-hybrid-gain less time; --pf-hybrid-rates sets its starting rates.  Off: as before.
+    bool pf_hybrid = false;
+    int pf_hybrid_max = 4096;
+    double pf_hybrid_gain = 0.05;
+    pfstream::Rates pf_rates;
     int lookahead = -1;              // -1: auto (measure & keep if faster), 0: off, 1: on
     bool direct_io = false;          // buffered SSD reads by default (wins on NVMe under cgroup caps); --direct opts in
     bool recalibrate = false;        // ignore cached per-PC calibration and re-measure
@@ -461,6 +476,17 @@ private:
         int* d_max_rows = nullptr;
         int* h_max_rows = nullptr;
         uint8_t* h_pf_stage[2] = {nullptr, nullptr};
+        // --pf-prestream: the next layer's experts streamed ahead (a prompt's, freed with it) and what it holds
+        uint8_t* pre_pool = nullptr;
+        size_t pre_bytes = 0;
+        pfstream::Pool pre;
+        cudaEvent_t ev_pre = nullptr;   // (a host-sparse layer's prestream waits for the compute stream's swaps)
+        // --pf-hybrid: pinned copies of a block's activations and of the lane's sums (h_pfh_cap tokens each)
+        float* h_pfh_x = nullptr;
+        float* h_pfh_o = nullptr;
+        int h_pfh_cap = 0;
+        cudaEvent_t ev_pfh_x = nullptr;   // (compute stream: the block's activations written - the D2H waits for it)
+        cudaEvent_t ev_pfh_o = nullptr;   // (compute stream: the lane's sums uploaded - h_pfh_o may be written again)
         // --promote-async: spare buffers (max_blob_ each), a copy's end (s_copy) and the buffer's last read (s)
         uint8_t* pa_buf = nullptr;
         int* h_pa_vals = nullptr;              // pinned [n][2]: the slot / owner values a switch copies to the device
@@ -560,6 +586,25 @@ private:
     void* dev_alloc(Gpu& g, size_t bytes);
     void kv_reuse_begin(int pos0, int n, bool mtp_device_stage);   // a prompt's kept K/V tiles: sized from free VRAM (or none)
     void kv_reuse_release();
+    // --pf-prestream: a prompt's pool per GPU (from free VRAM, before the K/V tile store; freed with the prompt), and
+    // the copies at a layer's end that fill it with the next MoE layer's experts
+    void pf_pool_begin(int n);
+    void pf_pool_release();
+    void pf_prestream_next(int gi, int il, int B, bool is_last_block);
+    const std::vector<bool>* pf_borrowed_ = nullptr;   // the running prompt's borrowed layers (nullptr: none)
+    pfstream::LaneCal pfh_cal_;                          // --pf-hybrid: the lane's measured / modelled time
+    struct PfStreamStats {   // (a prompt's; the multi-GPU stage threads add to the counters too)
+        std::atomic<unsigned long long> pre_issued{0}, pre_used{0}, stage_host{0};   // experts: ahead / taken / PCIe
+        unsigned long long hyb_layers = 0, hyb_experts = 0, hyb_rows = 0;            // (--pf-hybrid: one GPU only)
+        double hyb_lane_s = 0.0, hyb_model_s = 0.0;
+        void reset() {
+            pre_issued = 0;
+            pre_used = 0;
+            stage_host = 0;
+            hyb_layers = hyb_experts = hyb_rows = 0;
+            hyb_lane_s = hyb_model_s = 0.0;
+        }
+    } pfs_;
     void* host_alloc(Gpu& g, size_t bytes);
     void set_dev(int dev);
     void check_token_id(int tok, const char* where) const;

@@ -17,6 +17,7 @@
 #include "ling_mla_pf.hpp"
 #include "ling_mla_plan.hpp"
 #include "ling_moe_plan.hpp"
+#include "ling_pf_stream.hpp"
 #include "ling_prefill_mem.hpp"
 #include "ling_promo.hpp"
 #include "ling_restore.hpp"
@@ -2096,6 +2097,274 @@ static void test_mla_pf_flash_emulation() {
                 "%.2e)\n", worst_f, worst_c, worst_fc);
 }
 
+// --pf-prestream (ling_pf_stream.hpp): what is streamed ahead, and that a set's stage slots hold the right bytes when
+// the copies run in their stream's issue order (decisions made when issued, as the engine does), whatever the pool
+// held; a pool refilled ahead of the reads issued before it would not
+static void test_pf_prestream_pick() {
+    namespace S = ling::pfstream;
+    const int NE = 10;
+    const uint32_t cnt[NE] = {5, 0, 9, 9, 1, 0, 7, 2, 3, 4};
+    const int slot[NE] = {-1, 0, -1, 1, -1, -1, -1, 2, -1, -1};
+    const std::vector<int> a = S::prestream_pick(cnt, slot, NE, 4);
+    EXPECT((a == std::vector<int>{2, 6, 0, 9}), "most picked non-resident first (%zu)", a.size());
+    const std::vector<int> b = S::prestream_pick(cnt, nullptr, NE, 3);
+    EXPECT((b == std::vector<int>{2, 3, 6}), "a borrowed layer: every expert, ties by id");
+    const std::vector<int> c = S::prestream_pick(nullptr, slot, NE, 100);
+    EXPECT((c == std::vector<int>{0, 2, 4, 5, 6, 8, 9}), "no counts: by id, all non-resident within cap");
+    EXPECT(S::prestream_pick(cnt, slot, NE, 0).empty() && S::prestream_pick(cnt, slot, 0, 4).empty(), "empty cases");
+    // a host-sparse layer: an expert without a host slot is never streamed (no host bytes), the cap counts the others
+    const int hslot[NE] = {0, -1, -1, 1, 2, 3, 4, 5, -1, 6};
+    const std::vector<int> d = S::prestream_pick(cnt, slot, NE, 4, hslot);
+    EXPECT((d == std::vector<int>{6, 0, 9, 4}), "host-sparse: skips 2 and 8 (no host slot)");
+    const std::vector<int> f = S::prestream_pick(cnt, nullptr, NE, 100, hslot);
+    EXPECT((f == std::vector<int>{3, 6, 0, 9, 7, 4, 5}), "host-sparse borrowed layer: only experts with a host slot");
+    for (int e : f) EXPECT(hslot[e] >= 0, "picked %d without a host slot", e);
+    std::printf("PASS test_pf_prestream_pick\n");
+}
+
+// The pool takes what the K/V tile store left (kv_reuse_begin plans first): a long prompt keeps its tiles, a short
+// one (one chunk, no tile read twice) gives the pool its want
+static void test_pf_pool_after_kv_reuse() {
+    namespace S = ling::pfstream;
+    namespace K = ling::kv_reuse;
+    const size_t GiB = 1ull << 30, MiB = 1ull << 20, total = 24 * GiB, blob = (size_t) 5 * MiB / 2, keep = GiB;
+    const size_t want = GiB / 2;
+    EXPECT(S::pool_slots(10 * GiB, keep, total, want, blob) == (int) (want / blob), "room: the pool's want");
+    EXPECT(S::pool_slots(keep + total / 32 + 10 * blob + 1, keep, total, want, blob) == 10, "partial pool");
+    EXPECT(S::pool_slots(keep + total / 32, keep, total, want, blob) == 0, "no room beyond the reserve");
+    EXPECT(S::pool_slots(10 * GiB, keep, total, want, 0) == 0, "no expert blob");
+    // 200K prompt: the store plans first and takes all it may; the pool gets (almost) nothing, the tiles stay
+    const size_t free0 = 6 * GiB;
+    const K::Plan lp = K::plan(20, 32, 128, 128, 0, 200000, 2048, free0, keep, total);
+    EXPECT(lp.tiles_per_layer > 0, "long prompt keeps tiles");
+    const int ps_long = S::pool_slots(free0 - lp.bytes, keep, total, want, blob);
+    EXPECT((size_t) ps_long * blob < (size_t) 20 * K::tile_bytes(32, 128, 128), "long prompt: the pool only gets "
+           "what is less than a tile a layer (%d slots)", ps_long);
+    // the old order (pool first) would have cost the store tiles
+    const K::Plan lp_old = K::plan(20, 32, 128, 128, 0, 200000, 2048, free0 - want, keep, total);
+    EXPECT(lp_old.tiles_per_layer < lp.tiles_per_layer, "pool first costs tiles (%d vs %d)", lp_old.tiles_per_layer,
+           lp.tiles_per_layer);
+    // one-chunk prompt: no tiles, the pool gets its want
+    const K::Plan sp = K::plan(20, 32, 128, 128, 0, 2048, 2048, free0, keep, total);
+    EXPECT(sp.bytes == 0 && S::pool_slots(free0 - sp.bytes, keep, total, want, blob) == (int) (want / blob),
+           "short prompt: the full pool");
+    // an explicit store budget leaves the rest to the pool
+    const K::Plan bp = K::plan(20, 32, 128, 128, 0, 200000, 2048, free0, keep, total, 2 * GiB);
+    EXPECT(bp.bytes <= 2 * GiB && S::pool_slots(free0 - bp.bytes, keep, total, want, blob) == (int) (want / blob),
+           "budgeted store: the full pool");
+    std::printf("PASS test_pf_pool_after_kv_reuse\n");
+}
+
+static void test_pf_stage_order() {
+    namespace S = ling::pfstream;
+    const int NL = 4, NE = 24, BLOB = 16, KB = 4, POOL = 7, NBLK = 3, B = 6, NU = 3;
+    auto host = [&](int l, int e, int k) { return (uint8_t) ((l * 31 + e * 7 + k * 3 + 1) & 255); };
+    std::mt19937 rng(1234);
+    // residency per layer (layer 2: none, as a borrowed one)
+    std::vector<std::vector<int>> slot((size_t) NL, std::vector<int>((size_t) NE, -1));
+    for (int l = 0; l < NL; ++l)
+        if (l != 2)
+            for (int e = 0; e < NE; ++e)
+                if (rng() % 3 == 0) slot[(size_t) l][(size_t) e] = e;
+    struct Op {
+        S::Copy c;
+        int layer = -1;   // the host blob's layer (fills: the next layer's)
+        int buf = 0;
+        int check = 0;    // 1: a set's copies end here - its stage slots are compared
+        std::vector<int> blist;
+    };
+    auto run = [&](bool bad_order, unsigned long long& pool_used, unsigned long long& host_staged) {
+        S::Pool pool;
+        pool.reset(NE, POOL);
+        std::vector<uint32_t> counts((size_t) NL * NE, 0);
+        std::vector<Op> fifo, early;
+        std::mt19937 r2(99);
+        pool_used = host_staged = 0;
+        auto fill_next = [&](int nl, std::vector<Op>& q) {
+            const int* sl = nl == 2 ? nullptr : slot[(size_t) nl].data();
+            const std::vector<int> picks = S::prestream_pick(counts.data() + (size_t) nl * NE, sl, NE, pool.cap);
+            for (const S::Copy& c : pool.fill(nl, picks)) {
+                Op o;
+                o.c = c;
+                o.layer = nl;
+                q.push_back(o);
+            }
+        };
+        fill_next(0, fifo);
+        for (int blk = 0; blk < NBLK; ++blk)
+            for (int l = 0; l < NL; ++l) {
+                std::vector<int> ids((size_t) B * NU);
+                for (int t = 0; t < B; ++t) {
+                    std::vector<int> pick;
+                    while ((int) pick.size() < NU) {
+                        const int e = (int) (r2() % (unsigned) NE);
+                        if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
+                    }
+                    for (int j = 0; j < NU; ++j) ids[(size_t) t * NU + j] = pick[(size_t) j];
+                }
+                std::vector<int> miss, seen((size_t) NE, 0);
+                for (int e : ids) {
+                    counts[(size_t) l * NE + e]++;
+                    if ((l == 2 || slot[(size_t) l][(size_t) e] < 0) && !seen[(size_t) e]++) miss.push_back(e);
+                }
+                const bool last = blk == NBLK - 1 && l == NL - 1;
+                std::vector<Op> pre;
+                // the wrong order: the next layer's refill issued on a second queue that runs before this layer's reads
+                if (bad_order && !last) fill_next((l + 1) % NL, early);
+                for (size_t b0 = 0, bi = 0; b0 < miss.size(); b0 += KB, ++bi) {
+                    const std::vector<int> bl(miss.begin() + (long) b0,
+                                              miss.begin() + (long) std::min(miss.size(), b0 + KB));
+                    const std::vector<S::Copy> cs = pool.stage_copies(l, bl);
+                    for (size_t k = 0; k < cs.size(); ++k) {
+                        Op o;
+                        o.c = cs[k];
+                        o.layer = l;
+                        o.buf = (int) (bi & 1u);
+                        if (cs[k].kind == S::Copy::kPoolToStage) ++pool_used;
+                        else ++host_staged;
+                        if (k + 1 == cs.size()) {
+                            o.check = 1;
+                            o.blist = bl;
+                        }
+                        fifo.push_back(o);
+                    }
+                }
+                if (!bad_order && !last) fill_next((l + 1) % NL, fifo);
+            }
+        // run: (bad order) the early queue first, then the copy stream in issue order
+        std::vector<uint8_t> pool_mem((size_t) POOL * BLOB, 0), stage((size_t) 2 * KB * BLOB, 0);
+        int bad = 0, checks = 0;
+        auto exec = [&](const Op& o) {
+            uint8_t* dst = nullptr;
+            if (o.c.kind == S::Copy::kHostToPool) {
+                dst = pool_mem.data() + (size_t) o.c.pool_slot * BLOB;
+                for (int k = 0; k < BLOB; ++k) dst[k] = host(o.layer, o.c.e, k);
+                return;
+            }
+            dst = stage.data() + ((size_t) o.buf * KB + (size_t) o.c.stage_b) * BLOB;
+            for (int k = 0; k < BLOB; ++k)
+                dst[k] = o.c.kind == S::Copy::kPoolToStage ? pool_mem[(size_t) o.c.pool_slot * BLOB + k]
+                                                            : host(o.layer, o.c.e, k);
+            if (o.check) {
+                ++checks;
+                for (size_t b = 0; b < o.blist.size(); ++b)
+                    for (int k = 0; k < BLOB; ++k)
+                        if (stage[((size_t) o.buf * KB + b) * BLOB + k] != host(o.layer, o.blist[b], k)) {
+                            ++bad;
+                            k = BLOB;
+                        }
+            }
+        };
+        for (const Op& o : early) exec(o);
+        for (const Op& o : fifo) exec(o);
+        return std::make_pair(bad, checks);
+    };
+    unsigned long long used = 0, hosted = 0, used_b = 0, hosted_b = 0;
+    const auto ok = run(false, used, hosted);
+    EXPECT(ok.second > 0 && ok.first == 0, "issue order: every set's slots hold its experts (%d wrong of %d sets)",
+           ok.first, ok.second);
+    EXPECT(used > 0 && hosted > 0, "some staged from the pool (%llu), some over PCIe (%llu)", used, hosted);
+    const auto wrong = run(true, used_b, hosted_b);
+    EXPECT(wrong.first > 0, "a refill ahead of the reads before it is caught (%d wrong sets)", wrong.first);
+    // the stage slots and their order are the set's, pool or not
+    S::Pool p;
+    p.reset(8, 3);
+    p.fill(5, {4, 1, 7});
+    const std::vector<S::Copy> cs = p.stage_copies(5, {1, 2, 4});
+    EXPECT(cs.size() == 3 && cs[0].stage_b == 0 && cs[0].kind == S::Copy::kPoolToStage && cs[0].pool_slot == 1 &&
+               cs[1].kind == S::Copy::kHostToStage && cs[1].e == 2 && cs[2].pool_slot == 0,
+           "stage slots keep the set's order");
+    EXPECT(p.stage_copies(6, {4})[0].kind == S::Copy::kHostToStage, "another layer's set never reads the pool");
+    std::printf("PASS test_pf_stage_order (%d sets, %llu from the pool, %llu over PCIe)\n", ok.second, used, hosted);
+}
+
+// --pf-hybrid's split: the fewest-row misses to the lane, the best share of all subsets, the GPU's order kept,
+// streamed-ahead misses never on the lane, no share without the gain
+static void test_pf_hybrid_split() {
+    namespace S = ling::pfstream;
+    const size_t blob = 2500000, io0 = 0;
+    S::Rates r;
+    {
+        const S::Split s = S::plan_split({}, blob, io0, r, 0.05);
+        EXPECT(s.cpu.empty() && s.gpu.empty() && s.t_split == s.t_gpu_only, "no misses");
+    }
+    {
+        std::vector<S::Miss> ms;
+        for (int e = 0; e < 40; ++e) ms.push_back({e, 400, false});
+        const S::Split s = S::plan_split(ms, blob, io0, r, 0.05);
+        EXPECT(s.cpu.empty() && s.gpu.size() == 40, "heavy rows stay on the GPU (%zu on the lane)", s.cpu.size());
+    }
+    std::mt19937 rng(7);
+    for (int it = 0; it < 40; ++it) {
+        const int n = 10;
+        std::vector<S::Miss> ms;
+        for (int i = 0; i < n; ++i) ms.push_back({(i * 7 + it) % 64, 1 + (int) (rng() % 30), rng() % 5 == 0});
+        S::Rates rr = r;
+        rr.lane_row_s = (1 + it % 5) * 2e-6;
+        const size_t io = (size_t) (it % 3) * 1000000;
+        const S::Split s = S::plan_split(ms, blob, io, rr, 0.0);
+        // brute force over every subset of the unstaged misses
+        int nu = 0;
+        for (const auto& m : ms) nu += m.staged ? 0 : 1;
+        double best = S::makespan(nu, 0, 0, blob, io, rr);
+        for (int mask = 1; mask < (1 << n); ++mask) {
+            int k = 0;
+            long long rows = 0;
+            bool okm = true;
+            for (int i = 0; i < n; ++i)
+                if (mask & (1 << i)) {
+                    if (ms[(size_t) i].staged) okm = false;
+                    ++k;
+                    rows += ms[(size_t) i].rows;
+                }
+            if (okm) best = std::min(best, S::makespan(nu, k, rows, blob, io, rr));
+        }
+        EXPECT(std::fabs(s.t_split - best) <= 1e-12 * best, "best share of all subsets: %.6g vs %.6g", s.t_split, best);
+        std::vector<char> cpu((size_t) 64, 0);
+        for (int e : s.cpu) cpu[(size_t) e] = 1;
+        int max_cpu_rows = 0, min_gpu_rows = 1 << 30;
+        size_t gi = 0;
+        bool order = true;
+        for (const auto& m : ms) {
+            if (cpu[(size_t) m.e]) {
+                EXPECT(!m.staged, "a streamed-ahead miss stays on the GPU");
+                max_cpu_rows = std::max(max_cpu_rows, m.rows);
+            } else {
+                if (!m.staged) min_gpu_rows = std::min(min_gpu_rows, m.rows);
+                if (gi >= s.gpu.size() || s.gpu[gi] != m.e) order = false;
+                ++gi;
+            }
+        }
+        EXPECT(order && gi == s.gpu.size(), "the GPU's misses in the given order");
+        EXPECT(s.cpu.empty() || max_cpu_rows <= min_gpu_rows, "the lane has the fewest rows (%d > %d)", max_cpu_rows,
+               min_gpu_rows);
+        EXPECT(std::is_sorted(s.cpu.begin(), s.cpu.end()), "lane experts ascending");
+    }
+    {
+        // a small block's spread misses: a share on the lane, worth more than the gain
+        std::vector<S::Miss> ms;
+        for (int e = 0; e < 160; ++e) ms.push_back({e, 1 + e % 3, false});
+        const S::Split s = S::plan_split(ms, blob, (size_t) 2 * 512 * 2560 * 4, r, 0.05);
+        EXPECT(!s.cpu.empty() && s.t_split <= 0.95 * s.t_gpu_only, "a share: %zu on the lane, %.2f ms vs %.2f ms",
+               s.cpu.size(), s.t_split * 1e3, s.t_gpu_only * 1e3);
+        EXPECT(s.cpu.size() + s.gpu.size() == 160, "every miss somewhere");
+        const S::Split g = S::plan_split(ms, blob, 0, r, 0.95);
+        EXPECT(g.cpu.empty() && g.t_split == g.t_gpu_only, "no share below the gain");
+        const S::Split c = S::plan_split(ms, blob, 0, r, 0.0, 5);
+        EXPECT(c.cpu.size() <= 5, "max_cpu caps the share");
+        std::printf("PASS test_pf_hybrid_split (160 misses of 1-3 rows: %zu on the lane, %.2f -> %.2f ms modelled)\n",
+                    s.cpu.size(), s.t_gpu_only * 1e3, s.t_split * 1e3);
+    }
+    S::LaneCal cal;
+    cal.observe(0.0, 1.0);
+    EXPECT(cal.n == 0 && cal.scale == 1.0, "no model time: ignored");
+    for (int i = 0; i < 40; ++i) cal.observe(1.0, 2.0);
+    EXPECT(std::fabs(cal.scale - 2.0) < 1e-6, "the scale follows measured / modelled (%.4f)", cal.scale);
+    S::LaneCal c2;
+    c2.observe(1.0, 100.0);
+    EXPECT(c2.scale == 5.0, "clamped");
+}
+
 int main() {
     test_expert_slot_order_regression();
     test_ram_snapshot_restore_decision();
@@ -2122,6 +2391,10 @@ int main() {
     test_cache_policy();
     test_prof_aggregator();
     test_prof_trace_roundtrip();
+    test_pf_prestream_pick();
+    test_pf_pool_after_kv_reuse();
+    test_pf_stage_order();
+    test_pf_hybrid_split();
     if (g_fail != 0) {
         std::fprintf(stderr, "ling_unit_test: %d failure(s)\n", g_fail);
         return 1;

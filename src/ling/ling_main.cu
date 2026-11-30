@@ -1610,7 +1610,8 @@ static void print_usage(FILE* f) {
                  "maya-ling --gguf MODEL.gguf [--prompt-ids ids.txt | --prompt text [--tokenize-bin PATH]] [--serve]\n"
                  "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]]\n"
                  "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8] [--lane-mixed] [--host-sparse]\n"
-                 "          [--kv-reuse-gib F]\n"
+                 "          [--kv-reuse-gib F] [--pf-prestream [--pf-prestream-gib F] [--pf-prestream-min N]]\n"
+                 "          [--pf-hybrid [--pf-hybrid-max N] [--pf-hybrid-gain F] [--pf-hybrid-rates P,D,L,ROW_US[,CALL_US]]]\n"
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm] [--promote-async N] [--mtp-ram] [--thp]\n"
                  "          [--warm-min-tokens N] [--warm-blend F] [--promo-hyst F] [--promo-margin F] [--promo-decay F]\n"
                  "          [--promo-budget N] [--profile-out PATH [--profile-save-every N]]\n"
@@ -1748,6 +1749,48 @@ int main(int argc, char** argv) {
         else if (a == "--host-sparse") opt.host_sparse = true;
         else if (a == "--promote-async") opt.promote_async = std::max(0, std::min(64, std::atoi(val("--promote-async").c_str())));
         else if (a == "--onepass-cuts") opt.onepass_cuts = true;
+        else if (a == "--pf-prestream") opt.pf_prestream = true;
+        else if (a == "--pf-prestream-gib") {
+            const std::string value = val("--pf-prestream-gib");
+            char* end = nullptr;
+            const double parsed = std::strtod(value.c_str(), &end);
+            if (end == value.c_str() || *end != '\0' || !std::isfinite(parsed) || parsed < 0.0) {
+                std::fprintf(stderr, "--pf-prestream-gib requires a finite nonnegative number\n");
+                return 1;
+            }
+            opt.pf_prestream_gib = parsed;
+        } else if (a == "--pf-prestream-min") opt.pf_prestream_min = std::max(1, std::atoi(val("--pf-prestream-min").c_str()));
+        else if (a == "--pf-hybrid") opt.pf_hybrid = true;
+        else if (a == "--pf-hybrid-max") opt.pf_hybrid_max = std::max(49, std::atoi(val("--pf-hybrid-max").c_str()));
+        else if (a == "--pf-hybrid-gain") opt.pf_hybrid_gain = std::max(0.0, std::min(0.9, std::atof(val("--pf-hybrid-gain").c_str())));
+        else if (a == "--pf-hybrid-rates") {
+            // PCIe GB/s, DDR GB/s, lane GB/s, lane us a row[, lane us a call]
+            const std::string value = val("--pf-hybrid-rates");
+            double v[5] = {opt.pf_rates.pcie_bps / 1e9, opt.pf_rates.ram_bps / 1e9, opt.pf_rates.lane_bps / 1e9,
+                           opt.pf_rates.lane_row_s * 1e6, opt.pf_rates.lane_call_s * 1e6};
+            int k = 0;
+            size_t p0 = 0;
+            bool ok = true;
+            while (p0 <= value.size() && k < 5) {
+                const size_t p1 = std::min(value.find(',', p0), value.size());
+                const std::string f = value.substr(p0, p1 - p0);
+                char* end = nullptr;
+                const double d = std::strtod(f.c_str(), &end);
+                if (f.empty() || *end != '\0' || !std::isfinite(d) || d <= 0.0) ok = false;
+                else v[k] = d;
+                ++k;
+                p0 = p1 + 1;
+            }
+            if (!ok || k < 4 || p0 <= value.size()) {
+                std::fprintf(stderr, "--pf-hybrid-rates wants PCIE_GBS,DDR_GBS,LANE_GBS,ROW_US[,CALL_US] (positive)\n");
+                return 1;
+            }
+            opt.pf_rates.pcie_bps = v[0] * 1e9;
+            opt.pf_rates.ram_bps = v[1] * 1e9;
+            opt.pf_rates.lane_bps = v[2] * 1e9;
+            opt.pf_rates.lane_row_s = v[3] * 1e-6;
+            opt.pf_rates.lane_call_s = v[4] * 1e-6;
+        }
         else if (a == "--auto-sort-gpus") opt.auto_sort_gpus = true;
         else if (a == "--no-auto-sort-gpus") opt.auto_sort_gpus = false;
         else if (a == "--direct") opt.direct_io = true;
