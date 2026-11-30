@@ -2030,6 +2030,8 @@ static void test_mla_pf_flash_emulation() {
     EXPECT(P::parse_mode(nullptr) == 1 && P::parse_mode("") == 1 && P::parse_mode("1") == 1 && P::parse_mode("0") == 1,
            "LING_MLA_PF unset / 0 / 1: cuBLAS path");
     EXPECT(P::parse_mode("2") == 2 && P::parse_mode("flash") == 2, "LING_MLA_PF=2 / flash: fused kernel");
+    EXPECT(P::parse_mode("3") == 3 && P::parse_mode("flash3") == 3 && P::parse_mode("4") == 1,
+           "LING_MLA_PF=3 / flash3: second fused kernel; others: cuBLAS");
     EXPECT(P::shapes_ok(128, 64, 128) && !P::shapes_ok(192, 64, 128) && !P::shapes_ok(128, 64, 256), "head sizes");
     EXPECT(P::kBQ % 16 == 0 && P::kKS % 16 == 0 && 1024 % P::kKS == 0, "block / step sizes fit the WMMA tiles");
 
@@ -2045,7 +2047,7 @@ static void test_mla_pf_flash_emulation() {
     std::mt19937 rng(4711);
     std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
     auto r16 = [](float x) { return D::f16_to_f32(D::f32_to_f16(x)); };
-    double worst_f = 0.0, worst_c = 0.0, worst_fc = 0.0;
+    double worst_f = 0.0, worst_c = 0.0, worst_fc = 0.0, worst_3 = 0.0;
     for (const Case& cs : cases) {
         const int H = cs.H, T = cs.T, S = cs.pos0 + cs.T;
         std::vector<float> q((size_t) H * T * P::kQK), k((size_t) H * S * P::kQK), v((size_t) H * S * P::kVH);
@@ -2081,13 +2083,15 @@ static void test_mla_pf_flash_emulation() {
                 }
                 for (int d = 0; d < P::kVH; ++d) ref_mx = std::max(ref_mx, std::fabs(o[d]));
             }
-        std::vector<float> of, oc;
-        mla_pf_run(q, k, v, H, T, cs.pos0, P::kKS, of);   // the fused kernel's order
-        mla_pf_run(q, k, v, H, T, cs.pos0, 1024, oc);     // the cuBLAS path's order
-        double ef = 0.0, ec = 0.0, efc = 0.0, cmx = 0.0;
+        std::vector<float> of, oc, o3;
+        mla_pf_run(q, k, v, H, T, cs.pos0, P::kKS, of);       // the fused kernel's order
+        mla_pf_run(q, k, v, H, T, cs.pos0, 1024, oc);         // the cuBLAS path's order
+        mla_pf_run(q, k, v, H, T, cs.pos0, P::v3::kKS, o3);   // the second fused kernel's order (LING_MLA_PF=3)
+        double ef = 0.0, ec = 0.0, efc = 0.0, cmx = 0.0, e3 = 0.0;
         bool finite = true;
         for (size_t i = 0; i < ref.size(); ++i) {
-            finite = finite && std::isfinite(of[i]);
+            finite = finite && std::isfinite(of[i]) && std::isfinite(o3[i]);
+            e3 = std::max(e3, std::fabs((double) o3[i] - ref[i]));
             ef = std::max(ef, std::fabs((double) of[i] - ref[i]));
             ec = std::max(ec, std::fabs((double) oc[i] - ref[i]));
             efc = std::max(efc, std::fabs((double) of[i] - (double) oc[i]));
@@ -2095,7 +2099,10 @@ static void test_mla_pf_flash_emulation() {
         }
         ef /= std::max(ref_mx, 1e-30);
         ec /= std::max(ref_mx, 1e-30);
+        e3 /= std::max(ref_mx, 1e-30);
         efc /= std::max(cmx, 1e-30);
+        EXPECT(e3 < 2e-3 && e3 < 2.0 * ec + 2e-4, "second fused order vs double: %.3g (cuBLAS order %.3g)", e3, ec);
+        worst_3 = std::max(worst_3, e3);
         EXPECT(finite, "fused order: finite output (H=%d T=%d pos0=%d)", H, T, cs.pos0);
         EXPECT(ef < 2e-3, "fused order vs double: %.3g (H=%d T=%d pos0=%d)", ef, H, T, cs.pos0);
         EXPECT(ec < 2e-3, "cuBLAS order vs double: %.3g (H=%d T=%d pos0=%d)", ec, H, T, cs.pos0);
@@ -2105,8 +2112,92 @@ static void test_mla_pf_flash_emulation() {
         worst_c = std::max(worst_c, ec);
         worst_fc = std::max(worst_fc, efc);
     }
-    std::printf("PASS test_mla_pf_flash_emulation (vs double: fused order %.2e, cuBLAS order %.2e; fused vs cuBLAS "
-                "%.2e)\n", worst_f, worst_c, worst_fc);
+    std::printf("PASS test_mla_pf_flash_emulation (vs double: fused order %.2e, second fused order %.2e, cuBLAS order "
+                "%.2e; fused vs cuBLAS %.2e)\n", worst_f, worst_3, worst_c, worst_fc);
+}
+
+// The second fused kernel's plan (ling_mla_pf.hpp, namespace v3): block order, the keys a block reads, and the step
+// classification (skip / no mask / mask) against the brute-force causal mask over many chunk / tile shapes
+static void test_mla_pf3_plan() {
+    namespace V = ling::mla_pf::v3;
+    EXPECT(V::kBQ == 128 && V::kKS == 64 && V::kThreads == 256, "128 rows x 8 warps, 64 keys per step");
+    EXPECT(V::kSmem == 94208 && V::kSmem <= 99 * 1024, "shared memory %d B: one block per SM", V::kSmem);
+    // longest-first order is a permutation
+    for (int nqb : {1, 2, 5, 16, 33}) {
+        std::vector<int> seen((size_t) nqb, 0);
+        for (int bx = 0; bx < nqb; ++bx) ++seen[(size_t) V::qblock_of(bx, nqb)];
+        EXPECT(std::all_of(seen.begin(), seen.end(), [](int c) { return c == 1; }), "qblock_of permutes %d", nqb);
+        EXPECT(V::qblock_of(0, nqb) == nqb - 1, "deepest block first");
+    }
+    std::mt19937 rng(97);
+    long n_full = 0, n_mask = 0, n_skip = 0, n_cases = 0;
+    struct Sh { int T, pos0; };
+    std::vector<Sh> shapes = {{1, 0}, {17, 0}, {128, 0}, {129, 0}, {2048, 0}, {2048, 1024}, {2048, 1000}, {777, 2043},
+                              {100, 900}, {2048, 7168}, {64, 1984}, {130, 1029}, {2048, 12000}, {5, 3071}};
+    for (int i = 0; i < 30; ++i) shapes.push_back({1 + (int) (rng() % 2100), (int) (rng() % 5000)});
+    for (const Sh& sh : shapes) {
+        const int T = sh.T, pos0 = sh.pos0, S = pos0 + T, BKt = std::min(S, 1024);
+        for (int k0 = 0; k0 < S; k0 += BKt) {
+            const int BK = std::min(BKt, S - k0);
+            const int nqb = (T + V::kBQ - 1) / V::kBQ;
+            for (int bx = 0; bx < nqb; ++bx) {
+                const int qb = V::qblock_of(bx, nqb) * V::kBQ;
+                const int ke = V::block_k_end(qb, T, k0, BK, pos0);
+                // ke = 1 + the block's last visible key (0: none)
+                int ke_bf = 0;
+                for (int t = qb; t < std::min(T, qb + V::kBQ); ++t)
+                    for (int j = std::max(0, ke_bf); j < BK; ++j)
+                        if (V::visible(t, j, k0, BK, pos0)) ke_bf = j + 1;
+                EXPECT(ke == ke_bf, "block_k_end T=%d pos0=%d k0=%d qb=%d: %d (expected %d)", T, pos0, k0, qb, ke, ke_bf);
+                const int ns = V::n_steps(ke);
+                for (int w = 0; w < V::kWarps; ++w) {
+                    const int r0 = qb + 16 * w;
+                    const int nr = std::max(0, std::min(16, T - r0));
+                    for (int st = 0; st < ns; ++st) {
+                        const int kb = st * V::kKS;
+                        const int kind = V::step_kind(r0, nr, kb, k0, BK, pos0);
+                        bool any = false, all = true;
+                        for (int r = 0; r < nr; ++r)
+                            for (int j = kb; j < kb + V::kKS; ++j) {
+                                const bool vis = V::visible(r0 + r, j, k0, BK, pos0);
+                                any = any || vis;
+                                all = all && vis;
+                            }
+                        ++n_cases;
+                        if (kind == V::kSkip) {
+                            ++n_skip;
+                            EXPECT(!any, "skipped step has visible keys");
+                        } else if (kind == V::kFull) {
+                            ++n_full;
+                            EXPECT(all, "unmasked step has masked keys");
+                        } else {
+                            ++n_mask;
+                            EXPECT(any, "masked step has no visible key (would be a skip)");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    EXPECT(n_full > 0 && n_mask > 0 && n_skip > 0, "all step kinds occur");
+    // deep chunks: masked steps only on the diagonal (at most 1 + 16 / 64 rounding per warp)
+    {
+        const int T = 2048, pos0 = 153600, S = pos0 + T;
+        long masked = 0, total = 0;
+        for (int k0 = 0; k0 < S; k0 += 1024)
+            for (int r0 = 0; r0 < T; r0 += 16)
+                for (int kb = 0; kb < std::min(1024, S - k0); kb += V::kKS) {
+                    const int kind = V::step_kind(r0, 16, kb, k0, std::min(1024, S - k0), pos0);
+                    total += kind != V::kSkip;
+                    masked += kind == V::kMasked;
+                }
+        EXPECT(masked * 100 < total, "deep chunk: %ld of %ld steps masked", masked, total);
+    }
+    const V::Grid g = V::grid(2048, 32, 84);
+    EXPECT(g.nqb == 16 && g.blocks == 512 && g.waves == 7 && g.fill > 0.87 && g.fill < 0.88, "grid 2048 x 32 heads");
+    EXPECT(std::fabs(V::chunk_flops(2, 3, 1) - 9.0 * 640.0) < 1e-9, "flops: rows at 3, 4 see 4 + 5 keys");
+    std::printf("PASS test_mla_pf3_plan (%ld warp steps: %ld unmasked, %ld masked, %ld skipped)\n", n_cases, n_full,
+                n_mask, n_skip);
 }
 
 // --pf-prestream (ling_pf_stream.hpp): what is streamed ahead, and that a set's stage slots hold the right bytes when
@@ -2729,6 +2820,7 @@ int main() {
     test_mtp_pair_coverage_over_a_request();
     test_mla_dec_split_plan();
     test_mla_pf_flash_emulation();
+    test_mla_pf3_plan();
     test_numa_helpers();
     test_direct_reader();
     test_os_layer();

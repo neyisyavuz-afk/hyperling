@@ -1,5 +1,6 @@
 // src/ling/ling_kernels.cu - Ling-3.2-air (bailingmoe3) CUDA kernels.
 #include "ling_kernels.cuh"
+#include "ling_mla_pf.hpp"
 #include "ling_mla_plan.hpp"
 
 #include <cuda_fp16.h>
@@ -1211,6 +1212,283 @@ __global__ void __launch_bounds__(128, 2)
     if (hl == 0 && row < nr) {
         m_g[hT + r0 + row] = m_r;
         l_g[hT + r0 + row] = l_r;
+    }
+#else
+    (void) q_nope; (void) q_pe; (void) Kn; (void) V; (void) kpe; (void) T; (void) k0; (void) BK; (void) pos0;
+    (void) scale; (void) m_g; (void) l_g; (void) o_g;
+#endif
+}
+
+// ---- Second fused MLA prefill attention over one expanded K/V tile (LING_MLA_PF=3, ling_mla_pf.hpp namespace v3) ----
+// A block per (128 query rows, head), 8 warps of 16 rows.  mma.sync m16n8k16 (FP16 operands, FP32 accumulation) with
+// the operands fetched by ldmatrix: the warp's Q (192 = 128 nope + 64 rope) stays in registers as A fragments; per
+// step of 64 keys S[16][64] = Q . K^T lands in the accumulators, is scaled in FP32, masked, and the online softmax
+// (running row maximum, p = exp(s - m) in FP32, row sums of the unrounded p) runs on these registers; FP16(p) is
+// repacked in place as the A fragment of O += P . V (FP32 accumulation, V by ldmatrix.trans) - no shared-memory
+// round trip of S / P.  The K/V steps are double-buffered with cp.async: step st + 1 loads while step st computes.
+// The causal mask runs only in the steps that need it (diagonal, past BK); the blocks start deepest rows first.
+// The arithmetic is the cuBLAS path's and =2's in another order of the sums.  The state m, l [H][T] and O [H][T][128]
+// is read at the start and written at the end, as =2.
+namespace pf3 {
+__device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
+// 16 bytes global -> shared; !full: zero fill (no read)
+__device__ __forceinline__ void cp_async16(void* dst, const void* src, bool full) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(full ? 16 : 0));
+#endif
+}
+__device__ __forceinline__ void cp_async_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
+__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(smem_u32(p)));
+#endif
+}
+__device__ __forceinline__ void ldsm_x4_t(uint32_t (&r)[4], const void* p) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(smem_u32(p)));
+#endif
+}
+// c += a . b (m16n8k16, row.col, FP16 in, FP32 accumulate)
+__device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+// two FP32 -> FP16 (round to nearest) in one register, lo in the low half (the lower column of the fragment)
+__device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
+    const __half2 h = __floats2half2_rn(lo, hi);
+    return *(const uint32_t*) &h;
+}
+
+// One step's keys kb..kb+kKS-1 of the tile -> shared (K: nope from the expanded K, rope from k_pe; V); zero past BK
+// (p = 0 there, and 0 * garbage could be NaN)
+__device__ __forceinline__ void load_step(unsigned char* stage, const __half* __restrict__ Kn,
+                                          const __half* __restrict__ V, const __half* __restrict__ kpe, int h, int BK,
+                                          int kb, int tid) {
+    namespace P3 = ling::mla_pf::v3;
+    __half* sK = (__half*) stage;
+    __half* sV = (__half*) (stage + P3::kKBytes);
+    constexpr int KC = ling::mla_pf::kQK / 8, VC = ling::mla_pf::kVH / 8;   // 16-byte chunks per row: 24, 16
+    for (int i = tid; i < P3::kKS * KC; i += P3::kThreads) {
+        const int r = i / KC, c8 = i - r * KC;
+        const int j = kb + r;
+        const bool in = j < BK;
+        const int jj = in ? j : 0;
+        const __half* src = c8 < 16 ? Kn + ((size_t) h * BK + jj) * 128 + c8 * 8 : kpe + (size_t) jj * 64 + (c8 - 16) * 8;
+        cp_async16(sK + r * P3::kKLd + c8 * 8, src, in);
+    }
+    for (int i = tid; i < P3::kKS * VC; i += P3::kThreads) {
+        const int r = i / VC, c8 = i - r * VC;
+        const int j = kb + r;
+        const bool in = j < BK;
+        cp_async16(sV + r * P3::kVLd + c8 * 8, V + ((size_t) h * BK + (in ? j : 0)) * 128 + c8 * 8, in);
+    }
+}
+}  // namespace pf3
+
+__global__ void __launch_bounds__(ling::mla_pf::v3::kThreads, 1)
+    mla_pf3_kernel(const __half* __restrict__ q_nope, const __half* __restrict__ q_pe, const __half* __restrict__ Kn,
+                   const __half* __restrict__ V, const __half* __restrict__ kpe, int T, int k0, int BK, int pos0,
+                   float scale, float* __restrict__ m_g, float* __restrict__ l_g, float* __restrict__ o_g) {
+#if __CUDA_ARCH__ >= 800
+    namespace P3 = ling::mla_pf::v3;
+    using namespace pf3;
+    constexpr int QN = 128, R = 64, VH = 128, KS = P3::kKS, BQ = P3::kBQ;
+    extern __shared__ __align__(128) unsigned char smem[];
+    const int tid = threadIdx.x;
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;    // the fragment's row (and row + 8)
+    const int tg = lane & 3;    // the fragment's column pair
+
+    const int h = blockIdx.y;
+    const int qb = P3::qblock_of((int) blockIdx.x, (int) gridDim.x) * BQ;   // the deepest rows start first
+    const int k_end = P3::block_k_end(qb, T, k0, BK, pos0);
+    if (k_end <= 0) return;   // (block-uniform: before any barrier)
+    const int n_st = P3::n_steps(k_end);
+    const size_t hT = (size_t) h * T;
+    const int r0 = qb + w * 16;
+    const int nr = max(0, min(16, T - r0));   // this warp's rows
+
+    // The block's Q -> shared (zero past T; staged over stage 1) and step 0 -> stage 0, as two cp.async groups; the
+    // A fragments once Q has landed (step 0 keeps loading)
+    {
+        __half* sQ = (__half*) (smem + P3::kStageBytes);
+        constexpr int QC = ling::mla_pf::kQK / 8;
+        for (int i = tid; i < BQ * QC; i += P3::kThreads) {
+            const int r = i / QC, c8 = i - r * QC;
+            const int t = qb + r;
+            const bool in = t < T;
+            const size_t tt = hT + (in ? t : 0);
+            const __half* src = c8 < 16 ? q_nope + tt * QN + c8 * 8 : q_pe + tt * R + (c8 - 16) * 8;
+            cp_async16(sQ + r * P3::kKLd + c8 * 8, src, in);
+        }
+        cp_async_commit();
+        load_step(smem, Kn, V, kpe, h, BK, 0, tid);
+        cp_async_commit();
+        cp_async_wait<1>();
+        __syncthreads();
+    }
+    uint32_t qa[ling::mla_pf::kQK / 16][4];
+    {
+        const __half* sQ = (const __half*) (smem + P3::kStageBytes);
+#pragma unroll
+        for (int i = 0; i < ling::mla_pf::kQK / 16; ++i)
+            ldsm_x4(qa[i], sQ + (w * 16 + (lane & 15)) * P3::kKLd + i * 16 + (lane >> 4) * 8);
+    }
+
+    // The state of the thread's two rows ra = r0 + g, rb = r0 + g + 8; l: the partial sums of this lane's columns
+    // (the previous tiles' sum in lane tg = 0), summed over the 4 lanes of the row at the end
+    const int ra = r0 + g, rb = ra + 8;
+    const bool in_a = ra < T, in_b = rb < T;
+    float o[VH / 8][4];
+#pragma unroll
+    for (int nt = 0; nt < VH / 8; ++nt) {
+        float2 va = make_float2(0.0f, 0.0f), vb = make_float2(0.0f, 0.0f);
+        if (in_a) va = *(const float2*) (o_g + (hT + ra) * VH + nt * 8 + 2 * tg);
+        if (in_b) vb = *(const float2*) (o_g + (hT + rb) * VH + nt * 8 + 2 * tg);
+        o[nt][0] = va.x;
+        o[nt][1] = va.y;
+        o[nt][2] = vb.x;
+        o[nt][3] = vb.y;
+    }
+    float m_a = in_a ? m_g[hT + ra] : -INFINITY, m_b = in_b ? m_g[hT + rb] : -INFINITY;
+    float l_a = in_a && tg == 0 ? l_g[hT + ra] : 0.0f, l_b = in_b && tg == 0 ? l_g[hT + rb] : 0.0f;
+    const int qpos_a = pos0 + ra, qpos_b = pos0 + rb;
+
+    // Double buffer: step st in stage st & 1.  One barrier per step: after it, step st has landed for every thread and
+    // every warp is done with step st - 1 (at st = 0: with the staged Q), so step st + 1 is issued into the other
+    // stage and loads while step st computes
+    for (int st = 0; st < n_st; ++st) {
+        const int kb = st * KS;
+        cp_async_wait<0>();
+        __syncthreads();
+        if (st + 1 < n_st) {
+            load_step(smem + ((st + 1) & 1) * P3::kStageBytes, Kn, V, kpe, h, BK, kb + KS, tid);
+            cp_async_commit();
+        }
+        const int kind = P3::step_kind(r0, nr, kb, k0, BK, pos0);   // warp-uniform
+        if (kind == P3::kSkip) continue;
+        const unsigned char* stage = smem + (st & 1) * P3::kStageBytes;
+        const __half* sK = (const __half*) stage;
+        const __half* sV = (const __half*) (stage + P3::kKBytes);
+
+        // S = Q . K^T: 8 column tiles of 8 keys
+        float s[KS / 8][4];
+#pragma unroll
+        for (int nt = 0; nt < KS / 8; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < ling::mla_pf::kQK / 16; ++i) {
+#pragma unroll
+            for (int np = 0; np < KS / 16; ++np) {
+                uint32_t b[4];
+                ldsm_x4(b, sK + (np * 16 + (lane & 7) + ((lane >> 4) << 3)) * P3::kKLd + i * 16 + ((lane >> 3) & 1) * 8);
+                mma16816(s[2 * np], qa[i], b[0], b[1]);
+                mma16816(s[2 * np + 1], qa[i], b[2], b[3]);
+            }
+        }
+
+        // scale, mask, row maximum (over the 4 lanes of a row)
+        float mx_a = -INFINITY, mx_b = -INFINITY;
+#pragma unroll
+        for (int nt = 0; nt < KS / 8; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                float v = s[nt][e] * scale;
+                if (kind == P3::kMasked) {   // only the diagonal / partial steps (ling_mla_pf.hpp v3::step_kind)
+                    const int j = kb + nt * 8 + 2 * tg + (e & 1);
+                    if (!(j < BK && k0 + j <= (e < 2 ? qpos_a : qpos_b))) v = -INFINITY;
+                }
+                s[nt][e] = v;
+            }
+            mx_a = fmaxf(mx_a, fmaxf(s[nt][0], s[nt][1]));
+            mx_b = fmaxf(mx_b, fmaxf(s[nt][2], s[nt][3]));
+        }
+        mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffffu, mx_a, 1));
+        mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffffu, mx_a, 2));
+        mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffffu, mx_b, 1));
+        mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffffu, mx_b, 2));
+        const float mn_a = fmaxf(m_a, mx_a), mn_b = fmaxf(m_b, mx_b);
+        // a row without a visible key yet (m_new = -inf): alpha 1, p 0 (as =2)
+        const float al_a = mn_a == -INFINITY ? 1.0f : (m_a == -INFINITY ? 0.0f : expf(m_a - mn_a));
+        const float al_b = mn_b == -INFINITY ? 1.0f : (m_b == -INFINITY ? 0.0f : expf(m_b - mn_b));
+        float sum_a = 0.0f, sum_b = 0.0f;
+#pragma unroll
+        for (int nt = 0; nt < KS / 8; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float mn = e < 2 ? mn_a : mn_b;
+                const float p = s[nt][e] == -INFINITY ? 0.0f : expf(s[nt][e] - mn);
+                s[nt][e] = p;
+                if (e < 2) sum_a += p;
+                else sum_b += p;
+            }
+        }
+        l_a = l_a * al_a + sum_a;
+        l_b = l_b * al_b + sum_b;
+        m_a = mn_a;
+        m_b = mn_b;
+#pragma unroll
+        for (int nt = 0; nt < VH / 8; ++nt) {
+            o[nt][0] *= al_a;
+            o[nt][1] *= al_a;
+            o[nt][2] *= al_b;
+            o[nt][3] *= al_b;
+        }
+
+        // O += FP16(P) . V: the accumulators of key tiles 2kk, 2kk+1 are the A fragment of keys 16kk..16kk+15
+#pragma unroll
+        for (int kk = 0; kk < KS / 16; ++kk) {
+            uint32_t pa[4];
+            pa[0] = pack_h2(s[2 * kk][0], s[2 * kk][1]);
+            pa[1] = pack_h2(s[2 * kk][2], s[2 * kk][3]);
+            pa[2] = pack_h2(s[2 * kk + 1][0], s[2 * kk + 1][1]);
+            pa[3] = pack_h2(s[2 * kk + 1][2], s[2 * kk + 1][3]);
+#pragma unroll
+            for (int dp = 0; dp < VH / 16; ++dp) {
+                uint32_t b[4];
+                ldsm_x4_t(b, sV + (kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * P3::kVLd + dp * 16 + (lane >> 4) * 8);
+                mma16816(o[2 * dp], pa, b[0], b[1]);
+                mma16816(o[2 * dp + 1], pa, b[2], b[3]);
+            }
+        }
+    }
+
+    l_a += __shfl_xor_sync(0xffffffffu, l_a, 1);
+    l_a += __shfl_xor_sync(0xffffffffu, l_a, 2);
+    l_b += __shfl_xor_sync(0xffffffffu, l_b, 1);
+    l_b += __shfl_xor_sync(0xffffffffu, l_b, 2);
+#pragma unroll
+    for (int nt = 0; nt < VH / 8; ++nt) {
+        if (in_a) *(float2*) (o_g + (hT + ra) * VH + nt * 8 + 2 * tg) = make_float2(o[nt][0], o[nt][1]);
+        if (in_b) *(float2*) (o_g + (hT + rb) * VH + nt * 8 + 2 * tg) = make_float2(o[nt][2], o[nt][3]);
+    }
+    if (tg == 0) {
+        if (in_a) {
+            m_g[hT + ra] = m_a;
+            l_g[hT + ra] = l_a;
+        }
+        if (in_b) {
+            m_g[hT + rb] = m_b;
+            l_g[hT + rb] = l_b;
+        }
     }
 #else
     (void) q_nope; (void) q_pe; (void) Kn; (void) V; (void) kpe; (void) T; (void) k0; (void) BK; (void) pos0;
@@ -3580,6 +3858,44 @@ void mla_pf_flash(const uint16_t* q_nope16, const uint16_t* q_pe16, const uint16
     mla_pf_flash_kernel<<<grid, 128, 0, s>>>((const __half*) q_nope16, (const __half*) q_pe16, (const __half*) K_nope16,
                                              (const __half*) V16, (const __half*) kpe16, T, k0, BK, pos0, scale, m, l,
                                              o_acc);
+}
+
+bool mla_pf3_ok() {
+#if defined(MAYA_USE_HIP)
+    return false;
+#else
+    int dev = 0;
+    cudaGetDevice(&dev);
+    static int checked[64] = {};
+    int& st = checked[dev & 63];
+    if (st == 0) {
+        int cc_maj = 0, smem_optin = 0;
+        if (cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) cudaGetLastError();
+        if (cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess)
+            cudaGetLastError();
+        // the binary holds the sm_80+ body (mma.sync m16n8k16, cp.async, ldmatrix), and the block's shared memory fits
+        cudaFuncAttributes fa{};
+        bool ok = cc_maj >= 8 && smem_optin >= ling::mla_pf::v3::kSmem &&
+                  cudaFuncGetAttributes(&fa, mla_pf3_kernel) == cudaSuccess && fa.binaryVersion >= 80;
+        if (ok)
+            ok = cudaFuncSetAttribute(mla_pf3_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      ling::mla_pf::v3::kSmem) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+        st = ok ? 1 : -1;
+    }
+    return st > 0;
+#endif
+}
+
+void mla_pf3(const uint16_t* q_nope16, const uint16_t* q_pe16, const uint16_t* K_nope16, const uint16_t* V16,
+             const uint16_t* kpe16, int H, int T, int k0, int BK, int pos0, float scale, float* m, float* l,
+             float* o_acc, cudaStream_t s) {
+    if (T <= 0 || BK <= 0 || H <= 0) return;
+    namespace P3 = ling::mla_pf::v3;
+    const dim3 grid((unsigned) ((T + P3::kBQ - 1) / P3::kBQ), (unsigned) H);
+    mla_pf3_kernel<<<grid, P3::kThreads, P3::kSmem, s>>>((const __half*) q_nope16, (const __half*) q_pe16,
+                                                         (const __half*) K_nope16, (const __half*) V16,
+                                                         (const __half*) kpe16, T, k0, BK, pos0, scale, m, l, o_acc);
 }
 
 void max_rows_from_bounds(const int* bounds, int n_slots, int* out_dev, cudaStream_t s) {

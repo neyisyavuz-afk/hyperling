@@ -113,6 +113,14 @@ void mla_pf_flash(const uint16_t* q_nope16, const uint16_t* q_pe16, const uint16
                   const uint16_t* kpe16, int H, int T, int k0, int BK, int pos0, float scale, float* m, float* l,
                   float* o_acc, cudaStream_t s);
 
+/// Second fused MLA prefill attention (LING_MLA_PF=3, ling_mla_pf.hpp namespace v3): same operands, state and
+/// arithmetic as mla_pf_flash; mma.sync with S/P in registers, 128 query rows per block, cp.async K/V steps.
+/// mla_pf3_ok: the device can run it (sm_80+ CUDA, 92 KB shared memory per block; sets the kernel's attribute).
+bool mla_pf3_ok();
+void mla_pf3(const uint16_t* q_nope16, const uint16_t* q_pe16, const uint16_t* K_nope16, const uint16_t* V16,
+             const uint16_t* kpe16, int H, int T, int k0, int BK, int pos0, float scale, float* m, float* l,
+             float* o_acc, cudaStream_t s);
+
 /// Compute max_e (bounds[e+1] - bounds[e]) into *out_dev (1 int).
 void max_rows_from_bounds(const int* bounds, int n_slots, int* out_dev, cudaStream_t s);
 

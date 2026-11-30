@@ -1,5 +1,6 @@
 // tests/ling_mla_ref.hpp - double-precision host reference of maya-ling's MLA decode attention (ling::k::mla_dec_wmma)
-// for tests/ling_kernels_test.cu and tests/ling_mla_dec_bench.cu.  The operands are what the kernels compute with: the
+// for tests/ling_kernels_test.cu and tests/ling_mla_dec_bench.cu, and of the prefill attention (mla_pf_row) for
+// tests/ling_mla_pf_bench.cu.  The operands are what the kernels compute with: the
 // query rounded to FP16, the cache's FP16 entries (or the INT8 records unpacked to FP16 as the kernels do); the rest
 // (scores, softmax, P.V) in double, so the difference to a kernel is that kernel's own rounding.
 #pragma once
@@ -70,6 +71,32 @@ inline void mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_o
                 for (int c = 0; c < kKL; ++c) o[c] += p * r[c];
             }
         }
+    }
+}
+
+// The prefill's unabsorbed attention (Model::mla_prefill, cuBLAS path and LING_MLA_PF=2/3) for one head and row at
+// absolute position pos (causal: keys 0..pos), in double on the FP16 operands the kernels use: qn [128] / qp [64] the
+// row's query, kn [n][128] the expanded K_nope, kpe [n][64], v [n][128] the expanded V (rows of the head; kpe shared
+// by the heads); o [128] = softmax(scale * (qn . kn + qp . kpe)) . v.  sc: scratch of >= pos + 1
+inline void mla_pf_row(const __half* qn, const __half* qp, const __half* kn, const __half* kpe, const __half* v, int pos,
+                       double scale, double* o, std::vector<double>& sc) {
+    constexpr int QN = 128, R = 64, VH = 128;
+    const int n = pos + 1;
+    if ((int) sc.size() < n) sc.resize((size_t) n);
+    double mx = -INFINITY;
+    for (int j = 0; j < n; ++j) {
+        double a = 0.0;
+        for (int d = 0; d < QN; ++d) a += h2d(qn[d]) * h2d(kn[(size_t) j * QN + d]);
+        for (int d = 0; d < R; ++d) a += h2d(qp[d]) * h2d(kpe[(size_t) j * R + d]);
+        sc[(size_t) j] = a * scale;
+        mx = std::max(mx, sc[(size_t) j]);
+    }
+    double z = 0.0;
+    for (int j = 0; j < n; ++j) z += std::exp(sc[(size_t) j] - mx);
+    for (int d = 0; d < VH; ++d) o[d] = 0.0;
+    for (int j = 0; j < n; ++j) {
+        const double p = std::exp(sc[(size_t) j] - mx) / z;
+        for (int d = 0; d < VH; ++d) o[d] += p * h2d(v[(size_t) j * VH + d]);
     }
 }
 

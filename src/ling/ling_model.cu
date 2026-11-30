@@ -4316,15 +4316,20 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     const float one = 1.0f, zero = 0.0f;
     const float scale = 1.0f / sqrtf((float) c.qk_head);
 
-    // LING_MLA_PF=2 (ling_mla_pf.hpp): the fused attention kernel per tile instead of the cuBLAS calls; unset: as before
-    static const bool pf_flash_wanted = mla_pf::parse_mode(std::getenv("LING_MLA_PF")) == 2;
-    const bool pf_flash = pf_flash_wanted && mla_pf::shapes_ok(QN, R, VH) && k::mla_pf_flash_ok();
-    if (pf_flash_wanted) {
+    // LING_MLA_PF=2|3 (ling_mla_pf.hpp): a fused attention kernel per tile instead of the cuBLAS calls (3: the second
+    // kernel, else the first); unset: as before
+    static const int pf_mode = mla_pf::parse_mode(std::getenv("LING_MLA_PF"));
+    const bool pf_shapes = pf_mode >= 2 && mla_pf::shapes_ok(QN, R, VH);
+    const bool pf3 = pf_shapes && pf_mode == 3 && k::mla_pf3_ok();
+    const bool pf_flash = !pf3 && pf_shapes && k::mla_pf_flash_ok();
+    if (pf_mode >= 2) {
         static bool said = false;
         if (!said) {
             said = true;
-            std::fprintf(stderr, "ling prefill: MLA attention %s (LING_MLA_PF=2)\n",
-                         pf_flash ? "fused kernel" : "cuBLAS path (fused kernel not available for this device/shape)");
+            std::fprintf(stderr, "ling prefill: MLA attention %s (LING_MLA_PF=%d)\n",
+                         pf3 ? "fused kernel v3" : pf_flash && pf_mode == 3 ? "fused kernel (v3 not available here)" :
+                         pf_flash ? "fused kernel" :
+                         "cuBLAS path (fused kernel not available for this device/shape)", pf_mode);
         }
     }
 
@@ -4367,6 +4372,10 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
 
         const uint16_t* kpe_cur = l.k_pe + (size_t) k0 * R;
 
+        if (pf3) {   // LING_MLA_PF=3: the same with the second kernel (S/P in registers, 128 rows per block)
+            k::mla_pf3(q_nope16, q_pe16, K_nope_cur, V_cur, kpe_cur, H, T, k0, BK, pos0, scale, m_buf, l_buf, O_acc, s);
+            continue;
+        }
         if (pf_flash) {   // LING_MLA_PF=2: scores, softmax and P.V of every query row in one kernel, S/P on chip
             k::mla_pf_flash(q_nope16, q_pe16, K_nope_cur, V_cur, kpe_cur, H, T, k0, BK, pos0, scale, m_buf, l_buf,
                             O_acc, s);
