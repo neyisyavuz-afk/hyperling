@@ -12356,7 +12356,7 @@ def ling_tokenizer_step(a, d: Path, gguf: Path) -> Path:
 # (the engine flags a user sets by hand in the config: a setup again keeps them - each takes one value)
 LING_KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--ram-cap-gib", "--prefill-chunk", "--prefill-block",
                    "--expert-vram-gib", "--pin-ram-gib", "--offload", "--mix-k-gpu", "--lookup", "--lookahead",
-                   "--restore-dir", "--restore-dir-max-mb")
+                   "--restore-dir", "--restore-dir-max-mb", "--restore-ram-mib")
 
 
 def ling_drafting(a, prev_args: list) -> str:

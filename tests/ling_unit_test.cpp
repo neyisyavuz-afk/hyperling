@@ -12,6 +12,7 @@
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_restore.hpp"
+#include "ling_snapring.hpp"
 #include "ling_sys.hpp"
 
 #include <algorithm>
@@ -850,11 +851,254 @@ static void test_drafting_values() {
     std::printf("PASS test_drafting_values\n");
 }
 
+// The restore points' RAM: the formula a budget is planned with, the exact sum a saved point costs, and the ring's
+// eviction policy - oldest first, the main conversation's shared prefix spared, the cap never exceeded.
+static void test_restore_ram_budget_and_eviction() {
+    namespace S = ling::snap;
+    const auto ex = make_test_expect(8192, 1);   // (kv_q8: 36 B latent + 16 B rotary a row a layer)
+    const auto sp = make_test_snap(ex, std::vector<int>(1000, 7));
+    uint64_t est = 0;
+    EXPECT(ling::sys::restore_snapshot_ram_estimate(ex, 1000, 1, true, est), "estimate with MLA");
+    EXPECT(est == ling::sys::restore_snapshot_ram_bytes(sp),
+           "the formula equals the vectors a point saves (est=%llu actual=%llu)", (unsigned long long) est,
+           (unsigned long long) ling::sys::restore_snapshot_ram_bytes(sp));
+    // (1000 tokens x (36 B latent + 16 B rotary) x 2 MLA layers = 104,000 B; the KDA layer's 3 x 88 B comes on top)
+    const uint64_t mla = 1000ULL * (36 + 16) * 2;
+    EXPECT(est > mla, "the MLA rows are counted (est=%llu mla=%llu)", (unsigned long long) est, (unsigned long long) mla);
+    uint64_t kda_only = 0;
+    EXPECT(ling::sys::restore_snapshot_ram_estimate(ex, 1000, 1, false, kda_only) && kda_only + mla == est,
+           "without MLA the estimate is the same point less its rows");
+    EXPECT(kda_only * 10 < est, "a point without MLA is far smaller (%llu vs %llu)", (unsigned long long) kda_only,
+           (unsigned long long) est);
+    uint64_t big = 0;
+    EXPECT(ling::sys::restore_snapshot_ram_estimate(ex, 1ULL << 40, 0, true, big), "a huge point fits in uint64");
+    EXPECT(big > (1ULL << 40), "and is counted by the token (got %llu)", (unsigned long long) big);
+
+    // the ring: 4 points of 100 tokens each (300 bytes), a budget of 1000 bytes - room for 4 of 5 after a push
+    S::Point p;
+    p.bytes = 300;
+    auto chain = [&](size_t n) {
+        std::vector<S::Point> ring(n, p);
+        for (size_t i = 0; i < n; ++i) {
+            ring[i].tokens = 100 * (i + 1);
+            ring[i].live_prefix = true;   // (one conversation, each a prefix of the next)
+        }
+        return ring;
+    };
+    {
+        const S::Limits lim{1000, 0};
+        S::Point in = p;
+        in.tokens = 500;
+        S::Plan plan = S::plan_push(chain(4), in, lim);   // 5 x 300 > 1000: two go
+        EXPECT(!plan.refuse_incoming && plan.drop.size() == 2 && plan.drop[0] == 0 && plan.drop[1] == 1,
+               "oldest first: %zu dropped", plan.drop.size());
+        plan = S::plan_push(chain(3), in, lim);           // 4 x 300 > 1000: one goes
+        EXPECT(plan.drop.size() == 1 && plan.drop[0] == 0, "the oldest goes, the rest stays");
+        plan = S::plan_push(chain(2), in, lim);           // 3 x 300 <= 1000: nothing
+        EXPECT(plan.drop.empty() && !plan.refuse_incoming, "nothing over, nothing dropped");
+    }
+    {
+        // the main conversation's point is the 4th (longest); a scout's 60-token point is the oldest and goes first,
+        // then the conversation's own older points - the 4th stays to the end
+        std::vector<S::Point> ring = chain(4);
+        S::Point scout;
+        scout.bytes = 300;
+        scout.tokens = 60;
+        scout.live_prefix = false;   // (another conversation)
+        ring.insert(ring.begin(), scout);
+        S::Point in = p;
+        in.tokens = 500;
+        const S::Plan plan = S::plan_push(ring, in, S::Limits{900, 0});   // 6 x 300 = 1800: three go
+        EXPECT(plan.drop.size() == 3, "three make way (%zu)", plan.drop.size());
+        for (size_t i : plan.drop) EXPECT(i != 4, "the main conversation's point (index 4) stays");
+        EXPECT(plan.drop[0] == 0, "the scout's point goes first");
+        // a protected point over a count bound: it is dropped too, the cap is hard
+        const S::Plan tight = S::plan_fit(chain(3), S::Limits{1ULL << 30, 2});
+        EXPECT(tight.drop.size() == 1 && tight.drop[0] == 0, "the count bound drops the oldest, the longest stays");
+        const S::Plan tight2 = S::plan_fit(chain(2), S::Limits{1ULL << 30, 1});
+        EXPECT(tight2.drop.size() == 1 && tight2.drop[0] == 0, "one point of two, the longest");
+    }
+    {
+        S::Point in = p;
+        in.tokens = 500;
+        in.bytes = 2000;   // (over the budget alone: it could never be held)
+        const S::Plan plan = S::plan_push(chain(2), in, S::Limits{1000, 0});
+        EXPECT(plan.refuse_incoming && plan.drop.empty(), "a point over the budget is refused");
+        const S::Plan off = S::plan_push(chain(2), p, S::Limits{0, 0});
+        EXPECT(off.refuse_incoming, "no budget at all: nothing is held (--restore-ram-mib 0)");
+        // (a ring loaded from disk under a budget of 0 is let go: with the ring off, nothing stays in RAM)
+        const S::Plan none = S::plan_fit(chain(3), S::Limits{0, 0});
+        EXPECT(none.drop.size() == 3, "no budget: the loaded points go (%zu)", none.drop.size());
+    }
+    {
+        // the budget: the option's cap, lowered to what is free above the headroom - the cap alone when nothing is known
+        const uint64_t cap = 2048ULL << 20;
+        EXPECT(S::ring_budget(cap, 50ULL << 30, true, 6ULL << 30) == cap, "room above the headroom: the cap");
+        EXPECT(S::ring_budget(cap, 8ULL << 30, true, 6ULL << 30) == (2ULL << 30), "tight RAM: what is left above it");
+        EXPECT(S::ring_budget(cap, 5ULL << 30, true, 6ULL << 30) == 0, "below the headroom: nothing");
+        EXPECT(S::ring_budget(cap, 0, false, 6ULL << 30) == cap, "nothing known: the cap alone");
+        EXPECT(S::ring_budget(0, 50ULL << 30, true, 6ULL << 30) == 0, "--restore-ram-mib 0: the ring is off");
+    }
+    {
+        // the figure that made this ring: 24 points of a 150k conversation at 4704 B a token (q8, 7 MLA layers)
+        const auto cfg = []() {
+            ling::sys::RestoreExpect e;
+            e.n_kda_layers = 35;
+            e.n_mla_layers = 7;
+            e.kda_state_bytes = 128 * 8 * 8 * sizeof(float);
+            e.kda_conv_bytes = 3 * (16 * 128) * 3 * sizeof(float);
+            e.mla_lat_row_bytes = 512 + 32;
+            e.mla_kpe_row_bytes = 64 * sizeof(uint16_t);
+            return e;
+        }();
+        uint64_t one150 = 0;
+        EXPECT(ling::sys::restore_snapshot_ram_estimate(cfg, 150000, 0, true, one150), "150k estimate");
+        const uint64_t per_tok_mla = 7ULL * (544 + 128);   // (512 + 512/32 leaf bytes, 64 rotary keys of 2)
+        const uint64_t kda = 35ULL * (128 * 8 * 8 * 4 + 3 * 2048 * 3 * 4);
+        EXPECT(one150 == 150000ULL * per_tok_mla + kda + 150000ULL * 4,
+               "150k tokens: 7 x 672 B a token plus the KDA layers plus the tokens (got %llu)",
+               (unsigned long long) one150);
+        EXPECT(one150 > 705000000ULL && one150 < 715000000ULL, "150k tokens with MLA is about 710 MB, 677 MiB (%llu B)",
+               (unsigned long long) one150);
+        // 24 of them would have been the 17 GB the count-only ring allowed; the byte cap stops at three
+        uint64_t total = 0, held = 0;
+        for (int n = 1; n <= 24; ++n) {
+            total += one150;
+            if (total <= (2048ULL << 20)) held = (uint64_t) n;
+        }
+        EXPECT(held == 3 && total > (2048ULL << 20), "a 2 GiB cap holds %llu points of 150k",
+               (unsigned long long) held);
+
+        // a 150k conversation prefilled in 16k steps under the 2 GiB default: no push leaves the ring over the budget,
+        // the point just saved always stays, and what goes is the oldest
+        const uint64_t cap = 2048ULL << 20;
+        std::vector<uint64_t> lens;
+        for (uint64_t nt = 16384; nt <= 9 * 16384; nt += 16384) lens.push_back(nt);
+        lens.push_back(150000);
+        std::vector<S::Point> ring;
+        uint64_t worst = 0;
+        for (uint64_t nt : lens) {
+            S::Point in;
+            in.tokens = nt;
+            EXPECT(ling::sys::restore_snapshot_ram_estimate(cfg, nt, 0, true, in.bytes), "estimate at %llu",
+                   (unsigned long long) nt);
+            in.live_prefix = true;
+            const S::Plan plan = S::plan_push(ring, in, S::Limits{cap, 24});
+            EXPECT(!plan.refuse_incoming, "a %llu-token point fits the cap", (unsigned long long) nt);
+            for (auto it = plan.drop.rbegin(); it != plan.drop.rend(); ++it) ring.erase(ring.begin() + (ptrdiff_t) *it);
+            ring.push_back(in);
+            uint64_t sum = 0;
+            for (const auto& q : ring) sum += q.bytes;
+            worst = std::max(worst, sum);
+            EXPECT(sum <= cap, "the ring stays under the cap at %llu tokens (%llu of %llu B)", (unsigned long long) nt,
+                   (unsigned long long) sum, (unsigned long long) cap);
+            EXPECT(ring.back().tokens == nt, "the point just saved stays");
+        }
+        EXPECT(worst > cap * 3 / 4, "the budget is used, not just kept spare (%llu B)", (unsigned long long) worst);
+        EXPECT(ring.size() >= 2, "a few points survive (%zu)", ring.size());
+    }
+    std::printf("PASS test_restore_ram_budget_and_eviction (estimate = saved bytes, oldest first, main prefix kept)\n");
+}
+
+// The RAM budget's sources: MemAvailable, lowered to a cgroup v2 memory.max - memory.current; nothing known stays
+// unknown (the caller then holds to its own cap).
+static void test_ram_budget_cgroup() {
+    using ling::sys::CgroupRam;
+    using ling::sys::RamBudget;
+    const uint64_t gib = 1ULL << 30;
+
+    // (a cgroup tree the test writes: /user.slice/maya.service, its parent /user.slice, then the root)
+    const std::string td = (std::filesystem::temp_directory_path() / ("ling_cg_" + std::to_string(::getpid()))).string();
+    std::error_code ec;
+    std::filesystem::remove_all(td, ec);
+    for (const char* sub : {"", "/user.slice", "/user.slice/maya.service"}) {
+        std::filesystem::create_directories(td + sub, ec);
+    }
+    auto put = [&](const std::string& sub, const char* name, const std::string& text) {
+        std::ofstream f(td + sub + "/" + name);
+        f << text;
+    };
+    const std::string self = "0::/user.slice/maya.service\n";
+
+    // no limit anywhere: MemAvailable as it is
+    put("", "memory.max", "max\n");
+    put("/user.slice", "memory.max", "max\n");
+    put("/user.slice/maya.service", "memory.max", "max\n");
+    CgroupRam cg = ling::sys::cgroup_ram(td, self);
+    EXPECT(cg.limit == 0 && cg.left == 0, "max everywhere: no limit");
+    RamBudget b = ling::sys::ram_budget_of("MemTotal: 67108864 kB\nMemAvailable: 8388608 kB\n", cg);
+    EXPECT(b.known && b.available == 8 * gib && b.total == 64 * gib, "MemAvailable alone (%.1f GiB)",
+           (double) b.available / (double) gib);
+
+    // a container's limit above the free RAM: the tightest one wins and is what is left of it
+    put("/user.slice", "memory.max", std::to_string(56 * gib) + "\n");
+    put("/user.slice", "memory.current", std::to_string(40 * gib) + "\n");
+    put("/user.slice/maya.service", "memory.max", std::to_string(4 * gib) + "\n");
+    put("/user.slice/maya.service", "memory.current", std::to_string(3 * gib) + "\n");
+    cg = ling::sys::cgroup_ram(td, self);
+    EXPECT(cg.limit == 4 * gib && cg.left == 1 * gib, "the tightest limit on the way (limit %.1f, left %.1f GiB)",
+           (double) cg.limit / (double) gib, (double) cg.left / (double) gib);
+    b = ling::sys::ram_budget_of("MemTotal: 131072000 kB\nMemAvailable: 90000000 kB\n", cg);
+    EXPECT(b.available == 1 * gib && b.total == 4 * gib, "the cgroup lowers both figures (avail %.1f, total %.1f GiB)",
+           (double) b.available / (double) gib, (double) b.total / (double) gib);
+
+    // the cgroup fuller than MemAvailable says, and a full one (0 left is a figure, not "unknown")
+    b = ling::sys::ram_budget_of("MemTotal: 67108864 kB\nMemAvailable: 524288 kB\n", cg);
+    EXPECT(b.available == 512ULL << 20, "MemAvailable stays the tighter one");
+    put("/user.slice/maya.service", "memory.current", std::to_string(5 * gib) + "\n");
+    cg = ling::sys::cgroup_ram(td, self);
+    EXPECT(cg.limit == 4 * gib && cg.left == 0, "over the limit: nothing left");
+    b = ling::sys::ram_budget_of("MemAvailable: 8388608 kB\n", cg);
+    EXPECT(b.known && b.available == 0, "a full cgroup is 0 available, and known");
+
+    // nothing to read at all: unknown, so the caller keeps its own cap
+    EXPECT(!ling::sys::ram_budget_of("", CgroupRam{}).known, "no source: unknown");
+    EXPECT(ling::sys::cgroup_ram(td, "1:name=systemd:/x\n").limit == 0, "a cgroup v1-only file names no v2 path");
+    EXPECT(ling::sys::cgroup_ram(td, self).limit == 4 * gib, "the walk reaches the parent's limit");
+
+    // the file cache a cgroup holds counts in memory.current and is given back under pressure: credited as left
+    const std::string cache_stat = "anon 1500000000\nfile 2000000000\ninactive_file 1073741824\n"
+                                   "active_file 900000000\nfile_dirty 0\nfile_writeback 0\n";
+    EXPECT(ling::sys::cgroup_left(4 * gib, 3 * gib + (gib / 2), cache_stat) == 4 * gib - (3 * gib + gib / 2 - 2000000000ull),
+           "all 2 GB of clean file cache are credited (left %llu)", (unsigned long long) ling::sys::cgroup_left(
+                                                                      4 * gib, 3 * gib + (gib / 2), cache_stat));
+    EXPECT(ling::sys::cgroup_left(4 * gib, 3 * gib + (gib / 2),
+                                  "file 1073741824\nfile_dirty 1073741824\n") == gib / 2,
+           "what is dirty is not credited");
+    EXPECT(ling::sys::cgroup_left(4 * gib, 3 * gib + (gib / 2),
+                                  "file 1073741824\nfile_writeback 268435456\n") == gib + (gib / 4),
+           "nor what is on its way out");
+    EXPECT(ling::sys::cgroup_left(4 * gib, gib, "file 999999999999\n") == 4 * gib,
+           "claimed more than is there: all of it (usage 0)");
+    EXPECT(ling::sys::cgroup_left(4 * gib, 5 * gib, "file 1073741824\n") == 0, "over the limit: nothing");
+    EXPECT(ling::sys::cgroup_left(4 * gib, 3 * gib, "") == gib, "no memory.stat: nothing credited");
+    // (and through the walk: the cgroup's own memory.stat is what a capped serve reads)
+    put("/user.slice/maya.service", "memory.max", std::to_string(gib) + "\n");
+    put("/user.slice/maya.service", "memory.current", std::to_string(gib - (256ULL << 20)) + "\n");
+    put("/user.slice/maya.service", "memory.stat", "inactive_file 0\nfile_dirty 0\n");
+    cg = ling::sys::cgroup_ram(td, self);
+    EXPECT(cg.limit == gib && cg.left == 256ULL << 20, "the walk credits the cache of the cgroup it took");
+
+    // the live machine: whatever it says, it is a figure or unknown, and never larger than the cgroup's own
+    const RamBudget live = ling::sys::ram_budget_here();
+    if (live.known && live.total != 0) {
+        EXPECT(live.total >= live.available, "live: available %.1f GiB of %.1f GiB",
+               (double) live.available / (double) gib, (double) live.total / (double) gib);
+    }
+    const CgroupRam live_cg = ling::sys::cgroup_ram_here();
+    if (live_cg.limit != 0) EXPECT(live_cg.left <= live_cg.limit, "live cgroup: left <= limit");
+
+    std::filesystem::remove_all(td, ec);
+    std::printf("PASS test_ram_budget_cgroup (MemAvailable, tightest limit, unknown)\n");
+}
+
 int main() {
     test_expert_slot_order_regression();
     test_ram_snapshot_restore_decision();
     test_restore_validation_and_model_keys();
     test_restore_dir_cap_eviction();
+    test_restore_ram_budget_and_eviction();
+    test_ram_budget_cgroup();
     test_split_gguf_fingerprint();
     test_gguf_fingerprint_depth();
     test_dense_to_q8_0();

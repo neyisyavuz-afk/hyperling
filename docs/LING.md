@@ -99,10 +99,21 @@ repo, pinned by size and sha256) beside the model and turns pictures on. An `mmp
 beside the model is used as it is. No VRAM is kept for it: the engine borrows room only while a picture is read.
 `--no-vision` leaves pictures off (nothing is downloaded).
 
-## 7. Restore points on disk
+## 7. Restore points
 
-Off by default. `--restore-dir <folder>` in the config's arguments turns them on (`--restore-dir-max-mb`, default
-2048, caps the folder; the oldest files go first). The files hold the conversation's tokens in plain form.
+The serve loop keeps restore points of the conversation's prompt in RAM - at the shared start, the last user turn,
+every 16k tokens and the prompt's end - and continues from the longest one a request shares instead of reading the
+prefix again. Their RAM is a hard budget, `--restore-ram-mib` (default 2048, `0` turns the ring off): a point costs
+its tokens (the KDA state always, the MLA rows when the points carry them - about 705 MiB at 150k tokens), the oldest
+points make way when the budget is reached, and the point on the main conversation's longest shared prefix stays, so
+a scout or compacting request in between does not cost the conversation its place. The budget is taken from the
+tighter of `/proc/meminfo`'s `MemAvailable` and the cgroup v2 `memory.max` less `memory.current`, the cgroup's clean
+inactive file cache credited (a service or container limit is in no meminfo), less a headroom of max(4 GiB, a tenth
+of the RAM); the start line `ling restore: in-RAM restore points ...` names what it came to.
+
+Restore points on disk are off by default. `--restore-dir <folder>` in the config's arguments turns them on
+(`--restore-dir-max-mb`, default 2048, caps the folder; the oldest files go first; the points loaded at a start count
+against `--restore-ram-mib` too). The files hold the conversation's tokens in plain form.
 
 ## 8. Not there yet
 

@@ -108,6 +108,7 @@ struct Options {
     std::string cal_file;            // keyed per-PC calibration file (default data/ling-calibration.txt)
     std::string restore_dir;         // opt-in directory for persistent disk restore points (empty = OFF by default)
     size_t restore_dir_max_mb = 2048; // total disk cap for restore_dir in MiB (oldest .lingrp evicted)
+    size_t restore_ram_mib = 2048;   // hard RAM cap for the in-memory restore points in MiB (0: off; oldest dropped first)
     std::string seam_dir;
     std::string mmproj_path;
 };

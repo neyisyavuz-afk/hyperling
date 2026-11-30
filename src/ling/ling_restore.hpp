@@ -202,6 +202,48 @@ inline bool compute_restore_file_bytes(const RestoreExpect& ex, uint32_t nt, uin
     return true;
 }
 
+// ------------------------------ restore points in RAM ------------------------------
+// The RAM the in-memory ring's points hold (the serve loop's budget, --restore-ram-mib): the same buffers a point
+// saves, without the file's header and key.  A point's MLA rows are tokens × row per layer - they are what makes a
+// long prompt's point big (150k tokens: 7 layers × (544 B latent + 128 B rotary) × 150k = 705 MiB), and leaving them
+// out is how a ring of 24 came to hold 17 GiB.
+
+/// The bytes a point of `nt` tokens (`np` pictures) holds in RAM: the token and picture vectors, every KDA layer's
+/// state and conv buffers and, with `with_mla`, every MLA layer's latent rows (nt × lat_row) and rotary key rows
+/// (nt × kpe_row).  Exactly what save_kda_snapshot allocates.  False on overflow.
+inline bool restore_snapshot_ram_estimate(const RestoreExpect& ex, uint64_t nt, uint64_t np, bool with_mla,
+                                          uint64_t& out) {
+    uint64_t total = 0, tok_b = 0, pic_b = 0, kda_one = 0, kda_all = 0, mla_one = 0, mla_all = 0;
+    if (!checked_mul_u64(nt, (uint64_t) sizeof(int32_t), tok_b)) return false;
+    if (!checked_mul_u64(np, (uint64_t) (sizeof(int64_t) + sizeof(uint64_t)), pic_b)) return false;
+    if (!checked_add_u64(tok_b, pic_b, total)) return false;
+    if (!checked_add_u64(ex.kda_state_bytes, ex.kda_conv_bytes, kda_one)) return false;
+    if (!checked_mul_u64((uint64_t) ex.n_kda_layers, kda_one, kda_all)) return false;
+    if (!checked_add_u64(total, kda_all, total)) return false;
+    if (with_mla && nt > 0) {
+        uint64_t lat_b = 0, kpe_b = 0;
+        if (!checked_mul_u64(nt, ex.mla_lat_row_bytes, lat_b)) return false;
+        if (!checked_mul_u64(nt, ex.mla_kpe_row_bytes, kpe_b)) return false;
+        if (!checked_add_u64(lat_b, kpe_b, mla_one)) return false;
+        if (!checked_mul_u64((uint64_t) ex.n_mla_layers, mla_one, mla_all)) return false;
+        if (!checked_add_u64(total, mla_all, total)) return false;
+    }
+    out = total;
+    return true;
+}
+
+/// The bytes a saved point holds now: the exact sum of its vectors (the ring's accounting follows what a point has,
+/// not what the formula says it should).
+inline uint64_t restore_snapshot_ram_bytes(const RestoreSnapshotData& snap) {
+    uint64_t n = (uint64_t) snap.tokens.size() * sizeof(int32_t) +
+                 (uint64_t) snap.pics.size() * (sizeof(int64_t) + sizeof(uint64_t));
+    for (const auto& v : snap.states) n += (uint64_t) v.size() * sizeof(float);
+    for (const auto& v : snap.convs) n += (uint64_t) v.size() * sizeof(float);
+    for (const auto& v : snap.mla_lat) n += (uint64_t) v.size();
+    for (const auto& v : snap.mla_kpe) n += (uint64_t) v.size() * sizeof(uint16_t);
+    return n;
+}
+
 inline bool validate_snapshot_against_expect(const RestoreSnapshotData& snap, const RestoreExpect& ex,
                                              std::string& reason) {
     if (snap.tokens.empty() || snap.tokens.size() >= (size_t) ex.key.ctx) {

@@ -128,6 +128,140 @@ inline bool systemd_oomd_active() {
 #endif
 }
 
+// ---- The RAM this process may still take: /proc/meminfo, lowered to a cgroup v2 limit ----
+// A service's or a container's memory.max is in no /proc/meminfo: MemAvailable would offer RAM the cgroup then refuses
+// (a serve started under `systemd-run -p MemoryMax=...`, a container).  The restore points'
+// budget is therefore taken from the tighter of the two.  mm3's os layer (src/mm3/mm3_os.hpp) reads the same pair.
+inline std::string read_small_text(const std::string& path) {
+    std::string s;
+    if (std::FILE* f = std::fopen(path.c_str(), "r")) {
+        char b[4096];
+        size_t n;
+        while ((n = std::fread(b, 1, sizeof b, f)) > 0) s.append(b, n);
+        std::fclose(f);
+    }
+    return s;
+}
+
+/// The tightest cgroup v2 memory limit on the way to the root, and what it has left.
+struct CgroupRam {
+    uint64_t limit = 0;   // memory.max, when at least one on the way is finite (0: none)
+    uint64_t left = 0;    // what that limit has left, its reclaimable file cache credited
+};
+
+/// A memory.max as written: a byte count, or "max" (no limit).
+inline bool cgroup_limit_bytes(const std::string& text, uint64_t& out) {
+    if (text.empty() || text.compare(0, 3, "max") == 0) return false;
+    out = std::strtoull(text.c_str(), nullptr, 10);
+    return true;
+}
+
+/// One field of a cgroup v2 memory.stat as written ("inactive_file 2147483648\n"): 0 when it is not there.
+inline uint64_t cgroup_stat_bytes(const std::string& stat, const char* field) {
+    const std::string key = std::string(field) + " ";
+    const size_t at = stat.find(key);
+    if (at == std::string::npos) return 0;
+    const size_t bo = at + key.size();
+    const size_t eo = stat.find('\n', bo);
+    return std::strtoull(stat.substr(bo, eo == std::string::npos ? std::string::npos : eo - bo).c_str(), nullptr, 10);
+}
+
+/// What a cgroup limit has left: memory.current less the clean file cache the kernel gives back under
+/// pressure (memory.stat's inactive_file, less what is dirty or on its way out) - a container's page cache counts in
+/// memory.current, and reading it as used would call a capped cgroup full while most of it is reclaimable.  Without a
+/// memory.stat nothing is credited.
+inline uint64_t cgroup_left(uint64_t limit, uint64_t current, const std::string& stat) {
+    // (all clean file cache: a model file read once sits mostly on the active list right after the start, and the
+    //  kernel gives it back under pressure all the same - crediting only inactive_file called the cgroup full)
+    uint64_t reclaimable = std::min(cgroup_stat_bytes(stat, "file"), current);
+    const uint64_t dirty = cgroup_stat_bytes(stat, "file_dirty") + cgroup_stat_bytes(stat, "file_writeback");
+    reclaimable = dirty >= reclaimable ? 0 : reclaimable - dirty;
+    const uint64_t used = current - reclaimable;
+    return used < limit ? limit - used : 0;
+}
+
+/// /proc/self/cgroup's "0::<path>": the cgroup v2 path this process runs in ("" when the file names none).
+inline std::string cgroup_v2_path(const std::string& self_cgroup) {
+    const size_t at = self_cgroup.find("0::");
+    if (at == std::string::npos) return std::string();
+    std::string p = self_cgroup.substr(at + 3);
+    return p.substr(0, p.find('\n'));
+}
+
+/// The walk from `self_cgroup`'s path up to the root, reading `cg_root` + <path> (the live tree: /sys/fs/cgroup; a
+/// test passes its own).  Of several finite limits the tightest wins.
+inline CgroupRam cgroup_ram(const std::string& cg_root, const std::string& self_cgroup) {
+    CgroupRam cg;
+    std::string p = cgroup_v2_path(self_cgroup);
+    if (p.empty()) return cg;
+    for (int depth = 0; depth < 64; ++depth) {
+        const std::string dir = cg_root + (p == "/" ? std::string() : p);
+        uint64_t lim = 0;
+        if (cgroup_limit_bytes(read_small_text(dir + "/memory.max"), lim)) {
+            const uint64_t cur = std::strtoull(read_small_text(dir + "/memory.current").c_str(), nullptr, 10);
+            if (cg.limit == 0 || lim < cg.limit) {
+                cg.limit = lim;
+                cg.left = cgroup_left(lim, cur, read_small_text(dir + "/memory.stat"));
+            }
+        }
+        if (p == "/") break;
+        const size_t sl = p.find_last_of('/');
+        p = (sl == 0 || sl == std::string::npos) ? "/" : p.substr(0, sl);
+    }
+    return cg;
+}
+
+/// The live limit (Windows: none).
+inline CgroupRam cgroup_ram_here() {
+#if defined(_WIN32)
+    return CgroupRam{};
+#else
+    return cgroup_ram("/sys/fs/cgroup", read_small_text("/proc/self/cgroup"));
+#endif
+}
+
+/// The RAM at the process's disposal: what it may still take and what there is in all.
+struct RamBudget {
+    uint64_t available = 0;   // 0 with `known` false: no source could be read
+    uint64_t total = 0;
+    bool known = false;       // whether any source named `available` (a full cgroup names 0, and that is a figure)
+};
+
+/// meminfo's MemAvailable and MemTotal, each lowered to the cgroup's leftover and limit.
+inline RamBudget ram_budget_of(const std::string& meminfo, const CgroupRam& cg) {
+    RamBudget b;
+    const size_t a = meminfo.find("MemAvailable:");
+    if (a != std::string::npos) {
+        b.available = std::strtoull(meminfo.c_str() + a + 13, nullptr, 10) << 10;
+        b.known = true;
+    }
+    const size_t t = meminfo.find("MemTotal:");
+    if (t != std::string::npos) b.total = std::strtoull(meminfo.c_str() + t + 9, nullptr, 10) << 10;
+    if (cg.limit != 0) {
+        if (!b.known || cg.left < b.available) b.available = cg.left;
+        b.known = true;
+        if (b.total == 0 || cg.limit < b.total) b.total = cg.limit;
+    }
+    return b;
+}
+
+/// The live figures (Windows: the OS's own; elsewhere /proc/meminfo and /sys/fs/cgroup).
+inline RamBudget ram_budget_here() {
+#if defined(_WIN32)
+    RamBudget b;
+    MEMORYSTATUSEX s{};
+    s.dwLength = sizeof s;
+    if (GlobalMemoryStatusEx(&s)) {
+        b.available = (uint64_t) s.ullAvailPhys;
+        b.total = (uint64_t) s.ullTotalPhys;
+        b.known = true;
+    }
+    return b;
+#else
+    return ram_budget_of(read_small_text("/proc/meminfo"), cgroup_ram_here());
+#endif
+}
+
 #if defined(_WIN32)
 // ---- Windows: whether a file's disk has a seek penalty (1: a hard drive, 0: no - an SSD, -1: it cannot be asked) ----
 // The file's volume asked through IOCTL_STORAGE_QUERY_PROPERTY's StorageDeviceSeekPenaltyProperty (no administrator

@@ -13,6 +13,7 @@
 #include "ling_drafting.hpp"
 #include "ling_model.hpp"
 #include "ling_parity.hpp"
+#include "ling_snapring.hpp"
 #include "ling_sys.hpp"
 #include "ds4_watchdog.hpp"
 
@@ -933,29 +934,75 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     };
     auto is_eos = [&](int tok) -> bool { return c.is_stop_id(tok); };
 
-    // Restore points: in-memory rolling cache + optional disk persistence across restarts
-    const size_t snap_bytes = model.kda_snapshot_bytes();
-    const uint64_t avail_after = hy4::ram_available();
-    const uint64_t total_ram = hy4::ram_total();
-    const uint64_t snap_headroom = std::max<uint64_t>(4ULL << 30, total_ram / 10);
-    size_t max_snaps = 0;
-    if (snap_bytes > 0) {
-        if (avail_after == 0) max_snaps = 2;
-        else if (avail_after > snap_headroom) {
-            const uint64_t budget = std::min<uint64_t>((avail_after - snap_headroom) / 20, 2ULL << 30);
-            max_snaps = std::min<size_t>((size_t) (budget / snap_bytes), 24);
-        }
+    // Restore points: in-memory rolling cache + optional disk persistence across restarts.  The ring's RAM is a hard
+    // budget of its own (--restore-ram-mib, default 2048 MiB), sized from what this process may still take (a cgroup's
+    // memory.max first, else MemAvailable) and from what a point really holds - MLA rows included, which a count-only
+    // ring left out (24 points of 150k tokens came to 17 GiB).
+    const std::string& rdir = model.opts().restore_dir;
+    const ling::sys::RestoreExpect& rex = model.restore_expect();
+    const ling::sys::RamBudget ramb = ling::sys::ram_budget_here();
+    const ling::sys::CgroupRam snap_cg = ling::sys::cgroup_ram_here();
+    const uint64_t snap_headroom = std::max<uint64_t>(4ULL << 30, ramb.total / 10);
+    const uint64_t snap_cap = (uint64_t) model.opts().restore_ram_mib << 20;
+    const uint64_t snap_budget = ling::snap::ring_budget(snap_cap, ramb.available, ramb.known, snap_headroom);
+    uint64_t snap_full_est = 0;   // (what one point at the full context holds, with MLA: the budget line's scale)
+    (void) ling::sys::restore_snapshot_ram_estimate(rex, (uint64_t) model.max_ctx(), 0, true, snap_full_est);
+    {
+        char budget_txt[64], avail_txt[64], cg_txt[96];
+        if (snap_budget == 0) std::snprintf(budget_txt, sizeof budget_txt, "off");
+        else std::snprintf(budget_txt, sizeof budget_txt, "%llu MiB", (unsigned long long) (snap_budget >> 20));
+        if (ramb.known) std::snprintf(avail_txt, sizeof avail_txt, "%.1f GiB", (double) ramb.available / 1073741824.0);
+        else std::snprintf(avail_txt, sizeof avail_txt, "unknown");
+        if (snap_cg.limit == 0) std::snprintf(cg_txt, sizeof cg_txt, "none");
+        else std::snprintf(cg_txt, sizeof cg_txt, "%.1f GiB, %.1f GiB left", (double) snap_cg.limit / 1073741824.0,
+                           (double) snap_cg.left / 1073741824.0);
+        std::fprintf(stderr,
+                     "ling restore: in-RAM restore points %s (--restore-ram-mib %zu MiB; available %s, headroom %.1f GiB, "
+                     "cgroup %s; a point's KDA state is %.0f MiB, with its MLA rows at %d tokens %.0f MiB)\n",
+                     budget_txt, model.opts().restore_ram_mib, avail_txt, (double) snap_headroom / 1073741824.0, cg_txt,
+                     (double) model.kda_snapshot_bytes() / 1048576.0, model.max_ctx(),
+                     (double) snap_full_est / 1048576.0);
     }
     std::deque<ling::Model::KdaSnapshot> snaps;
-    const std::string& rdir = model.opts().restore_dir;
+    auto ram_of = [&](const ling::Model::KdaSnapshot& s) { return ling::sys::restore_snapshot_ram_bytes(s); };
+    auto common_prefix = [](const std::vector<int>& a, const std::vector<int>& b) -> size_t {
+        const size_t m = std::min(a.size(), b.size());
+        size_t n = 0;
+        while (n < m && a[n] == b[n]) ++n;
+        return n;
+    };
+    auto ring_points = [&](const std::vector<int>& live) {
+        std::vector<ling::snap::Point> ring;
+        ring.reserve(snaps.size());
+        for (const auto& s : snaps) {
+            ling::snap::Point p;
+            p.bytes = ram_of(s);
+            p.tokens = s.tokens.size();
+            p.live_prefix = !live.empty() && common_prefix(s.tokens, live) == s.tokens.size();
+            ring.push_back(p);
+        }
+        return ring;
+    };
+    auto drop_points = [&](const std::vector<size_t>& idx) {
+        for (auto it = idx.rbegin(); it != idx.rend(); ++it) snaps.erase(snaps.begin() + (ptrdiff_t) *it);
+    };
+    const ling::snap::Limits snap_limits{snap_budget, 24};
     if (!rdir.empty()) {
         std::vector<ling::Model::KdaSnapshot> disk_snaps;
         std::vector<std::string> skipped;
         (void) model.load_restore_disk(rdir, disk_snaps, &skipped);
         for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
-        for (auto& ds : disk_snaps) snaps.push_back(std::move(ds));
-        std::fprintf(stderr, "ling restore: disk restore points enabled at %s (cap %zu MiB, loaded %zu)\n",
-                     rdir.c_str(), model.opts().restore_dir_max_mb, snaps.size());
+        // (load_restore_dir hands them newest first; the ring keeps its points oldest first, as every push appends)
+        for (auto it = disk_snaps.rbegin(); it != disk_snaps.rend(); ++it) snaps.push_back(std::move(*it));
+        uint64_t loaded_b = 0;
+        for (const auto& s : snaps) loaded_b += ram_of(s);
+        std::fprintf(stderr, "ling restore: disk restore points enabled at %s (cap %zu MiB, loaded %zu, %.0f MiB in RAM)\n",
+                     rdir.c_str(), model.opts().restore_dir_max_mb, snaps.size(), (double) loaded_b / 1048576.0);
+        if (loaded_b > snap_budget) {
+            drop_points(ling::snap::plan_fit(ring_points({}), snap_limits).drop);
+            std::fprintf(stderr, "ling restore: %zu kept of the loaded points (over the %llu MiB RAM budget)\n",
+                         snaps.size(), (unsigned long long) (snap_budget >> 20));
+        }
     }
     std::vector<int> live_tokens;
     std::vector<std::pair<int64_t, uint64_t>> live_pics;
@@ -970,20 +1017,35 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
 
     auto push_snap = [&](const std::vector<int>& toks, const std::vector<std::pair<int64_t, uint64_t>>& pics,
                          bool persist_disk) {
-        if (max_snaps == 0 || toks.size() < 8) return;
+        if (toks.size() < 8) return;
         for (const auto& s : snaps) {
             if (s.tokens.size() == toks.size() && s.tokens == toks && s.pics == pics) return;
         }
+        const bool with_mla = true;   // (a restore point always carries its MLA rows)
+        const bool to_disk = persist_disk && !rdir.empty();
+        ling::snap::Point pt;
+        pt.tokens = toks.size();
+        bool admitted = false;
+        if (snap_budget > 0 && ling::sys::restore_snapshot_ram_estimate(rex, pt.tokens, pics.size(), with_mla, pt.bytes)) {
+            const ling::snap::Plan plan = ling::snap::plan_push(ring_points(toks), pt, snap_limits);
+            admitted = !plan.refuse_incoming;
+            if (!admitted) {
+                std::fprintf(stderr, "ling restore: a restore point of %.0f MiB (%zu tokens) is over the %llu MiB RAM budget\n",
+                             (double) pt.bytes / 1048576.0, toks.size(), (unsigned long long) (snap_budget >> 20));
+            } else if (!plan.drop.empty()) {
+                drop_points(plan.drop);
+            }
+        }
+        if (!admitted && !to_disk) return;
         ling::Model::KdaSnapshot sp;
-        model.save_kda_snapshot(sp, toks, pics);
-        if (persist_disk && !rdir.empty()) {
+        model.save_kda_snapshot(sp, toks, pics);   // (always with the MLA rows)
+        if (to_disk) {
             std::string serr;
             if (!model.save_restore_disk(sp, rdir, serr) && !serr.empty()) {
                 std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
             }
         }
-        if (snaps.size() >= max_snaps) snaps.pop_front();
-        snaps.push_back(std::move(sp));
+        if (admitted) snaps.push_back(std::move(sp));
     };
 
     std::vector<float> h_logits((size_t) c.vocab);
@@ -1502,6 +1564,7 @@ static void print_usage(FILE* f) {
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop]\n"
                  "          [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
+                 "          [--restore-dir DIR [--restore-dir-max-mb N]] [--restore-ram-mib N]\n"
                  "(docs/LING.md: setting it up and its options)\n");
 }
 
@@ -1618,6 +1681,7 @@ int main(int argc, char** argv) {
         else if (a == "--cal-file") opt.cal_file = val("--cal-file");
         else if (a == "--restore-dir") opt.restore_dir = val("--restore-dir");
         else if (a == "--restore-dir-max-mb") opt.restore_dir_max_mb = (size_t) std::max(0, std::atoi(val("--restore-dir-max-mb").c_str()));
+        else if (a == "--restore-ram-mib") opt.restore_ram_mib = (size_t) std::max(0, std::atoi(val("--restore-ram-mib").c_str()));
         else if (a == "--lookahead") {
             const std::string v = val("--lookahead");
             opt.lookahead = (v == "on" || v == "1") ? 1 : (v == "off" || v == "0" ? 0 : -1);
