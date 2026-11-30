@@ -2911,6 +2911,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(i) for i in gpu_ids))
     # nvcc takes 2-4 GB per job on the big kernels: half the threads, and no more jobs than RAM / 4 GB
     jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
+    jobs = build_jobs(jobs)
     targets = [target] + [t for t in also if t != target]
     build = [cmake, "--build", str(BUILD), "--target", *targets, "-j", str(jobs)]
     say("  Compiling the engine" + ("s " + ", ".join(targets) if len(targets) > 1 else "") + " for " +
@@ -3188,7 +3189,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
              f"-DMAYA_GGML_DIR={llama.as_posix()}"]
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
-    jobs = max(1, min(4, (os.cpu_count() or 4) // 2))
+    jobs = build_jobs(max(1, min(4, (os.cpu_count() or 4) // 2)))
     targets = [target] + [t for t in also if t != target]
     say("  Compiling Maya" + (" (" + ", ".join(targets) + ")" if len(targets) > 1 else "") + " for AMD " +
         ", ".join(pc["archs"]) + " ...")
@@ -4752,6 +4753,52 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str) -> dict | None:
 
 
 # ------------------------------------------------------------------------------------------------ 8. config + start
+def build_jobs(default: int) -> int:
+    """The compile's parallel jobs: MAYA_BUILD_JOBS when set (a PC busy with other work: fewer), else `default`."""
+    v = os.environ.get("MAYA_BUILD_JOBS", "").strip()
+    return int(v) if v.isdigit() and int(v) > 0 else default
+
+
+def engine_profile(path) -> tuple:
+    """A Ling engine profile (configs/*.json, HyperLing): ("args", "env") laid over what the setup wrote.  "args" is a
+    list of flags, each followed by its value where it takes one; a flag the setup wrote gets the profile's value, a
+    new one is added.  A missing or unreadable file fails the setup with its reason."""
+    p = Path(path).expanduser()
+    if not p.is_absolute():
+        p = (ROOT / p) if (ROOT / p).is_file() else p.resolve()
+    try:
+        prof = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        fail(f"--engine-profile {path}: {e}")
+    args = [str(x) for x in prof.get("args") or []]
+    env = {str(k): str(v) for k, v in (prof.get("env") or {}).items()}
+    return p, args, env
+
+
+def lay_profile_args(args: list, prof: list, skip=()) -> list:
+    """`prof` (flags with their values) over `args`, in place: a flag in both takes the profile's value (a switch stays
+    once), a new one is appended; a flag in `skip` (set by hand in the config before) keeps its own.  Returns the
+    flags it set."""
+    out, i = [], 0
+    while i < len(prof):
+        flag = prof[i]
+        val = prof[i + 1] if i + 1 < len(prof) and not prof[i + 1].startswith("--") else None
+        i += 2 if val is not None else 1
+        if flag in skip:
+            continue
+        if flag in args:
+            j = args.index(flag)
+            if val is not None:
+                if j + 1 < len(args) and not args[j + 1].startswith("--"):
+                    args[j + 1] = val
+                else:
+                    args.insert(j + 1, val)
+        else:
+            args += [flag] + ([val] if val is not None else [])
+        out.append(flag if val is None else f"{flag} {val}")
+    return out
+
+
 def parse_env(items) -> dict:
     env = {}
     for it in items:
@@ -12434,6 +12481,22 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
            "log": str(cfg_path.with_suffix(".log"))}
     kept += keep_server_settings(cfg, old, a)
     env = dict(old.get("env") or {})
+    # an engine profile (--engine-profile, or the one the config before was set up with): its flags over the setup's,
+    # its variables under the user's own; the learnt routing profile beside the model is read and written again
+    prof_name = getattr(a, "engine_profile", None) or (old.get("installer") or {}).get("engine_profile")
+    prof_shown = None
+    if prof_name:
+        prof_path, prof_args, prof_env = engine_profile(prof_name)
+        learnt = d / LING_DIR / "expert-profile-learned.bin"
+        prof_args = prof_args + ["--profile-out", str(learnt)] + (["--profile", str(learnt)] if learnt.is_file() else [])
+        laid = lay_profile_args(args, prof_args, skip={k.split()[0] for k in kept})
+        env = {**prof_env, **env}
+        try:
+            prof_shown = str(prof_path.relative_to(ROOT))
+        except ValueError:
+            prof_shown = str(prof_path)
+        ok(f"engine profile {prof_shown}: " + " ".join(laid) +
+           ("; " + " ".join(f"{k}={v}" for k, v in prof_env.items()) if prof_env else ""))
     env.update(parse_env(getattr(a, "env", None) or []))
     if env:
         cfg["env"] = env
@@ -12443,6 +12506,7 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
     if kept:
         ok("kept from the config before: " + ", ".join(kept))
     cfg["installer"] = {**inst, "models_dir": str(models_root), "model_dir": str(d), "cal_file": str(cal_file),
+                        **({"engine_profile": prof_shown} if prof_shown else {}),
                         "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     if before:
@@ -12794,6 +12858,9 @@ def main() -> int:
     ap.add_argument("--api-key", help="require this key from API clients and the dashboard")
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                     help="an engine setting kept in the config, e.g. MAYA_GLM_RAM_HEADROOM_GB=4 (docs/SETTINGS.md)")
+    ap.add_argument("--engine-profile", metavar="FILE",
+                    help="Ling-3.2-air: a JSON engine profile (\"args\", \"env\") laid over the config the setup writes, "
+                         "e.g. configs/ling-3.2-air-24gb-64gb.json (HyperLing); a setup again keeps it")
     ap.add_argument("--nvcc", help="the CUDA toolkit's nvcc to build with (default: the newest that fits your GPUs)")
     ap.add_argument("--host-compiler", help="the C++ compiler nvcc uses, e.g. g++-12 (when the default g++ is newer "
                                             "than your CUDA accepts)")
