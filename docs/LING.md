@@ -197,6 +197,15 @@ in the same order, and the lane's rows enter the sum where they entered it befor
   template's "detailed thinking off").
 - **Tool calls**: in the template's own format (`<tools>` signatures in the system turn, `<tool_call>` blocks in
   the answer), read back by the server into the API's tool-call form.
+- **Empty optional arguments** (`MAYA_LING_EMPTY_ARGS`, on as `typed` without any setting): Ling writes every optional
+  parameter of a call and leaves the ones it does not use empty - `profile_offset` as `""` for an integer, measured in
+  real agent jobs (Ling: 15 of 544 and 22 of 373 calls in two samples; two other models in the same harness: 0 of
+  1,209 and 4 of 1,889, those 4 deliberate).
+  The server leaves `""` of an optional parameter whose schema admits no string and has no default value out of the
+  call, so the tool gets its default instead of a type error. `all` also leaves out `""`, `{}` and `[]` of any
+  optional parameter with `default: null` (opt-in: a client may mean those as values); `keep` turns it off. Required
+  parameters and those with a default value are never touched. See
+  [SETTINGS.md](SETTINGS.md).
 - **Loop guard**: on by default, as for every model (`"loop_guard": false` in the config turns it off).
 
 ## 6. Pictures

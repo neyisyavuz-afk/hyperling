@@ -229,11 +229,7 @@ class OtherModelsUnchanged(unittest.TestCase):
         self.assertIs(type(d), Detokenizer)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-# ------------------------------------------------------------------ MAYA_LING_EMPTY_ARGS=drop (option, default off)
+# ------------------------------------------------------------------ MAYA_LING_EMPTY_ARGS (Ling: "typed" by default)
 OPT_STR = {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}
 OPT_INT = {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": None}
 OPT_OBJ = {"anyOf": [{"type": "object", "additionalProperties": {"type": "string"}}, {"type": "null"}],
@@ -250,11 +246,14 @@ EMPTY_TOOLS = [
 EMPTY_FIXTURE = ROOT / "serve" / "fixtures" / "ling_empty_args.json"
 
 
-def parse_with(tok, ids, drop):
-    p = OutputParser(thinking=False, tools=[t["function"] for t in EMPTY_TOOLS], stream_tools=True, drop_empty=drop)
+def parse_with(tok, ids, mode, tools=EMPTY_TOOLS):
+    """(final arguments, streamed arguments) of one call through the server's token path, with MAYA_LING_EMPTY_ARGS
+    `mode`."""
+    p = OutputParser(thinking=False, tools=[t["function"] for t in tools], stream_tools=True, empty_args=mode)
     det, events = LingDetokenizer(tok), []
     for t in ids:
         events += p.feed(det.push(t))
+    events += p.feed("")
     calls = [e.call for e in events if e.kind == "tool_call"]
     return calls[0].arguments, json.loads("".join(e.text for e in events if e.kind == "tool_args"))
 
@@ -274,16 +273,16 @@ class LingEmptyArgs(unittest.TestCase):
     def test_default_keeps_the_empty_values(self):
         for c in self.cases:
             with self.subTest(job=c["job"], msg=c["msg"]):
-                final, streamed = parse_with(self.tok, self.ids(c), False)
+                final, streamed = parse_with(self.tok, self.ids(c), "keep")
                 self.assertEqual(final, c["arguments"])
                 self.assertEqual(streamed, c["arguments"])
 
-    def test_drop_leaves_out_empty_values_of_types_without_a_string(self):
+    def test_typed_leaves_out_empty_values_of_types_without_a_string(self):
         props = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in EMPTY_TOOLS}
         dropped = 0
         for c in self.cases:
             with self.subTest(job=c["job"], msg=c["msg"]):
-                final, streamed = parse_with(self.tok, self.ids(c), True)
+                final, streamed = parse_with(self.tok, self.ids(c), "typed")
                 want = {k: v for k, v in c["arguments"].items()
                         if not (v == "" and not may_be_string(props[c["name"]][k]))}
                 self.assertEqual(final, want)
@@ -299,7 +298,7 @@ class LingEmptyArgs(unittest.TestCase):
         tools = [{"type": "function", "function": {"name": "t", "parameters": {
             "type": "object", "properties": {"n": {"type": "integer"}, "m": OPT_INT}, "required": ["n"]}}}]
         ids = self.tok.encode(model_text("t", {"n": "", "m": ""}), parse_special=True)
-        p = OutputParser(thinking=False, tools=[x["function"] for x in tools], stream_tools=True, drop_empty=True)
+        p = OutputParser(thinking=False, tools=[x["function"] for x in tools], stream_tools=True, empty_args="all")
         det, events = LingDetokenizer(self.tok), []
         for t in ids:
             events += p.feed(det.push(t))
@@ -309,17 +308,186 @@ class LingEmptyArgs(unittest.TestCase):
 
     def test_server_switch_is_ling_only(self):
         from serve import server as srv
-        from serve.server import ByteTokenizer
         old = os.environ.get("MAYA_LING_EMPTY_ARGS")
         try:
-            os.environ["MAYA_LING_EMPTY_ARGS"] = "drop"
-            self.assertTrue(srv.ling_drop_empty())
-            qwen = Service(Scripted(ByteTokenizer(), ""), ByteTokenizer(), ChatTemplate(QWEN_TPL))
-            self.assertFalse(getattr(qwen.template, "ling", False))   # new_parser: drop_empty = ling and switch
+            for v, want in (("", "typed"), ("typed", "typed"), ("drop", "typed"), ("all", "all"), ("ALL", "all"),
+                            ("keep", "keep"), ("off", "keep"), ("0", "keep"), ("bogus", "typed")):
+                os.environ["MAYA_LING_EMPTY_ARGS"] = v
+                self.assertEqual(srv.ling_empty_args(), want, v)
             os.environ.pop("MAYA_LING_EMPTY_ARGS")
-            self.assertFalse(srv.ling_drop_empty())
+            self.assertEqual(srv.ling_empty_args(), "typed")      # plug and play: on without any setting
         finally:
             if old is None:
                 os.environ.pop("MAYA_LING_EMPTY_ARGS", None)
             else:
                 os.environ["MAYA_LING_EMPTY_ARGS"] = old
+
+
+# ------------------------------------------------------------------ the 20 real calls with their real schemas
+CALLS_FIXTURE = ROOT / "serve" / "fixtures" / "ling_empty_args_calls.json"
+# what "typed" leaves out, by hand: "" of an optional non-string parameter without a default value
+TYPED_LEFT_OUT = {("E01", 35, "mcp__employee_job__calculator_calculate"): ["rechnungen"],
+                  ("P09", 20, "mcp__employee_job__accounting_documents_list"): ["profile_offset"],
+                  ("P09", 27, "mcp__employee_job__accounting_documents_list"): ["profile_offset"]}
+
+
+def with_env(value):
+    """A context: MAYA_LING_EMPTY_ARGS set to `value` (None: unset), restored afterwards."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def cm():
+        old = os.environ.get("MAYA_LING_EMPTY_ARGS")
+        try:
+            if value is None:
+                os.environ.pop("MAYA_LING_EMPTY_ARGS", None)
+            else:
+                os.environ["MAYA_LING_EMPTY_ARGS"] = value
+            yield
+        finally:
+            if old is None:
+                os.environ.pop("MAYA_LING_EMPTY_ARGS", None)
+            else:
+                os.environ["MAYA_LING_EMPTY_ARGS"] = old
+    return cm()
+
+
+class ScriptedEos(Scripted):
+    """Scripted for a tokenizer without Ling's <|role_end|>: the answer ends at the tokenizer's eos."""
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.prompts.append(list(ids))
+        out = self.tok.encode(self.script, parse_special=True) + [self.tok.special_ids["eos"]]
+        yield from out[:max_new]
+
+
+def run_service(tok, template, text, tools, env, engine=Scripted):
+    """Service.run end to end (scripted engine writing `text`): the tool calls and the streamed tool_args text."""
+    with with_env(env):
+        svc = Service(engine(tok, text), tok, template)
+        msgs, tls, kw = openai_to_messages({"messages": MESSAGES, "tools": tools, "reasoning_effort": "none"})
+        ids, thinking, max_new = svc.prepare(msgs, tls, kw, 4000)
+        events = [x for kind, x in svc.run(ids, thinking, tls, max_new, {}, threading.Event()) if kind == "event"]
+    return ([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+            "".join(e.text for e in events if e.kind == "tool_args"))
+
+
+class LingEmptyArgsRealCalls(unittest.TestCase):
+    """The 20 Ling calls (synthetic data) that had an empty top-level value, with the tool
+    schemas the harness sends (`default: null` arrives: pydantic's Optional[X] = None after the MCP conversion)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = tokenizer()
+        if cls.tok is None:
+            raise unittest.SkipTest("Ling tokenizer not found (MAYA_TEST_LING_TOKENIZER)")
+        data = json.loads(CALLS_FIXTURE.read_text(encoding="utf-8"))
+        cls.tools, cls.calls = data["tools"], data["calls"]
+        cls.props = {t["function"]["name"]: t["function"]["parameters"] for t in cls.tools}
+
+    def parse(self, c, mode):
+        ids = self.tok.encode(model_text(c["name"], c["arguments"]), parse_special=True)
+        return parse_with(self.tok, ids, mode, self.tools)
+
+    def left_out(self, c, mode):
+        if mode == "keep":
+            return []
+        if mode == "typed":
+            return TYPED_LEFT_OUT.get((c["job"], c["msg"], c["name"]), [])
+        return c["f274_left_out"]
+
+    def test_fixture_is_clean_and_complete(self):
+        self.assertEqual(len(self.calls), 20)
+        self.assertNotIn('"description"', json.dumps(self.tools))   # schemas without their prose
+        for c in self.calls:
+            self.assertTrue(any(v in ("", {}, []) for v in c["arguments"].values()), (c["job"], c["msg"]))
+
+    def test_each_mode_final_and_streamed_alike(self):
+        for mode in ("keep", "typed", "all"):
+            for c in self.calls:
+                with self.subTest(mode=mode, job=c["job"], msg=c["msg"], tool=c["name"]):
+                    final, streamed = self.parse(c, mode)
+                    want = {k: v for k, v in c["arguments"].items() if k not in self.left_out(c, mode)}
+                    self.assertEqual(final, want)
+                    self.assertEqual(streamed, want)
+
+    def test_char_by_char_stream_alike(self):
+        # the held key of a candidate across every split of the text (a value's end tag cut anywhere)
+        for mode in ("typed", "all"):
+            for c in self.calls:
+                with self.subTest(mode=mode, job=c["job"], msg=c["msg"], tool=c["name"]):
+                    p = OutputParser(thinking=False, tools=[t["function"] for t in self.tools], stream_tools=True,
+                                     empty_args=mode)
+                    events = []
+                    for ch in model_text(c["name"], c["arguments"]):
+                        events += p.feed(ch)
+                    events += p.feed("")
+                    final = [e.call for e in events if e.kind == "tool_call"][0].arguments
+                    streamed = json.loads("".join(e.text for e in events if e.kind == "tool_args"))
+                    want = {k: v for k, v in c["arguments"].items() if k not in self.left_out(c, mode)}
+                    self.assertEqual(final, want)
+                    self.assertEqual(streamed, want)
+
+    def test_never_touched(self):
+        # required (template_fill fields {}), a default VALUE ("" of zeitraum / aktion / branch / profile_id,
+        # after_record_id), an undeclared key (notes_write eintrag []), an explicit null: as written in every mode
+        seen = set()
+        for c in self.calls:
+            params = self.props[c["name"]]
+            final, _ = self.parse(c, "all")
+            for k, v in c["arguments"].items():
+                schema = (params.get("properties") or {}).get(k)
+                kind = ("required" if k in (params.get("required") or ()) else "undeclared" if schema is None else
+                        "default value" if "default" in schema and schema["default"] is not None else
+                        "null" if v is None else None)
+                if kind and v in ("", {}, [], None):
+                    self.assertIn(k, final, (c["job"], c["msg"], k))
+                    self.assertEqual(final[k], v)
+                    seen.add(kind)
+        self.assertEqual(seen, {"required", "undeclared", "default value", "null"})
+
+    def test_rejections(self):
+        # the 6 recorded rejected calls (7 reasons: E01 msg 35 had two); "all" = f274's reading
+        rejected = [c for c in self.calls if c["recorded_rejected"]]
+        self.assertEqual(len(rejected), 6)
+        fixed = {m: [(c["job"], c["msg"], c["name"].split("__")[-1]) for c in rejected if self.left_out(c, m)]
+                 for m in ("typed", "all")}
+        self.assertEqual(fixed["typed"], [("E01", 35, "calculator_calculate"),
+                                          ("P09", 20, "accounting_documents_list"),
+                                          ("P09", 27, "accounting_documents_list")])
+        self.assertEqual(len(fixed["all"]), 5)    # P09 msg 24 (profile_offset 0 without profile_id) stays
+
+    def test_service_run_default_is_typed(self):
+        tpl = ChatTemplate(TPL_PATH)
+        c = next(x for x in self.calls if x["msg"] == 20 and x["name"].endswith("accounting_documents_list"))
+        text = model_text(c["name"], c["arguments"])
+        want = {k: v for k, v in c["arguments"].items() if k != "profile_offset"}
+        for env, args in ((None, want), ("typed", want), ("all", want), ("keep", c["arguments"])):
+            with self.subTest(env=env):
+                calls, streamed = run_service(self.tok, tpl, text, self.tools, env)
+                self.assertEqual(calls, [(c["name"], args)])
+                self.assertEqual(json.loads(streamed), args)
+
+
+class OtherFamiliesEmptyArgsUnchanged(unittest.TestCase):
+    """A non-Ling template (GLM-5's, the same <arg_key> call form) gets empty_args "keep" whatever the setting: its
+    output is the same text byte for byte."""
+
+    def test_glm_template_ignores_the_setting(self):
+        from serve.server import ByteTokenizer
+        tpl = ChatTemplate(ROOT / "serve" / "glm5_chat_template.jinja")
+        self.assertFalse(getattr(tpl, "ling", False))
+        tools = json.loads(CALLS_FIXTURE.read_text(encoding="utf-8"))["tools"]
+        args = {"expression": "", "kalender": {"operation": "wochentag", "datum": "03.12.2026"},
+                "rechnungen": "", "inputs": {}}
+        text = model_text("mcp__employee_job__calculator_calculate", args)
+        tok = ByteTokenizer()
+        outs = [run_service(tok, tpl, text, tools, env, ScriptedEos) for env in (None, "keep", "typed", "all")]
+        self.assertTrue(all(o == outs[0] for o in outs))
+        calls, streamed = outs[0]
+        self.assertEqual(calls[0][1]["expression"], "")
+        self.assertIn('"rechnungen"', streamed)
+
+
+if __name__ == "__main__":
+    unittest.main()

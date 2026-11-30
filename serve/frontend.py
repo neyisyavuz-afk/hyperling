@@ -994,16 +994,50 @@ class MalformedToolCall(ValueError):
         self.body = body
 
 
-def empty_absent(value: str, schema) -> bool:
-    """Ling-3.2-air with MAYA_LING_EMPTY_ARGS=drop: an empty `<arg_value></arg_value>` for a parameter whose schema
-    admits no string (an integer, an object, an array ...) is no value of its type - the model left the optional
-    parameter out (measured: profile_offset "", rechnungen "", each a rejected call).  A declared, optional parameter
-    only: a required one keeps its "" (the tool's own error then names it)."""
-    return value == "" and isinstance(schema, dict) and bool(schema) and not may_be_string(schema)
+EMPTY_ARGS_MODES = ("keep", "typed", "all")
+
+
+def _default_null(schema) -> bool:
+    return isinstance(schema, dict) and "default" in schema and schema["default"] is None
+
+
+def empty_candidate(schema, mode: str) -> bool:
+    """Whether an optional parameter's empty value may mean "left out" (empty_absent) - from its schema alone: "typed"
+    a schema that admits no string and has no default value (none, or `default: null`); "all" also any schema with
+    `default: null` (pydantic's / MCP's `Optional[X] = None`)."""
+    if mode not in ("typed", "all") or not isinstance(schema, dict) or not schema:
+        return False
+    if _default_null(schema) and mode == "all":
+        return True
+    return not may_be_string(schema) and ("default" not in schema or _default_null(schema))
+
+
+def empty_absent(value: str, schema, mode: str = "typed") -> bool:
+    """Ling-3.2-air writes every optional parameter of a call, leaving the ones it does not use empty
+    (`<arg_value></arg_value>`, `{}`, `[]`): an empty value of an OPTIONAL parameter (never one in `required` - the
+    caller checks) that means "not given" is left out of the call, so the tool sees its default.  Read from the
+    request's own tool schema only (MAYA_LING_EMPTY_ARGS):
+    - "typed" (Ling's default): "" for a schema that admits no string (integer, object, array ...) and has no default
+      value - "" is no value of its type, the call could only fail (measured: profile_offset "", rechnungen "");
+    - "all": also "", {} and [] for a schema with `default: null` (absent = null) - "" of an optional string and an
+      empty object or list, which a client may mean as a value ("" = clear) and so opt-in;
+    - "keep": nothing left out.
+    A parameter with a default VALUE (`path: ""`, `limit: 50`) keeps what was written, always."""
+    if not empty_candidate(schema, mode):
+        return False
+    if value == "":
+        return True
+    if mode != "all" or not _default_null(schema) or may_be_string(schema):
+        return False
+    try:
+        v = json.loads(value)
+    except ValueError:
+        return False
+    return isinstance(v, (dict, list)) and not v
 
 
 def parse_tool_call(body: str, schema: dict | None = None, unions: bool = False,
-                    drop_empty: bool = False) -> ToolCall:
+                    empty_args: str = "keep") -> ToolCall:
     """A call body -> ToolCall, in GLM's form (`NAME<arg_key>K</arg_key><arg_value>V</arg_value>...`, what GLM-5.x
     writes: issue #5) or Qwen's (`<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>...</function>`).  Values are
     JSON-decoded when the tool's schema says the parameter is not a string (or, without a schema, when they parse as
@@ -1030,7 +1064,7 @@ def parse_tool_call(body: str, schema: dict | None = None, unions: bool = False,
             end = rest.find(ARG_VAL_END)
             value = rest[:end] if end >= 0 else rest
             rest = rest[end + len(ARG_VAL_END):] if end >= 0 else ""
-            if drop_empty and key not in required and empty_absent(value, props.get(key)):
+            if empty_args != "keep" and key not in required and empty_absent(value, props.get(key), empty_args):
                 continue
             args[key] = _arg_value(value, _declared_type(props.get(key), unions))
         return ToolCall(name=name, arguments=args)
@@ -1748,11 +1782,11 @@ class OutputParser:
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, unions: bool = False, inkling: bool = False,
-                 drop_empty: bool = False):
+                 empty_args: str = "keep"):
         self.state = "reasoning" if thinking else "content"
-        # (Ling-3.2-air, MAYA_LING_EMPTY_ARGS=drop: an empty value of a parameter that admits no string is left out -
-        # empty_absent; the streamed key then waits for its value)
-        self.drop_empty = drop_empty
+        # (Ling-3.2-air, MAYA_LING_EMPTY_ARGS: an empty value of an optional parameter that means "not given" is left
+        # out - empty_absent; the streamed key of such a candidate waits for its value)
+        self.empty_args = empty_args if empty_args in EMPTY_ARGS_MODES else "keep"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
         # the server's own code, would have its reasoning cut there and spill into the answer).  The server closes it
@@ -1839,7 +1873,7 @@ class OutputParser:
         self.sdeclared = {k: _declared_type(v, self.unions) for k, v in props.items()}
         self.sprops = props
         self.srequired = set(((self.schemas.get(name) or {}).get("parameters") or {}).get("required") or ())
-        self.skey = None             # (drop_empty: the key of a non-string value, sent with its value)
+        self.skey = None             # (empty_args: the key of a candidate value, sent with its value - or not at all)
         out.append(Event("tool_start", call=self.scall))
         args("{")
 
@@ -1886,11 +1920,13 @@ class OutputParser:
                     return out
                 pname = stripped[len(ARG_KEY):k1].strip()
                 self.sp += (len(rest) - len(stripped)) + k1 + len(ARG_KEY_END) + v0 + len(ARG_VAL)
-                if self.drop_empty and pname not in self.srequired and self.sdeclared.get(pname) != "string" and \
-                        self.dsml is None and \
-                        isinstance(self.sprops.get(pname), dict) and self.sprops.get(pname) and \
-                        not may_be_string(self.sprops.get(pname)):
-                    self.skey, self.ss = pname, "raw"   # (its key goes out with its value - or not at all)
+                if self.empty_args != "keep" and pname not in self.srequired and self.dsml is None and \
+                        empty_candidate(self.sprops.get(pname), self.empty_args):
+                    self.skey = pname               # (its key goes out with its value - or not at all)
+                    if self.sdeclared.get(pname) == "string":
+                        self.ss, self.sval_started = "str", True
+                    else:
+                        self.ss = "raw"
                     continue
                 args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                 self.sfirst = False
@@ -1936,6 +1972,14 @@ class OutputParser:
                     value = rest[:end]
                     if value.endswith("\n") and not self.glm:
                         value = value[:-1]
+                    if self.skey is not None:
+                        key, self.skey = self.skey, None
+                        if value == "":              # (empty_args: the parameter left out)
+                            self.sp += end + len(self.vend)
+                            self.ss = "between"
+                            continue
+                        args(("" if self.sfirst else ",") + json.dumps(key) + ':"')
+                        self.sfirst = False
                     args(json.dumps(value)[1:-1] + '"')
                     self.sp += end + len(self.vend)
                     self.ss = "between"
@@ -1944,6 +1988,9 @@ class OutputParser:
                 if safe > 0 and rest[safe - 1] == "\n" and not self.glm:   # may be the newline before </parameter>
                     safe -= 1
                 if safe > 0:
+                    if self.skey is not None:        # (empty_args: not empty - its key and quote go out first)
+                        args(("" if self.sfirst else ",") + json.dumps(self.skey) + ':"')
+                        self.sfirst, self.skey = False, None
                     args(json.dumps(rest[:safe])[1:-1])
                     self.sp += safe
                 return out
@@ -1984,8 +2031,8 @@ class OutputParser:
                 self.ss = "between"
                 if self.skey is not None:
                     key, self.skey = self.skey, None
-                    if value == "":
-                        continue                     # (drop_empty: the parameter left out)
+                    if empty_absent(value, self.sprops.get(key), self.empty_args):
+                        continue                     # (empty_args: the parameter left out)
                     args(("" if self.sfirst else ",") + json.dumps(key) + ":")
                     self.sfirst = False
                 args(json.dumps(v, ensure_ascii=False))
@@ -1998,10 +2045,15 @@ class OutputParser:
         if self.scall is None or self.ss == "done":
             return out
         tail = ""
-        if self.ss == "str" or (self.ss == "jstr" and self.sval_started):
+        if self.ss == "str" and self.skey is not None:   # (empty_args: a held string value, its key still to go)
+            held = self.buf[self.sp:].strip("\n")
+            if held:
+                tail += ("" if self.sfirst else ",") + json.dumps(self.skey) + ":" + json.dumps(held)
+            self.skey = None
+        elif self.ss == "str" or (self.ss == "jstr" and self.sval_started):
             tail += '"'
         elif self.ss in ("raw", "jstr"):
-            if self.ss == "raw" and self.skey is not None:   # (drop_empty: its key still to go)
+            if self.ss == "raw" and self.skey is not None:   # (empty_args: its key still to go)
                 tail += ("" if self.sfirst else ",") + json.dumps(self.skey) + ":"
                 self.skey = None
             tail += json.dumps(self.buf[self.sp:].strip("\n"))
@@ -2138,7 +2190,7 @@ class OutputParser:
                 body = self.buf[:i]
                 self.buf = self.buf[i + len(CALL_END):]
                 try:
-                    call = parse_tool_call(body, self.schemas.get(call_name(body)), self.unions, self.drop_empty)
+                    call = parse_tool_call(body, self.schemas.get(call_name(body)), self.unions, self.empty_args)
                 except MalformedToolCall as e:
                     # a call that does not parse never fails the whole answer (#613: 24K tokens lost to one): one
                     # already announced goes out as written so far, marked incomplete (as one the output ended

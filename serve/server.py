@@ -3007,10 +3007,26 @@ class Detokenizer:
         return delta
 
 
-def ling_drop_empty() -> bool:
-    """MAYA_LING_EMPTY_ARGS=drop (Ling-3.2-air only, default off): an empty value of a tool parameter whose schema
-    admits no string is left out of the call (frontend.empty_absent) instead of going out as "" - its type's error."""
-    return os.environ.get("MAYA_LING_EMPTY_ARGS", "") == "drop"
+def ling_empty_args() -> str:
+    """MAYA_LING_EMPTY_ARGS (Ling-3.2-air only): how an empty value of an optional tool parameter is read
+    (frontend.empty_absent) - "typed" (default: "" of a parameter whose schema admits no string and has no default
+    value is left out), "all" (also "", {} and [] of one with `default: null`), "keep" (off: every value as written).
+    "drop" (the earlier opt-in) is "typed"; "off", "0", "no" are "keep"; any other value: "typed", said in the log."""
+    v = os.environ.get("MAYA_LING_EMPTY_ARGS", "").strip().lower()
+    if v in ("", "typed", "drop", "on", "1"):
+        return "typed"
+    if v in ("keep", "off", "0", "no", "false"):
+        return "keep"
+    if v == "all":
+        return "all"
+    global _EMPTY_ARGS_SAID
+    if not _EMPTY_ARGS_SAID:
+        _EMPTY_ARGS_SAID = True
+        print(f"[maya] MAYA_LING_EMPTY_ARGS={v!r} is none of typed/all/keep: typed", flush=True)
+    return "typed"
+
+
+_EMPTY_ARGS_SAID = False
 
 
 def ling_as_written() -> str:
@@ -5305,7 +5321,7 @@ class Service:
                                 inkling=getattr(self.template, "inkling", False),
                                 strict_tools=responses, single_tool=single_tool,
                                 unions=getattr(self.template, "glm_dsa", False),
-                                drop_empty=getattr(self.template, "ling", False) and ling_drop_empty())
+                                empty_args=ling_empty_args() if getattr(self.template, "ling", False) else "keep")
         parser = new_parser()
         # calls the loop guard blocks in this answer (prepare, _block_suffixes): {(name, args): (ToolRepeat, ids)}.
         # While there are any, the answer's calls are held back (`pending`) until it ends; one that ends it alone

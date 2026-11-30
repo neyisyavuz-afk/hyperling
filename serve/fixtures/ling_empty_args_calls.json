@@ -1,0 +1,1041 @@
+{
+ "source": "synthetic demo data, 30.11.2026: every tool call with an empty top-level value (E01, P01, P05, P09, E02); schemas as the harness sends them (MCP -> OpenAI conversion), descriptions and titles removed, texts replaced by placeholders",
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "mcp__employee_job__vorgang_lesen",
+    "parameters": {
+     "properties": {
+      "partner": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        }
+       ]
+      },
+      "zeitraum": {
+       "default": "",
+       "type": "string"
+      },
+      "iban": {
+       "default": "",
+       "type": "string"
+      },
+      "seite": {
+       "default": 1,
+       "type": "integer"
+      }
+     },
+     "required": [
+      "partner"
+     ],
+     "type": "object"
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "mcp__employee_job__calculator_calculate",
+    "parameters": {
+     "properties": {
+      "expression": {
+       "type": "string",
+       "nullable": true,
+       "default": null
+      },
+      "inputs": {
+       "additionalProperties": {
+        "type": "string"
+       },
+       "type": "object",
+       "nullable": true,
+       "default": null,
+       "properties": {},
+       "required": []
+      },
+      "rechnungen": {
+       "additionalProperties": {
+        "type": "string"
+       },
+       "type": "object",
+       "nullable": true,
+       "default": null,
+       "properties": {},
+       "required": []
+      },
+      "kalender": {
+       "additionalProperties": true,
+       "type": "object",
+       "nullable": true,
+       "default": null,
+       "properties": {},
+       "required": []
+      }
+     },
+     "type": "object",
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "mcp__employee_job__template_fill",
+    "parameters": {
+     "properties": {
+      "template": {
+       "type": "string"
+      },
+      "fields": {
+       "additionalProperties": {
+        "additionalProperties": false,
+        "anyOf": [
+         {
+          "required": [
+           "value"
+          ]
+         },
+         {
+          "required": [
+           "calculation_id"
+          ]
+         },
+         {
+          "required": [
+           "absender"
+          ]
+         },
+         {
+          "required": [
+           "belegnummer"
+          ]
+         }
+        ],
+        "properties": {
+         "value": {
+          "anyOf": [
+           {
+            "type": "string"
+           },
+           {
+            "type": "number"
+           },
+           {
+            "type": "boolean"
+           }
+          ]
+         },
+         "calculation_id": {
+          "minLength": 1,
+          "type": "string"
+         },
+         "unit": {
+          "type": "string"
+         },
+         "ref": {
+          "minLength": 1,
+          "type": "string"
+         },
+         "absender": {
+          "enum": [
+           "name",
+           "funktion",
+           "durchwahl",
+           "email",
+           "firma",
+           "anschrift",
+           "telefon",
+           "firmen_email",
+           "internet",
+           "ust_idnr",
+           "steuernummer",
+           "finanzamt",
+           "bundesland",
+           "handelsregister",
+           "geschaeftsfuehrung",
+           "bank",
+           "iban",
+           "bic"
+          ],
+          "type": "string"
+         },
+         "belegnummer": {
+          "additionalProperties": false,
+          "properties": {
+           "belegart": {
+            "minLength": 1,
+            "type": "string"
+           },
+           "register": {
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "belegart"
+          ],
+          "type": "object"
+         }
+        },
+        "type": "object",
+        "required": []
+       },
+       "type": "object",
+       "properties": {},
+       "required": []
+      },
+      "output": {
+       "type": "string",
+       "nullable": true,
+       "default": null
+      },
+      "positions": {
+       "items": {
+        "additionalProperties": {
+         "additionalProperties": false,
+         "anyOf": [
+          {
+           "required": [
+            "value"
+           ]
+          },
+          {
+           "required": [
+            "calculation_id"
+           ]
+          },
+          {
+           "required": [
+            "absender"
+           ]
+          },
+          {
+           "required": [
+            "belegnummer"
+           ]
+          }
+         ],
+         "properties": {
+          "value": {
+           "anyOf": [
+            {
+             "type": "string"
+            },
+            {
+             "type": "number"
+            },
+            {
+             "type": "boolean"
+            }
+           ]
+          },
+          "calculation_id": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "unit": {
+           "type": "string"
+          },
+          "ref": {
+           "minLength": 1,
+           "type": "string"
+          },
+          "absender": {
+           "enum": [
+            "name",
+            "funktion",
+            "durchwahl",
+            "email",
+            "firma",
+            "anschrift",
+            "telefon",
+            "firmen_email",
+            "internet",
+            "ust_idnr",
+            "steuernummer",
+            "finanzamt",
+            "bundesland",
+            "handelsregister",
+            "geschaeftsfuehrung",
+            "bank",
+            "iban",
+            "bic"
+           ],
+           "type": "string"
+          },
+          "belegnummer": {
+           "additionalProperties": false,
+           "properties": {
+            "belegart": {
+             "minLength": 1,
+             "type": "string"
+            },
+            "register": {
+             "minLength": 1,
+             "type": "string"
+            }
+           },
+           "required": [
+            "belegart"
+           ],
+           "type": "object"
+          }
+         },
+         "type": "object",
+         "required": []
+        },
+        "type": "object",
+        "properties": {},
+        "required": []
+       },
+       "type": "array",
+       "nullable": true,
+       "default": null
+      },
+      "paragraphs": {
+       "items": {
+        "additionalProperties": false,
+        "properties": {
+         "anchor": {
+          "minLength": 1,
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         },
+         "action": {
+          "default": "after",
+          "enum": [
+           "replace",
+           "before",
+           "after",
+           "remove",
+           "move_before",
+           "move_after"
+          ],
+          "type": "string"
+         },
+         "to": {
+          "minLength": 1,
+          "type": "string"
+         }
+        },
+        "required": [
+         "anchor"
+        ],
+        "type": "object"
+       },
+       "type": "array",
+       "nullable": true,
+       "default": null
+      },
+      "rows": {
+       "items": {
+        "additionalProperties": false,
+        "properties": {
+         "anchor": {
+          "minLength": 1,
+          "type": "string"
+         },
+         "cells": {
+          "items": {
+           "anyOf": [
+            {
+             "type": "string"
+            },
+            {
+             "type": "number"
+            }
+           ]
+          },
+          "type": "array"
+         }
+        },
+        "required": [
+         "anchor",
+         "cells"
+        ],
+        "type": "object"
+       },
+       "type": "array",
+       "nullable": true,
+       "default": null
+      },
+      "replaces": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array",
+       "nullable": true,
+       "default": null
+      },
+      "erechnung": {
+       "additionalProperties": false,
+       "properties": {
+        "format": {
+         "enum": [
+          "zugferd",
+          "xrechnung"
+         ],
+         "type": "string"
+        },
+        "empfaenger_email": {
+         "type": "string"
+        },
+        "steuerkategorie": {
+         "enum": [
+          "AE",
+          "E",
+          "K",
+          "G",
+          "O",
+          "Z"
+         ],
+         "type": "string"
+        },
+        "befreiungsgrund": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "format"
+       ],
+       "type": "object",
+       "nullable": true,
+       "default": null
+      },
+      "dry_run": {
+       "default": false,
+       "type": "boolean"
+      },
+      "fassung": {
+       "enum": [
+        "dienstleistung",
+        "waren",
+        "waren_getrennt",
+        "waren_teilsendungen",
+        "waren_regelmaessig",
+        "gemischt"
+       ],
+       "type": "string",
+       "nullable": true,
+       "default": null
+      }
+     },
+     "required": [
+      "template",
+      "fields"
+     ],
+     "type": "object"
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "mcp__employee_job__buchhaltung",
+    "parameters": {
+     "properties": {
+      "aktion": {
+       "default": "",
+       "type": "string"
+      },
+      "argumente": {
+       "additionalProperties": true,
+       "type": "object",
+       "nullable": true,
+       "default": null,
+       "properties": {},
+       "required": []
+      }
+     },
+     "type": "object",
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "mcp__employee_job__accounting_documents_list",
+    "parameters": {
+     "properties": {
+      "after_record_id": {
+       "default": "",
+       "type": "string"
+      },
+      "profile_id": {
+       "default": "",
+       "type": "string"
+      },
+      "profile_offset": {
+       "minimum": 0,
+       "type": "integer",
+       "nullable": true,
+       "default": null
+      },
+      "input_offset": {
+       "minimum": 0,
+       "type": "integer",
+       "nullable": true,
+       "default": null
+      },
+      "input_limit": {
+       "minimum": 1,
+       "type": "integer",
+       "nullable": true,
+       "default": null
+      }
+     },
+     "type": "object",
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "mcp__employee_job__bereich_oeffnen",
+    "parameters": {
+     "properties": {
+      "name": {
+       "default": "",
+       "type": "string"
+      },
+      "branch": {
+       "default": "",
+       "type": "string"
+      }
+     },
+     "type": "object",
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "notes_write",
+    "parameters": {
+     "type": "object",
+     "additionalProperties": true,
+     "properties": {
+      "entries": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+         "notiz": {
+          "type": "string"
+         },
+         "bezeichnung": {
+          "type": "string"
+         },
+         "id": {
+          "type": "string"
+         },
+         "seite": {
+          "type": "string"
+         },
+         "zeile": {
+          "type": "string"
+         },
+         "rueckfrage": {
+          "type": "string"
+         },
+         "annahme": {
+          "type": "string"
+         },
+         "pruefhinweis": {
+          "type": "string"
+         },
+         "pruefen": {
+          "type": "string",
+          "enum": [
+           "hoch",
+           "normal"
+          ]
+         },
+         "beteiligte": {
+          "type": "string"
+         },
+         "wertreferenz": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "arbeitsstand": {
+       "type": "string"
+      },
+      "ersetzen": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "schluessel": {
+       "type": "string"
+      }
+     }
+    }
+   }
+  }
+ ],
+ "calls": [
+  {
+   "job": "E01",
+   "msg": 2,
+   "name": "mcp__employee_job__vorgang_lesen",
+   "arguments": {
+    "partner": "Text 1",
+    "seite": 1,
+    "zeitraum": ""
+   },
+   "recorded_rejected": false,
+   "f274_left_out": []
+  },
+  {
+   "job": "E01",
+   "msg": 35,
+   "name": "mcp__employee_job__calculator_calculate",
+   "arguments": {
+    "expression": "",
+    "kalender": {
+     "operation": "wochentag",
+     "datum": "03.12.2026"
+    },
+    "rechnungen": "",
+    "inputs": {}
+   },
+   "recorded_rejected": true,
+   "f274_left_out": [
+    "expression",
+    "inputs",
+    "rechnungen"
+   ]
+  },
+  {
+   "job": "E01",
+   "msg": 38,
+   "name": "mcp__employee_job__calculator_calculate",
+   "arguments": {
+    "expression": "",
+    "inputs": {},
+    "kalender": {
+     "datum": "03.12.2026",
+     "operation": "wochentag"
+    },
+    "rechnungen": null
+   },
+   "recorded_rejected": true,
+   "f274_left_out": [
+    "expression",
+    "inputs"
+   ]
+  },
+  {
+   "job": "P05",
+   "msg": 78,
+   "name": "mcp__employee_job__template_fill",
+   "arguments": {
+    "template": "vorlagen/Vorlage_Angebot.docx",
+    "fields": {},
+    "dry_run": true
+   },
+   "recorded_rejected": false,
+   "f274_left_out": []
+  },
+  {
+   "job": "P05",
+   "msg": 95,
+   "name": "mcp__employee_job__template_fill",
+   "arguments": {
+    "dry_run": true,
+    "fields": {},
+    "positions": [
+     {
+      "belegnummer": "Text 2",
+      "unit": "Text 3",
+      "value": "Text 4"
+     }
+    ],
+    "template": "vorlagen/Vorlage_Angebot.docx"
+   },
+   "recorded_rejected": false,
+   "f274_left_out": []
+  },
+  {
+   "job": "P05",
+   "msg": 203,
+   "name": "mcp__employee_job__template_fill",
+   "arguments": {
+    "dry_run": false,
+    "fields": {
+     "nr": {
+      "belegnummer": {
+       "belegart": "Text 5"
+      }
+     }
+    },
+    "output": "Text 6",
+    "paragraphs": [
+     {
+      "anchor": "Text 7",
+      "text": "Text 8"
+     },
+     {
+      "anchor": "Text 9",
+      "text": "Text 10"
+     },
+     {
+      "anchor": "Text 11",
+      "text": "Text 12"
+     },
+     {
+      "action": "Text 13",
+      "anchor": "Text 14",
+      "text": "Text 15"
+     },
+     {
+      "action": "Text 16",
+      "anchor": "Text 17",
+      "text": "Text 18"
+     },
+     {
+      "action": "Text 19",
+      "anchor": "Text 20",
+      "text": "Text 21"
+     },
+     {
+      "anchor": "Text 22",
+      "text": "Text 23"
+     },
+     {
+      "action": "Text 24",
+      "anchor": "Text 25",
+      "text": "Text 26"
+     }
+    ],
+    "replaces": [],
+    "rows": [
+     {
+      "anchor": "Text 27",
+      "cells": [
+       "Text 28",
+       "Text 29",
+       "Text 30",
+       "Text 31",
+       "Text 32",
+       "Text 33"
+      ]
+     },
+     {
+      "anchor": "Text 34",
+      "cells": [
+       "Text 35",
+       "Text 36",
+       "Text 37",
+       "Text 38",
+       "Text 39",
+       "Text 40"
+      ]
+     },
+     {
+      "anchor": "Text 41",
+      "cells": [
+       "Text 42",
+       "Text 43",
+       "Text 44",
+       "Text 45",
+       "Text 46",
+       "Text 47"
+      ]
+     },
+     {
+      "anchor": "Text 48",
+      "cells": [
+       "Text 49",
+       "Text 50",
+       "Text 51",
+       "Text 52",
+       "Text 53",
+       "Text 54"
+      ]
+     },
+     {
+      "anchor": "Text 55",
+      "cells": [
+       "",
+       "Text 56",
+       "Text 57"
+      ]
+     },
+     {
+      "anchor": "Text 58",
+      "cells": [
+       "",
+       "Text 59",
+       "Text 60"
+      ]
+     },
+     {
+      "anchor": "Text 61",
+      "cells": [
+       "",
+       "Text 62",
+       "Text 63"
+      ]
+     }
+    ],
+    "template": "vorlagen/Vorlage_Angebot.docx"
+   },
+   "recorded_rejected": false,
+   "f274_left_out": [
+    "replaces"
+   ]
+  },
+  {
+   "job": "P09",
+   "msg": 2,
+   "name": "mcp__employee_job__vorgang_lesen",
+   "arguments": {
+    "partner": "Text 64",
+    "seite": 1,
+    "zeitraum": ""
+   },
+   "recorded_rejected": false,
+   "f274_left_out": []
+  },
+  {
+   "job": "P09",
+   "msg": 6,
+   "name": "mcp__employee_job__vorgang_lesen",
+   "arguments": {
+    "partner": "Text 65",
+    "seite": 2,
+    "zeitraum": ""
+   },
+   "recorded_rejected": false,
+   "f274_left_out": []
+  },
+  {
+   "job": "P09",
+   "msg": 6,
+   "name": "mcp__employee_job__vorgang_lesen",
+   "arguments": {
+    "partner": "Text 66",
+    "seite": 3,
+    "zeitraum": ""
+   },
+   "recorded_rejected": false,
+   "f274_left_out": []
+  },
+  {
+   "job": "P09",
+   "msg": 15,
+   "name": "mcp__employee_job__buchhaltung",
+   "arguments": {
+    "aktion": "",
+    "argumente": null
+   },
+   "recorded_rejected": false,
+   "f274_left_out": []
+  },
+  {
+   "job": "P09",
+   "msg": 20,
+   "name": "mcp__employee_job__accounting_documents_list",
+   "arguments": {
+    "after_record_id": "",
+    "input_limit": 50,
+    "input_offset": 0,
+    "profile_id": "",
+    "profile_offset": ""
+   },
+   "recorded_rejected": true,
+   "f274_left_out": [
+    "profile_offset"
+   ]
+  },
+  {
+   "job": "P09",
+   "msg": 20,
+   "name": "mcp__employee_job__calculator_calculate",
+   "arguments": {
+    "expression": "",
+    "inputs": null,
+    "kalender": {
+     "datum": "29.09.2026",
+     "operation": "datum_plus",
+     "tage": 30
+    },
+    "rechnungen": null
+   },
+   "recorded_rejected": true,
+   "f274_left_out": [
+    "expression"
+   ]
+  },
+  {
+   "job": "P09",
+   "msg": 24,
+   "name": "mcp__employee_job__accounting_documents_list",
+   "arguments": {
+    "after_record_id": "",
+    "input_limit": 50,
+    "input_offset": 0,
+    "profile_id": "",
+    "profile_offset": 0
+   },
+   "recorded_rejected": true,
+   "f274_left_out": []
+  },
+  {
+   "job": "P09",
+   "msg": 27,
+   "name": "mcp__employee_job__bereich_oeffnen",
+   "arguments": {
+    "branch": "",
+    "name": "Text 67"
+   },
+   "recorded_rejected": false,
+   "f274_left_out": []
+  },
+  {
+   "job": "P09",
+   "msg": 27,
+   "name": "mcp__employee_job__accounting_documents_list",
+   "arguments": {
+    "after_record_id": "",
+    "input_limit": 50,
+    "input_offset": 0,
+    "profile_id": "",
+    "profile_offset": ""
+   },
+   "recorded_rejected": true,
+   "f274_left_out": [
+    "profile_offset"
+   ]
+  },
+  {
+   "job": "P09",
+   "msg": 30,
+   "name": "mcp__employee_job__accounting_documents_list",
+   "arguments": {
+    "after_record_id": "",
+    "input_limit": 50,
+    "input_offset": 0,
+    "profile_id": ""
+   },
+   "recorded_rejected": false,
+   "f274_left_out": []
+  },
+  {
+   "job": "P09",
+   "msg": 48,
+   "name": "mcp__employee_job__calculator_calculate",
+   "arguments": {
+    "rechnungen": {
+     "gutschrift_netto": "4120+820+236",
+     "gutschrift_ust": "round(gutschrift_netto*0.19,2)",
+     "gutschrift_brutto": "gutschrift_netto+gutschrift_ust",
+     "rechnung_netto": "4120+820+236+572.15",
+     "rechnung_ust": "round(rechnung_netto*0.19,2)",
+     "rechnung_brutto": "rechnung_netto+rechnung_ust",
+     "saldorest": "rechnung_brutto-gutschrift_brutto",
+     "saldorest_pruef": "round(572.15*1.19,2)"
+    },
+    "inputs": {},
+    "kalender": null
+   },
+   "recorded_rejected": false,
+   "f274_left_out": [
+    "inputs"
+   ]
+  },
+  {
+   "job": "P09",
+   "msg": 105,
+   "name": "mcp__employee_job__buchhaltung",
+   "arguments": {
+    "argumente": null,
+    "aktion": ""
+   },
+   "recorded_rejected": false,
+   "f274_left_out": []
+  },
+  {
+   "job": "E02",
+   "msg": 33,
+   "name": "mcp__employee_job__template_fill",
+   "arguments": {
+    "template": "standard:mahnung",
+    "fields": {},
+    "dry_run": true
+   },
+   "recorded_rejected": false,
+   "f274_left_out": []
+  },
+  {
+   "job": "E02",
+   "msg": 259,
+   "name": "notes_write",
+   "arguments": {
+    "eintrag": [],
+    "entries": [
+     {
+      "id": "Text 68",
+      "notiz": "Text 69",
+      "pruefhinweis": "Text 70",
+      "seite": "Text 71"
+     },
+     {
+      "pruefhinweis": "Text 72",
+      "seite": "Text 73"
+     },
+     {
+      "id": "Text 74",
+      "pruefhinweis": "Text 75",
+      "seite": "Text 76"
+     },
+     {
+      "pruefhinweis": "Text 77",
+      "seite": "Text 78"
+     },
+     {
+      "id": "Text 79",
+      "notiz": "Text 80",
+      "seite": "Text 81"
+     },
+     {
+      "id": "Text 82",
+      "rueckfrage": "Text 83",
+      "annahme": "Text 84"
+     },
+     {
+      "id": "Text 85",
+      "rueckfrage": "Text 86",
+      "annahme": "Text 87"
+     }
+    ],
+    "schluessel": "Text 88",
+    "arbeitsstand": "Text 89"
+   },
+   "recorded_rejected": false,
+   "f274_left_out": []
+  }
+ ]
+}
