@@ -62,6 +62,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
+from serve import req_dump  # noqa: E402  (MAYA_REQ_DUMP: a request recorder, off unless set - part Z)
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 #                                                          (hy4_vision.Vision is an mm3_vision.Vision)
@@ -7473,7 +7474,7 @@ def make_handler(svc: Service):
                         text_limit=text_file_limit(svc.engine.max_context),
                         **({"text_only": svc.text_only()} if svc.text_only() else {}))   # (GLM-5.3's words)
                 if path == "/v1/chat/completions":
-                    self._openai(req)
+                    self._openai(req, raw_)
                 elif path == "/v1/responses":
                     self._responses(req)
                 elif path == "/v1/messages":
@@ -7781,7 +7782,8 @@ def make_handler(svc: Service):
                 if emb:
                     Path(emb).unlink(missing_ok=True)
 
-        def _openai(self, req):
+        def _openai(self, req, raw=None):
+            rec = req_dump.begin(raw)                          # (None: MAYA_REQ_DUMP unset - the default)
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
@@ -7812,6 +7814,8 @@ def make_handler(svc: Service):
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
+            if rec is not None:
+                chunks = rec.chunks(chunks)                    # (records usage and finish; passes every chunk on)
             if not req.get("stream"):
                 return self._json(200, openai_collect(with_partial(chunks, openai_texts),
                                                       logprobs=logprobs_asked(req) is not None))
