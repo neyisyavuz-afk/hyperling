@@ -14,7 +14,9 @@ class EngineProfile(unittest.TestCase):
         p, args, env = maya.engine_profile("configs/ling-3.2-air-24gb-64gb.json")
         self.assertTrue(p.is_file())
         self.assertIn("--host-sparse", args)
-        self.assertEqual(env, {"LING_MLA_DEC": "2", "LING_MLA_PF": "2"})
+        self.assertEqual(env, {"LING_MLA_DEC": "2", "LING_MLA_PF": "3", "LING_MLA_COMBINE": "2",
+                               "LING_MLA_DEC_UNPACK": "2", "LING_MLA_DEC_SPLITS": "full",
+                               "MAYA_LING_AS_WRITTEN": "1"})
         self.assertFalse([a for a in args if "/" in a or "\\" in a])
         self.assertEqual(json.loads(p.read_text())["model"], "ling-3.2-air-maya-l")
 

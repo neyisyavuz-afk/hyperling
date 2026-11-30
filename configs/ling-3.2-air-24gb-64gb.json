@@ -1,14 +1,15 @@
 {
- "_": "HyperLing's recommended engine profile for Ling-3.2-air Maya-L (IQ3_S) on one 24 GB NVIDIA card and a 64 GB RAM budget (measured: RTX 3090 Ti, Ryzen 9 5900X, dual-channel DDR4-3200, 54 GiB memory limit; README.md). ./hyperling.sh lays it over the config Maya's setup writes (maya.py --engine-profile); a setup again keeps it. Flags set by hand in the config (--ram-cap-gib, --pin-ram-gib, --restore-ram-mib, ...) keep their own values. The CPU lane's threads are the engine's default (physical cores minus two: 10 on the measured PC). No paths: the setup adds the model's files and the learnt routing profile.",
+ "_": "HyperLing's recommended engine profile for Ling-3.2-air Maya-L (IQ3_S) on one 24 GB NVIDIA card and a 64 GB RAM budget (measured: RTX 3090 Ti at 350 W with the gpu-unlock kernel module loaded, Ryzen 9 5900X, 128 GB DDR4-3200, 54 GiB memory limit; README.md). ./hyperling.sh lays it over the config Maya's setup writes (maya.py --engine-profile); a setup again keeps it. Flags set by hand in the config (--ram-cap-gib, --pin-ram-gib, --restore-ram-mib, ...) keep their own values. The CPU lane uses the measured 10 threads. No paths: the setup adds the model's files and the learnt routing profile.",
  "model": "ling-3.2-air-maya-l",
  "args": [
   "--max-context", "262144",
   "--kv", "q8",
   "--drafting", "on",
-  "--spec-k", "2",
+  "--cpu-threads", "10",
   "--ram-cap-gib", "40",
   "--pin-ram-gib", "40",
   "--host-sparse",
+  "--spec-k", "2",
   "--mtp-catchup", "kv",
   "--onepass-cuts",
   "--sampling", "gpu",
@@ -17,10 +18,17 @@
   "--lane-mixed",
   "--promo-margin", "2",
   "--promo-decay", "0.995",
-  "--warm-blend", "0.5"
+  "--warm-blend", "0.5",
+  "--lookup-min-gram", "10",
+  "--restore-dedup",
+  "--profile-accumulate", "1000000"
  ],
  "env": {
   "LING_MLA_DEC": "2",
-  "LING_MLA_PF": "2"
+  "LING_MLA_PF": "3",
+  "LING_MLA_COMBINE": "2",
+  "LING_MLA_DEC_UNPACK": "2",
+  "LING_MLA_DEC_SPLITS": "full",
+  "MAYA_LING_AS_WRITTEN": "1"
  }
 }
