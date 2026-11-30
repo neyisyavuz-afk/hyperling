@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -790,35 +791,57 @@ struct ExpertProfile {
         return true;
     }
 
+    // Written to a temporary file of its own (path.tmp.<pid>), flushed to the disk, then renamed over path: a crash
+    // or a second engine writing the same path at the same time leaves either the old file or the new one, never a
+    // torn one.  The bytes are the same as before (LNGP v1 header + counts).
     bool save(const std::string& path, std::string& err) const {
         if (n_moe_layers == 0 || n_expert == 0 || counts.size() != (size_t) n_moe_layers * n_expert) {
             err = "empty profile";
             return false;
         }
-        const std::string tmp = path + ".tmp";
-        std::ofstream f(tmp, std::ios::binary);
-        if (!f) {
+#if defined(_WIN32)
+        const std::string tmp = path + ".tmp." + std::to_string((unsigned long) GetCurrentProcessId());
+#else
+        const std::string tmp = path + ".tmp." + std::to_string((long) getpid());
+#endif
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (f == nullptr) {
             err = "cannot write profile: " + tmp;
             return false;
         }
         const char magic[4] = {'L', 'N', 'G', 'P'};
         const uint32_t ver = 1;
-        f.write(magic, 4);
-        f.write((const char*) &ver, 4);
-        f.write((const char*) &n_moe_layers, 4);
-        f.write((const char*) &n_expert, 4);
-        f.write((const char*) counts.data(), (std::streamsize) (counts.size() * sizeof(uint32_t)));
-        f.close();
-        if (!f) {
+        bool ok = std::fwrite(magic, 1, 4, f) == 4 && std::fwrite(&ver, 4, 1, f) == 1 &&
+                  std::fwrite(&n_moe_layers, 4, 1, f) == 1 && std::fwrite(&n_expert, 4, 1, f) == 1 &&
+                  std::fwrite(counts.data(), sizeof(uint32_t), counts.size(), f) == counts.size();
+        ok = ok && std::fflush(f) == 0;
+#if !defined(_WIN32)
+        ok = ok && ::fsync(fileno(f)) == 0;
+#endif
+        ok = (std::fclose(f) == 0) && ok;
+        std::error_code ec;
+        if (!ok) {
             err = "write failed: " + tmp;
+            std::filesystem::remove(tmp, ec);
             return false;
         }
-        std::error_code ec;
         std::filesystem::rename(tmp, path, ec);
         if (ec) {
             err = "rename failed: " + ec.message();
+            std::filesystem::remove(tmp, ec);
             return false;
         }
+#if !defined(_WIN32)
+        {   // (the rename itself on the disk; a failure here costs durability only, the file is in place)
+            std::string dir = std::filesystem::path(path).parent_path().string();
+            if (dir.empty()) dir = ".";
+            const int dfd = ::open(dir.c_str(), O_RDONLY);
+            if (dfd >= 0) {
+                (void) ::fsync(dfd);
+                ::close(dfd);
+            }
+        }
+#endif
         return true;
     }
 
@@ -829,6 +852,64 @@ struct ExpertProfile {
 };
 
 // ---- Expert VRAM slot placement planner (shared with model-free regression tests) ----
+// ---- --profile-accumulate: the profile on disk learns across engine runs instead of being replaced by the last one ----
+// A run's routing counts (run, rows = MoE layers [+ MTP]) are added to the profile the run started from (base), whose
+// weight decays with the evidence the run brings: w = 0.5^(run_tokens / half_life), run_tokens = the mean over the
+// main MoE rows of (sum of the row's counts / n_used), i.e. the tokens routed through a layer.  So a short run (a
+// restart, a probe) leaves the profile as it was - only scaled, and plan_expert_slots ranks and scores each layer
+// relative to its own maximum, so a scale changes nothing - and a long run moves it by its share of the evidence.
+// Rows only one side has are kept (a base MTP row with an engine run without MTP, or the reverse).  The result is
+// rounded to u32; if a count would pass 2^31 the whole profile is scaled down (ranks kept up to rounding).
+struct ProfileMerge {
+    double run_tokens = 0.0;   // tokens routed per main MoE layer in the run
+    double base_weight = 1.0;  // w applied to base
+    double scaled = 1.0;       // overflow scale (1 = none)
+};
+
+inline double profile_run_tokens(const ExpertProfile& run, int n_main_rows, int n_used) {
+    if (run.n_expert == 0 || n_main_rows <= 0 || n_used <= 0) return 0.0;
+    const int rows = std::min(n_main_rows, (int) run.n_moe_layers);
+    if (rows <= 0) return 0.0;
+    double tot = 0.0;
+    for (int r = 0; r < rows; ++r)
+        for (uint32_t e = 0; e < run.n_expert; ++e) tot += (double) run.counts[(size_t) r * run.n_expert + e];
+    return tot / (double) rows / (double) n_used;
+}
+
+// base may be empty (n_moe_layers == 0: no earlier profile).  false + err on an expert count mismatch.
+inline bool merge_profile(const ExpertProfile& base, const ExpertProfile& run, double half_life_tokens,
+                          int n_main_rows, int n_used, ExpertProfile& out, ProfileMerge& info, std::string& err) {
+    info = ProfileMerge{};
+    const bool has_base = base.n_moe_layers > 0 && base.n_expert > 0;
+    if (has_base && base.n_expert != run.n_expert) {
+        err = "profile expert count mismatch (" + std::to_string(base.n_expert) + " vs " + std::to_string(run.n_expert) + ")";
+        return false;
+    }
+    info.run_tokens = profile_run_tokens(run, n_main_rows, n_used);
+    info.base_weight = (has_base && half_life_tokens > 0.0) ? std::pow(0.5, info.run_tokens / half_life_tokens)
+                                                            : (has_base ? 1.0 : 0.0);
+    const uint32_t ne = run.n_expert;
+    const uint32_t rows = std::max(run.n_moe_layers, has_base ? base.n_moe_layers : 0u);
+    std::vector<double> acc((size_t) rows * ne, 0.0);
+    double mx = 0.0;
+    for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t e = 0; e < ne; ++e) {
+            const size_t i = (size_t) r * ne + e;
+            double v = 0.0;
+            if (has_base && r < base.n_moe_layers) v += info.base_weight * (double) base.counts[i];
+            if (r < run.n_moe_layers) v += (double) run.counts[i];
+            acc[i] = v;
+            mx = std::max(mx, v);
+        }
+    const double lim = 2147483648.0;   // 2^31: headroom for the next run's u32 counts
+    if (mx > lim) info.scaled = lim / mx;
+    out.n_moe_layers = rows;
+    out.n_expert = ne;
+    out.counts.assign(acc.size(), 0);
+    for (size_t i = 0; i < acc.size(); ++i) out.counts[i] = (uint32_t) std::llround(acc[i] * info.scaled);
+    return true;
+}
+
 inline void plan_expert_slots(int n_expert, int n_res, const uint32_t* profile_counts,
                               std::vector<int>& h_slot, std::vector<int>& h_owner,
                               std::vector<float>& h_score, std::vector<int>& ranked) {

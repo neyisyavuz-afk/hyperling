@@ -160,6 +160,11 @@ struct Options {
     bool no_profile = false;         // disable default expert placement profile
     std::string profile_path;        // binary LNGP expert profile path
     std::string profile_out;         // optional output path to save accumulated routing profile
+    double profile_accumulate = 0.0; // --profile-accumulate TOKENS: --profile-out keeps what it held (decaying with a
+                                     // half-life of TOKENS routed tokens) and adds this run's counts; 0 = off (the
+                                     // file holds only this run's counts, as before)
+    bool profile_readonly = false;   // --profile-readonly / LING_PROFILE_READONLY=1: --profile-out is ignored (a
+                                     // measurement uses the profile and never writes it)
     std::string cal_file;            // keyed per-PC calibration file (default data/ling-calibration.txt)
     std::string restore_dir;         // opt-in directory for persistent disk restore points (empty = OFF by default)
     size_t restore_dir_max_mb = 2048; // total disk cap for restore_dir in MiB (oldest .lingrp evicted)
@@ -641,6 +646,8 @@ private:
 
     Config c_;
     Options o_;
+    // --profile-accumulate: the profile the run adds to (--profile-out's file at start, else the placement profile)
+    sys::ExpertProfile profile_base_;
     std::string gguf_path_;
     OffloadMode active_offload_ = OffloadMode::kGpu;
     std::string info_;

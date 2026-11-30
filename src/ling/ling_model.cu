@@ -1442,6 +1442,27 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         std::fprintf(stderr, "ling profile: loaded %s (%u moe layers x %u experts)\n",
                      prof_path.c_str(), profile.n_moe_layers, profile.n_expert);
     }
+    if (!o_.profile_out.empty() && o_.profile_accumulate > 0.0) {
+        // (--profile-accumulate: the base is what --profile-out holds now - that is what a save replaces; without a
+        //  usable file there, the profile this run was placed with; else nothing)
+        std::string berr;
+        const int n_main = c.n_layers - c.n_dense_lead;
+        std::error_code bec;
+        if (std::filesystem::exists(o_.profile_out, bec) && profile_base_.load(o_.profile_out, n_main, c.n_expert, berr)) {
+            std::fprintf(stderr, "ling profile: --profile-accumulate base %s (half-life %.0f tokens)\n",
+                         o_.profile_out.c_str(), o_.profile_accumulate);
+        } else {
+            profile_base_ = sys::ExpertProfile{};
+            if (!berr.empty()) std::fprintf(stderr, "ling profile: --profile-accumulate ignores %s\n", berr.c_str());
+            if (has_profile) {
+                profile_base_ = profile;
+                std::fprintf(stderr, "ling profile: --profile-accumulate base %s (the placement profile)\n",
+                             prof_path.c_str());
+            } else {
+                std::fprintf(stderr, "ling profile: --profile-accumulate starts empty\n");
+            }
+        }
+    }
 
     // ---- Plan RAM vs NVMe SSD expert tiers (MADV_NOHUGEPAGE, 8 GiB RAM spare, O_DIRECT fallback) ----
     struct PackTask {
@@ -3198,7 +3219,8 @@ void Model::flush_dev_profile() {
 }
 
 bool Model::save_profile_now(const std::string& path, std::string& err) const {
-    const int n_moe = (c_.n_layers - c_.n_dense_lead) + (mtp_loaded_ ? 1 : 0);
+    const int n_main = c_.n_layers - c_.n_dense_lead;
+    const int n_moe = n_main + (mtp_loaded_ ? 1 : 0);
     sys::ExpertProfile pr;
     pr.n_moe_layers = (uint32_t) n_moe;
     pr.n_expert = (uint32_t) c_.n_expert;
@@ -3212,7 +3234,20 @@ bool Model::save_profile_now(const std::string& path, std::string& err) const {
         std::copy(mtp_.layer.profile_counts.begin(), mtp_.layer.profile_counts.end(),
                   pr.counts.begin() + (size_t) (c_.n_layers - c_.n_dense_lead) * c_.n_expert);
     }
-    return pr.save(path, err);
+    // (a run that routed nothing - started and stopped before any decode - would replace the profile with zeros,
+    //  i.e. with no placement at all: the file on disk stays as it is)
+    if (sys::profile_run_tokens(pr, n_main, c_.n_used) <= 0.0) {
+        std::fprintf(stderr, "ling profile: nothing routed in this run, %s kept\n", path.c_str());
+        return true;
+    }
+    if (o_.profile_accumulate <= 0.0) return pr.save(path, err);
+    sys::ExpertProfile out;
+    sys::ProfileMerge info;
+    if (!sys::merge_profile(profile_base_, pr, o_.profile_accumulate, n_main, c_.n_used, out, info, err)) return false;
+    if (!out.save(path, err)) return false;
+    std::fprintf(stderr, "ling profile: saved %s (this run %.0f tokens/layer, earlier profile weight %.3f%s)\n",
+                 path.c_str(), info.run_tokens, info.base_weight, info.scaled < 1.0 ? ", scaled down" : "");
+    return true;
 }
 
 // ------------------------------ seam dumps ------------------------------

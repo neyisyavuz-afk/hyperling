@@ -3388,7 +3388,140 @@ static void test_restore_dedup_blocks_and_eviction() {
     std::printf("PASS test_restore_dedup_blocks_and_eviction (one copy per block, the bytes back, covered marks first)\n");
 }
 
+// --profile-accumulate / the LNGP save (ling_sys.hpp): the bytes on disk as before, no temporary left behind, a short
+// run never changes a layer's ranking, the weight follows the half-life, rows of one side kept, no u32 overflow
+static void test_profile_accumulate() {
+    namespace fs = std::filesystem;
+    using ling::sys::ExpertProfile;
+    const fs::path dir = fs::temp_directory_path() / ("ling_prof_acc_" + std::to_string((long) ::getpid()));
+    fs::create_directories(dir);
+    const int NE = 16, NMAIN = 3, NUSED = 4;
+    auto mk = [&](uint32_t rows, uint32_t seed, uint32_t scale) {
+        ExpertProfile p;
+        p.n_moe_layers = rows;
+        p.n_expert = NE;
+        p.counts.resize((size_t) rows * NE);
+        std::mt19937 rng(seed);
+        for (auto& c : p.counts) c = (uint32_t) (rng() % 1000u) * scale;
+        return p;
+    };
+    // bytes: LNGP, v1, rows, experts, counts - exactly the old std::ofstream writer's layout
+    {
+        const ExpertProfile p = mk(NMAIN + 1, 7, 3);
+        const std::string path = (dir / "p.bin").string();
+        std::string err;
+        EXPECT(p.save(path, err), "save: %s", err.c_str());
+        std::ifstream f(path, std::ios::binary);
+        std::vector<char> got((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        std::vector<char> want;
+        const char magic[4] = {'L', 'N', 'G', 'P'};
+        const uint32_t hdr[3] = {1u, p.n_moe_layers, p.n_expert};
+        want.insert(want.end(), magic, magic + 4);
+        want.insert(want.end(), (const char*) hdr, (const char*) hdr + 12);
+        want.insert(want.end(), (const char*) p.counts.data(), (const char*) p.counts.data() + p.counts.size() * 4);
+        EXPECT(got == want, "LNGP bytes differ from the v1 layout (%zu vs %zu bytes)", got.size(), want.size());
+        int n_files = 0;
+        for (const auto& de : fs::directory_iterator(dir)) { (void) de; ++n_files; }
+        EXPECT(n_files == 1, "a temporary file was left next to the profile (%d files)", n_files);
+        ExpertProfile q;
+        EXPECT(q.load(path, NMAIN, NE, err) && q.counts == p.counts, "load after save: %s", err.c_str());
+        // overwrite keeps it whole
+        const ExpertProfile p2 = mk(NMAIN, 8, 1);
+        EXPECT(p2.save(path, err) && q.load(path, NMAIN, NE, err) && q.counts == p2.counts, "overwrite: %s", err.c_str());
+    }
+    // no base: the merge is the run itself (what a first --profile-accumulate run writes)
+    {
+        const ExpertProfile run = mk(NMAIN + 1, 11, 1);
+        ExpertProfile out;
+        ling::sys::ProfileMerge info;
+        std::string err;
+        EXPECT(ling::sys::merge_profile(ExpertProfile{}, run, 1e6, NMAIN, NUSED, out, info, err), "merge: %s", err.c_str());
+        EXPECT(out.counts == run.counts && out.n_moe_layers == run.n_moe_layers, "no base: out != run");
+    }
+    // run tokens and the half-life: a run of exactly half_life tokens gives the base weight 0.5
+    {
+        ExpertProfile run;
+        run.n_moe_layers = NMAIN;
+        run.n_expert = NE;
+        run.counts.assign((size_t) NMAIN * NE, 0);
+        for (int r = 0; r < NMAIN; ++r) run.counts[(size_t) r * NE + (size_t) r] = 4000;   // 4000 / 4 = 1000 tokens
+        EXPECT(std::fabs(ling::sys::profile_run_tokens(run, NMAIN, NUSED) - 1000.0) < 1e-9, "run tokens");
+        const ExpertProfile base = mk(NMAIN, 12, 2);
+        ExpertProfile out;
+        ling::sys::ProfileMerge info;
+        std::string err;
+        EXPECT(ling::sys::merge_profile(base, run, 1000.0, NMAIN, NUSED, out, info, err), "merge: %s", err.c_str());
+        EXPECT(std::fabs(info.base_weight - 0.5) < 1e-12, "weight %.6f != 0.5", info.base_weight);
+        for (size_t i = 0; i < out.counts.size(); ++i) {
+            const double w = std::llround(0.5 * base.counts[i] + run.counts[i]);
+            EXPECT((double) out.counts[i] == w, "merged count %zu", i);
+        }
+        ExpertProfile zero = run;
+        std::fill(zero.counts.begin(), zero.counts.end(), 0u);
+        EXPECT(ling::sys::profile_run_tokens(zero, NMAIN, NUSED) == 0.0, "zero run has tokens");
+    }
+    // restarts that route little never change any layer's ranking (and so the placement), even many in a row
+    {
+        const ExpertProfile base0 = mk(NMAIN + 1, 21, 50);
+        ExpertProfile cur = base0;
+        for (int k = 0; k < 50; ++k) {
+            ExpertProfile run;
+            run.n_moe_layers = NMAIN + 1;
+            run.n_expert = NE;
+            run.counts.assign((size_t) (NMAIN + 1) * NE, 0);
+            for (int r = 0; r <= NMAIN; ++r)   // 1 token: the n_used weakest experts of every layer
+                for (int u = 0; u < NUSED; ++u) run.counts[(size_t) r * NE + (size_t) ((k + u) % NE)] += 1;
+            ExpertProfile out;
+            ling::sys::ProfileMerge info;
+            std::string err;
+            EXPECT(ling::sys::merge_profile(cur, run, 300000.0, NMAIN, NUSED, out, info, err), "merge: %s", err.c_str());
+            cur = out;
+        }
+        for (int r = 0; r <= NMAIN; ++r) {
+            std::vector<int> h_slot, h_owner, ra, rb;
+            std::vector<float> h_score;
+            ling::sys::plan_expert_slots(NE, NE / 2, base0.layer_counts(r), h_slot, h_owner, h_score, ra);
+            ling::sys::plan_expert_slots(NE, NE / 2, cur.layer_counts(r), h_slot, h_owner, h_score, rb);
+            EXPECT(std::vector<int>(ra.begin(), ra.begin() + NE / 2) == std::vector<int>(rb.begin(), rb.begin() + NE / 2),
+                   "short restarts changed layer %d's VRAM set", r);
+        }
+    }
+    // rows of one side are kept: a base with an MTP row merged with a run without MTP (and the reverse)
+    {
+        const ExpertProfile base = mk(NMAIN + 1, 31, 1), run = mk(NMAIN, 32, 1);
+        ExpertProfile out;
+        ling::sys::ProfileMerge info;
+        std::string err;
+        EXPECT(ling::sys::merge_profile(base, run, 1e9, NMAIN, NUSED, out, info, err), "merge: %s", err.c_str());
+        EXPECT(out.n_moe_layers == (uint32_t) NMAIN + 1, "MTP row of the base dropped");
+        ExpertProfile out2;
+        EXPECT(ling::sys::merge_profile(run, base, 1e9, NMAIN, NUSED, out2, info, err) &&
+                   out2.n_moe_layers == (uint32_t) NMAIN + 1, "MTP row of the run dropped");
+        ExpertProfile other = mk(NMAIN, 33, 1);
+        other.n_expert = NE / 2;
+        other.counts.resize((size_t) NMAIN * (NE / 2));
+        EXPECT(!ling::sys::merge_profile(other, run, 1e9, NMAIN, NUSED, out, info, err), "expert mismatch accepted");
+    }
+    // overflow: counts near 2^32 are scaled to <= 2^31, ranks kept
+    {
+        ExpertProfile base = mk(NMAIN, 41, 1), run = mk(NMAIN, 42, 1);
+        for (size_t i = 0; i < base.counts.size(); ++i) base.counts[i] = 4000000000u - (uint32_t) (i * 1000003u % 3999999u);
+        ExpertProfile out;
+        ling::sys::ProfileMerge info;
+        std::string err;
+        EXPECT(ling::sys::merge_profile(base, run, 1e12, NMAIN, NUSED, out, info, err), "merge: %s", err.c_str());
+        EXPECT(info.scaled < 1.0, "no scale on overflow");
+        uint32_t mx = 0;
+        for (uint32_t c : out.counts) mx = std::max(mx, c);
+        EXPECT(mx <= 2147483648u, "overflow: max %u", mx);
+    }
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    std::printf("PASS test_profile_accumulate\n");
+}
+
 int main() {
+    test_profile_accumulate();
     test_expert_slot_order_regression();
     test_ram_snapshot_restore_decision();
     test_restore_validation_and_model_keys();

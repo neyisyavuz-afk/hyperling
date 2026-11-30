@@ -446,7 +446,7 @@ static void log_env_settings() {
     // src/ling (the cache and drafting are the --kv / --drafting flags; MAYA_ENGINE_QUIT_S is the server's).
     // serve/test_ling_shared.py checks that every name here is read.
     static const char* kVars[] = {
-        "CUDA_VISIBLE_DEVICES", "LING_PROFILE", "LING_CAL_FILE", "LING_SEAM_DIR",
+        "CUDA_VISIBLE_DEVICES", "LING_PROFILE", "LING_PROFILE_READONLY", "LING_CAL_FILE", "LING_SEAM_DIR",
         "LING_WATCHDOG_S", "LING_PYTHON", "LING_SAMPLE_CHECK", "LING_PROF", "LING_TRACE", "LING_TRACE_MAX_MB",
         "LING_PROMPT_SPLIT"
     };
@@ -1861,7 +1861,7 @@ static void print_usage(FILE* f) {
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm] [--promote-async N] [--mtp-ram] [--thp]\n"
                  "          [--vram-ledger] [--pf-scratch-borrow] [--decode-slack-mib N]\n"
                  "          [--warm-min-tokens N] [--warm-blend F] [--promo-hyst F] [--promo-margin F] [--promo-decay F]\n"
-                 "          [--promo-budget N] [--profile-out PATH [--profile-save-every N]]\n"
+                 "          [--promo-budget N] [--profile-out PATH [--profile-save-every N] [--profile-accumulate TOKENS]] [--profile-readonly]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop] [--sampling host|gpu]\n"
                  "          [--mtp-catchup full|kv] [--mtp-window N] [--lookup-min-gram 2..16] [--lookup-gate on|off] [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
@@ -2065,6 +2065,18 @@ int main(int argc, char** argv) {
         else if (a == "--no-profile") opt.no_profile = true;
         else if (a == "--profile") opt.profile_path = val("--profile");
         else if (a == "--profile-out") opt.profile_out = val("--profile-out");
+        else if (a == "--profile-accumulate") {
+            const std::string value = val("--profile-accumulate");
+            char* end = nullptr;
+            const double parsed = std::strtod(value.c_str(), &end);
+            if (end == value.c_str() || *end != '\0' || !std::isfinite(parsed) || parsed < 0.0 || parsed > 1e12) {
+                std::fprintf(stderr, "--profile-accumulate: expected a half-life in tokens >= 0 (0 = off), got '%s'\n",
+                             value.c_str());
+                return 1;
+            }
+            opt.profile_accumulate = parsed;
+        }
+        else if (a == "--profile-readonly") opt.profile_readonly = true;
         else if (a == "--profile-save-every") opt.profile_save_every = std::max(0, std::atoi(val("--profile-save-every").c_str()));
         // the VRAM expert cache's placement rules (src/ling/ling_cache_policy.hpp; defaults = the engine before them)
         else if (a == "--warm-min-tokens") opt.cpol.warm_min_tokens = std::max(0, std::atoi(val("--warm-min-tokens").c_str()));
@@ -2128,6 +2140,14 @@ int main(int argc, char** argv) {
     }
 
     if (const char* sd = std::getenv("LING_SEAM_DIR")) opt.seam_dir = sd;
+    if (const char* ro = std::getenv("LING_PROFILE_READONLY"); ro != nullptr && ro[0] != '\0' && std::strcmp(ro, "0") != 0)
+        opt.profile_readonly = true;
+    if (opt.profile_readonly && !opt.profile_out.empty()) {
+        // (a measurement: the placement profile is read as given and no run writes it - not at a stop, not every N)
+        std::fprintf(stderr, "INFO --profile-readonly: --profile-out %s ignored, the profile is not written\n",
+                     opt.profile_out.c_str());
+        opt.profile_out.clear();
+    }
 
     try {
         const auto t_load0 = std::chrono::steady_clock::now();
