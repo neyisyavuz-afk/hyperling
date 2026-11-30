@@ -1604,6 +1604,7 @@ int main(int argc, char** argv) {
         else if (a == "--repeatable") opt.repeatable = true;
         else if (a == "--lane-parity") opt.lane_parity = true;
         else if (a == "--no-promo") opt.no_promo = true;
+        else if (a == "--host-sparse") opt.host_sparse = true;
         else if (a == "--auto-sort-gpus") opt.auto_sort_gpus = true;
         else if (a == "--no-auto-sort-gpus") opt.auto_sort_gpus = false;
         else if (a == "--direct") opt.direct_io = true;

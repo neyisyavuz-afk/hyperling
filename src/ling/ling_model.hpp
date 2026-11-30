@@ -94,6 +94,8 @@ struct Options {
     bool use_graph = true;           // CUDA graph for single-token / windowed decode
     bool cache_warm = true;          // warm VRAM expert cache from prompt routing frequencies
     bool no_promo = false;           // disable per-token async VRAM promotions (for isolated placement checks)
+    bool host_sparse = false;        // --host-sparse: a RAM-tier layer keeps only its experts outside VRAM in RAM
+                                     // (plus one spare slot); a VRAM expert that is evicted is copied back from VRAM
     bool load_mtp = false;           // also load blk.<n_layers> MTP block
     bool repeatable = false;         // --repeatable only: same answers for 1 or N GPUs and any VRAM/CPU expert split (Q8_K lane parity, no fused cross-layer norm); a normal run can differ in the last digit between 1 and N GPUs
     bool lane_parity = false;        // CPU = GPU Q8_K per-256 rounding & exact warp-lane reduction
@@ -294,7 +296,18 @@ private:
         int promo_pending_e = -1;
         int promo_pending_v = -1;
         int promo_pending_sl = -1;
+        int promo_pending_hs = -1;           // (host_sparse) the promoted expert's host slot, freed when the copy is done
         cudaEvent_t ev_promo = nullptr;
+        // host_sparse: host_blobs holds host_cap slots; hslot[e] = the slot of expert e (-1: in VRAM only)
+        bool sparse = false;
+        int host_cap = 0;
+        std::vector<int> hslot;
+        std::vector<int> hfree;
+        std::vector<unsigned long long> h_hptr;   // the device pointers of the host slots (fl.hptr's host copy)
+        unsigned long long hptr_base = 0;
+        uint8_t* hb(int e) const {
+            return host_blobs + (size_t) (sparse ? hslot[(size_t) e] : e) * blob;
+        }
         // Lookahead prefetch transition table: next_top[prev_e] -> predicted expert in next layer
         std::vector<int16_t> la_next;
         int last_top_e = -1;
@@ -490,6 +503,10 @@ private:
     void check_token_id(int tok, const char* where) const;
     void check_route_and_fault(const char* stage);
     bool read_expert_blob(const Layer& l, int e, uint8_t* dst) const;
+    // host_sparse: move expert e into VRAM slot sl (its victim v, -1 for none, copied VRAM -> a free host slot first,
+    // all on stream st); and the host slot of a promoted expert back to the free list once its copy is done
+    void sparse_swap(Gpu& gp, Layer& l, int e, int v, int sl, cudaStream_t st);
+    void sparse_release(Layer& l, int e);
     void run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries, const float* x, int T, float* out);
     void peer_setup_verified();
     void start_warmup_async();

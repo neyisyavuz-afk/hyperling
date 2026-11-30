@@ -1232,10 +1232,20 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     size_t ram_slots_cnt = 0, ssd_slots_cnt = 0;
     bool any_ssd = false;
 
+    // --host-sparse: a layer whose VRAM experts lie outside the pool's tail (the part the prompt's macro-block and a
+    // picture may borrow, restored from RAM) keeps only its other experts in RAM, plus one spare slot for an eviction.
+    const size_t sparse_tail_keep = (size_t) 1280 << 20;
     for (size_t idx : file_order) {
         Layer& l = *tasks[idx].l;
         if (l.n_res == c.n_expert) continue;
-        const size_t bytes = l.blob * (size_t) c.n_expert;
+        {
+            const Gpu& lg = gpus_[(size_t) l.dev_idx];
+            l.sparse = o_.host_sparse && !o_.repeatable && !o_.lane_parity && tasks[idx].il < c.n_layers &&
+                       !l.mixed_gu() && l.n_res > 0 && lg.vram_pool_bytes > sparse_tail_keep &&
+                       l.vram_pool_off + (size_t) l.n_res * l.blob <= lg.vram_pool_bytes - sparse_tail_keep;
+            l.host_cap = l.sparse ? (c.n_expert - l.n_res + 1) : c.n_expert;
+        }
+        const size_t bytes = l.blob * (size_t) l.host_cap;
         const size_t non_vram = (size_t) (c.n_expert - l.n_res);
         if (planned_ram_bytes + bytes <= ram_budget_bytes) {
             l.host_bytes = bytes;
@@ -1253,6 +1263,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         }
         l.host_blobs = nullptr;
         l.host_bytes = 0;
+        l.sparse = false;
+        l.host_cap = 0;
         l.ssd_backed = true;
         any_ssd = true;
         planned_ssd_bytes += non_vram * l.blob;
@@ -1292,8 +1304,21 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                 const uint8_t* sg = gf.tensor_data(*tk.tg);
                 const uint8_t* su = gf.tensor_data(*tk.tu);
                 const uint8_t* sd = gf.tensor_data(*tk.td);
+                if (l.sparse) {   // (the same plan as the VRAM fill below: its residents are not kept in RAM)
+                    std::vector<int> hs, ho, rk;
+                    std::vector<float> hsc;
+                    const uint32_t* pc = has_profile ? profile.layer_counts(tk.moe_idx) : nullptr;
+                    sys::plan_expert_slots(c.n_expert, l.n_res, pc, hs, ho, hsc, rk);
+                    l.hslot.assign((size_t) c.n_expert, -1);
+                    int next_slot = 0;
+                    for (int e = 0; e < c.n_expert; ++e)
+                        if (hs[(size_t) e] < 0) l.hslot[(size_t) e] = next_slot++;
+                    l.hfree.clear();
+                    for (int sl = next_slot; sl < l.host_cap; ++sl) l.hfree.push_back(sl);
+                }
                 for (int e = 0; e < c.n_expert; ++e) {
-                    uint8_t* dst = l.host_blobs + (size_t) e * l.blob;
+                    if (l.sparse && l.hslot[(size_t) e] < 0) continue;
+                    uint8_t* dst = l.hb(e);
                     std::memcpy(dst + l.tr[0], sg + (size_t) e * l.eg_stride, l.eg_stride);
                     std::memcpy(dst + l.tr[1], su + (size_t) e * l.eu_stride, l.eu_stride);
                     std::memcpy(dst + l.tr[2], sd + (size_t) e * l.ed_stride, l.ed_stride);
@@ -1391,12 +1416,18 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                 copies.push_back({e, sl});
             }
             std::sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-            if (l.host_blobs != nullptr) {
+            if (l.host_blobs != nullptr && !l.sparse) {
                 for (const auto& cp : copies) {
                     CK(cudaMemcpyAsync(l.fl.vram + (size_t) cp.second * l.blob,
                                        l.host_blobs + (size_t) cp.first * l.blob, l.blob, cudaMemcpyHostToDevice, gp.s));
                 }
             } else {
+                if (l.sparse) {   // (the plan must be the one the pack used: no resident may have a host slot)
+                    for (const auto& cp : copies)
+                        if (l.hslot[(size_t) cp.first] >= 0)
+                            throw std::runtime_error("host-sparse: layer " + std::to_string(tk.il) +
+                                                     " VRAM plan differs from the packed plan");
+                }
                 const uint8_t* sg = gf.tensor_data(*tk.tg);
                 const uint8_t* su = gf.tensor_data(*tk.tu);
                 const uint8_t* sd = gf.tensor_data(*tk.td);
@@ -1421,7 +1452,13 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             void* dev_p = nullptr;
             CK(cudaHostGetDevicePointer(&dev_p, l.host_blobs, 0));
             const unsigned long long base = (unsigned long long) (uintptr_t) dev_p;
-            for (int e = 0; e < c.n_expert; ++e) hptr[(size_t) e] = base + (unsigned long long) e * l.blob;
+            l.hptr_base = base;
+            for (int e = 0; e < c.n_expert; ++e) {
+                if (!l.sparse) hptr[(size_t) e] = base + (unsigned long long) e * l.blob;
+                else if (l.hslot[(size_t) e] >= 0)
+                    hptr[(size_t) e] = base + (unsigned long long) l.hslot[(size_t) e] * l.blob;
+            }
+            if (l.sparse) l.h_hptr = hptr;
         }
         unsigned long long* d_hptr =
             (unsigned long long*) dev_alloc(gp, (size_t) c.n_expert * sizeof(unsigned long long));
@@ -1542,6 +1579,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         lane_ = std::make_unique<hy4::Lane>(workers);
     }
 
+    // host_sparse layers: their misses run on the CPU lane only (the GPU-fetch path adapts VRAM slots in the kernel,
+    // overwriting an expert that has no RAM copy)
+    bool any_sparse = false;
+    for (const auto& ly : layers_) any_sparse = any_sparse || ly.sparse;
+    if (any_sparse && o_.offload != OffloadMode::kCpu) {
+        std::fprintf(stderr, "ling host-sparse: offload=cpu (requested %s)\n",
+                     o_.offload == OffloadMode::kAuto ? "auto" : (o_.offload == OffloadMode::kGpu ? "gpu" : "mix"));
+        o_.offload = OffloadMode::kCpu;
+    }
     // Choose / calibrate GPU-fetch vs CPU-lane split (saved per PC in cal_file_)
     if (o_.offload == OffloadMode::kAuto) {
         if (total_vram_experts == total_experts) {
@@ -1889,7 +1935,8 @@ void Model::check_route_and_fault(const char* stage) {
 
 bool Model::read_expert_blob(const Layer& l, int e, uint8_t* dst) const {
     if (l.host_blobs != nullptr) {
-        std::memcpy(dst, l.host_blobs + (size_t) e * l.blob, l.blob);
+        if (l.sparse && l.hslot[(size_t) e] < 0) return false;   // (only in VRAM: the callers never ask for one)
+        std::memcpy(dst, l.hb(e), l.blob);
         ++ram_fetch_picks_;
         return true;
     }
@@ -1901,6 +1948,35 @@ bool Model::read_expert_blob(const Layer& l, int e, uint8_t* dst) const {
         ssd_readers_[(size_t) l.down_file]->read_span(l.down_file_off + (uint64_t) e * l.ed_stride, l.ed_stride, dst + l.tr[2]);
     if (ok) ++ssd_fetch_picks_;
     return ok;
+}
+
+void Model::sparse_swap(Gpu& gp, Layer& l, int e, int v, int sl, cudaStream_t st) {
+    const int a = l.hslot[(size_t) e];
+    if (a < 0) throw std::runtime_error("host-sparse: promoting an expert that has no RAM copy");
+    if (v >= 0 && l.hslot[(size_t) v] < 0) {
+        if (l.hfree.empty()) throw std::runtime_error("host-sparse: no free RAM slot for an evicted expert");
+        const int b = l.hfree.back();
+        l.hfree.pop_back();
+        CK(cudaMemcpyAsync(l.host_blobs + (size_t) b * l.blob, l.fl.vram + (size_t) sl * l.blob, l.blob,
+                           cudaMemcpyDeviceToHost, st));
+        l.hslot[(size_t) v] = b;
+        if (!l.h_hptr.empty() && l.fl.hptr != nullptr) {
+            l.h_hptr[(size_t) v] = l.hptr_base + (unsigned long long) b * l.blob;
+            CK(cudaMemcpyAsync(const_cast<unsigned long long*>(l.fl.hptr) + v, &l.h_hptr[(size_t) v], sizeof(unsigned long long), cudaMemcpyHostToDevice, st));
+        }
+    }
+    CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, l.host_blobs + (size_t) a * l.blob, l.blob,
+                       cudaMemcpyHostToDevice, st));
+    (void) gp;
+}
+
+void Model::sparse_release(Layer& l, int e) {
+    const int a = l.hslot[(size_t) e];
+    if (a < 0) return;
+    l.hslot[(size_t) e] = -1;
+    l.hfree.push_back(a);
+    if (!l.h_hptr.empty()) l.h_hptr[(size_t) e] = 0ull;   // (device copy left as is: only the lane reads RAM here)
+    l.promo_pending_hs = -1;
 }
 
 void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries, const float* x, int T, float* out) {
@@ -1927,6 +2003,20 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
             }
             par::cpu_experts_parity(*lane_, l.etg, l.etd, E, FE, l.cex.limit, entries, gp_v.data(), up_v.data(),
                                     dp_v.data(), x, T, out);
+        } else if (l.sparse) {
+            // (host slots, not expert ids; an expert evicted this token is still on its way VRAM -> RAM: wait for it)
+            thread_local std::vector<hy4::CpuEntry> mapped;
+            mapped.clear();
+            mapped.reserve(entries.size());
+            bool wait_victim = false;
+            for (const auto& ce : entries) {
+                const int hs = l.hslot[(size_t) ce.e];
+                if (hs < 0) throw std::runtime_error("host-sparse: CPU lane asked for an expert that is only in VRAM");
+                if (ce.e == l.promo_pending_v) wait_victim = true;
+                mapped.push_back({ce.t, hs, ce.w});
+            }
+            if (wait_victim) CK(cudaEventSynchronize(l.ev_promo));
+            hy4::cpu_experts(*lane_, l.cex, mapped, x, T, out);
         } else {
             hy4::cpu_experts(*lane_, l.cex, entries, x, T, out);
         }
@@ -2292,13 +2382,14 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         l.h_slot[(size_t) pe] = psl;
         l.h_owner[(size_t) psl] = pe;
         CK(cudaMemcpyAsync(l.fl.slot + pe, &l.h_slot[(size_t) pe], sizeof(int), cudaMemcpyHostToDevice, s));
+        if (l.sparse) sparse_release(l, pe);
         l.promo_pending_e = -1;
         l.promo_pending_v = -1;
         l.promo_pending_sl = -1;
         ++cpu_admitted_;
     }
 
-    const int k_gpu = (!o_.repeatable && l.host_pinned && (active_offload_ == OffloadMode::kMix || busy_pc_shift_ > 0))
+    const int k_gpu = (!o_.repeatable && l.host_pinned && !l.sparse && (active_offload_ == OffloadMode::kMix || busy_pc_shift_ > 0))
                           ? std::max(o_.mix_k_gpu, busy_pc_shift_)
                           : 0;
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
@@ -2346,9 +2437,10 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         if (l.last_top_e >= 0 && l.last_top_e < c.n_expert && !l.la_next.empty()) {
             const int pred = l.la_next[(size_t) cur_top];
 #if defined(__GNUC__) || defined(__clang__)
-            if (pred >= 0 && pred < c.n_expert && nxt.h_slot[(size_t) pred] < 0 && nxt.host_blobs != nullptr) {
-                __builtin_prefetch(nxt.host_blobs + (size_t) pred * nxt.blob, 0, 3);
-                __builtin_prefetch(nxt.host_blobs + (size_t) pred * nxt.blob + nxt.tr[2], 0, 3);
+            if (pred >= 0 && pred < c.n_expert && nxt.h_slot[(size_t) pred] < 0 && nxt.host_blobs != nullptr &&
+                (!nxt.sparse || nxt.hslot[(size_t) pred] >= 0)) {
+                __builtin_prefetch(nxt.hb(pred), 0, 3);
+                __builtin_prefetch(nxt.hb(pred) + nxt.tr[2], 0, 3);
             }
 #endif
         }
@@ -2432,8 +2524,13 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
                 CK(cudaMemcpyAsync(l.fl.slot + worst_v, gp.h_neg1, sizeof(int), cudaMemcpyHostToDevice, s));
                 CK(cudaEventRecord(gp.ev_comp[0], s));
                 CK(cudaStreamWaitEvent(gp.s_copy, gp.ev_comp[0], 0));
-                CK(cudaMemcpyAsync(l.fl.vram + (size_t) worst_sl * l.blob, l.host_blobs + (size_t) best_m * l.blob,
-                                   l.blob, cudaMemcpyHostToDevice, gp.s_copy));
+                if (l.sparse) {
+                    sparse_swap(gp, l, best_m, worst_v, worst_sl, gp.s_copy);
+                    l.promo_pending_hs = l.hslot[(size_t) best_m];
+                } else {
+                    CK(cudaMemcpyAsync(l.fl.vram + (size_t) worst_sl * l.blob, l.host_blobs + (size_t) best_m * l.blob,
+                                       l.blob, cudaMemcpyHostToDevice, gp.s_copy));
+                }
                 CK(cudaEventRecord(l.ev_promo, gp.s_copy));
                 l.promo_pending_e = best_m;
                 l.promo_pending_v = worst_v;
@@ -2904,6 +3001,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
     std::vector<int> promote_slot;
     std::vector<int> new_slot;
     std::vector<uint8_t> promoted_done;
+    std::vector<int> victim_of;   // (host_sparse) the expert a VRAM slot held before the warm plan
     bool do_warm_commit = false;
     if (warm_inline) {
         uint32_t max_c = 0;
@@ -2925,6 +3023,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
             promoted_done.assign((size_t) NE, 0);
             std::vector<int> free_slots;
             l.h_owner.assign((size_t) n_res_eff, -1);
+            victim_of.assign((size_t) n_res_eff, -1);
             for (int e = 0; e < NE; ++e) {
                 const int sl = new_slot[(size_t) e];
                 if (sl >= 0) {
@@ -2932,6 +3031,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                         l.h_owner[(size_t) sl] = e;
                     } else {
                         free_slots.push_back(sl);
+                        if (sl < n_res_eff) victim_of[(size_t) sl] = e;
                         new_slot[(size_t) e] = -1;
                     }
                 }
@@ -3070,7 +3170,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
         } else if (l.host_pinned) {
             for (int b = 0; b < Bn; ++b) {
                 const int e = blist[(size_t) b];
-                CK(cudaMemcpyAsync(g.pf_stage[buf] + (size_t) b * l.blob, l.host_blobs + (size_t) e * l.blob, l.blob,
+                CK(cudaMemcpyAsync(g.pf_stage[buf] + (size_t) b * l.blob, l.hb(e), l.blob,
                                    cudaMemcpyHostToDevice, g.s_copy));
             }
         } else {
@@ -3080,7 +3180,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                 const int e = blist[(size_t) b];
                 uint8_t* dst = g.h_pf_stage[buf] + (size_t) b * l.blob;
                 if (l.host_blobs != nullptr) {
-                    std::memcpy(dst, l.host_blobs + (size_t) e * l.blob, l.blob);
+                    std::memcpy(dst, l.hb(e), l.blob);
                     ++ram_fetch_picks_;
                 } else {
                     if (!read_expert_blob(l, e, dst)) rd_ok.store(false);
@@ -3259,7 +3359,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                 for (size_t b = 0; b < blist.size(); ++b) {
                     const int e = blist[b];
                     const int sl = promote_slot[(size_t) e];
-                    if (sl >= 0) {
+                    if (sl >= 0 && !l.sparse) {   // (sparse: the slot's expert is saved first, at the commit)
                         CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, gp.pf_stage[buf] + b * l.blob, l.blob,
                                            cudaMemcpyDeviceToDevice, s));
                         promoted_done[(size_t) e] = 1;
@@ -3294,7 +3394,10 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
     if (do_warm_commit) {
         for (int e = 0; e < NE; ++e) {
             const int sl = promote_slot[(size_t) e];
-            if (sl >= 0 && !promoted_done[(size_t) e]) {
+            if (sl >= 0 && l.sparse) {
+                sparse_swap(gp, l, e, victim_of[(size_t) sl], sl, s);
+                sparse_release(l, e);   // (same stream: the next swap's VRAM -> RAM copy into it comes after)
+            } else if (sl >= 0 && !promoted_done[(size_t) e]) {
                 CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, l.host_blobs + (size_t) e * l.blob, l.blob,
                                    cudaMemcpyHostToDevice, s));
             }
@@ -3319,7 +3422,7 @@ void Model::warm_vram_cache() {
     // Step 1: read back current slot maps asynchronously across all GPUs
     for (int il = c.n_dense_lead; il < c.n_layers; ++il) {
         Layer& l = layers_[(size_t) il];
-        if (l.n_res <= 0 || l.n_res >= NE || l.host_blobs == nullptr) continue;
+        if (l.n_res <= 0 || l.n_res >= NE || l.host_blobs == nullptr || l.sparse) continue;
         Gpu& gp = gpus_[(size_t) l.dev_idx];
         set_dev(gp.dev);
         CK(cudaMemcpyAsync(l.h_slot.data(), l.fl.slot, (size_t) NE * sizeof(int), cudaMemcpyDeviceToHost, gp.s_copy));
@@ -3334,7 +3437,7 @@ void Model::warm_vram_cache() {
     std::vector<std::vector<float>> scores((size_t) c.n_layers);
     for (int il = c.n_dense_lead; il < c.n_layers; ++il) {
         Layer& l = layers_[(size_t) il];
-        if (l.n_res <= 0 || l.n_res >= NE || l.host_blobs == nullptr) continue;
+        if (l.n_res <= 0 || l.n_res >= NE || l.host_blobs == nullptr || l.sparse) continue;
         uint32_t max_c = 0;
         for (uint32_t v : l.pf_counts) max_c = std::max(max_c, v);
         if (max_c == 0) continue;
@@ -3477,6 +3580,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
             l.h_slot[(size_t) pe] = psl;
             l.h_owner[(size_t) psl] = pe;
             CK(cudaMemcpyAsync(l.fl.slot + pe, &l.h_slot[(size_t) pe], sizeof(int), cudaMemcpyHostToDevice, gp.s));
+            if (l.sparse) sparse_release(l, pe);
             l.promo_pending_e = -1;
             l.promo_pending_v = -1;
             l.promo_pending_sl = -1;
@@ -3631,7 +3735,8 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                 const size_t cut = gp.vram_pool_bytes - need;
                 for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
                     const Layer& l = layers_[(size_t) il];
-                    if (l.n_res > 0 && l.vram_pool_off + (size_t) l.n_res * l.blob > cut && l.host_blobs == nullptr && !l.ssd_backed) {
+                    if (l.n_res > 0 && l.vram_pool_off + (size_t) l.n_res * l.blob > cut &&
+                        ((l.host_blobs == nullptr && !l.ssd_backed) || l.sparse)) {
                         fits = false;
                         break;
                     }
@@ -4253,13 +4358,14 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         l.h_slot[(size_t) pe] = psl;
         l.h_owner[(size_t) psl] = pe;
         CK(cudaMemcpyAsync(l.fl.slot + pe, &l.h_slot[(size_t) pe], sizeof(int), cudaMemcpyHostToDevice, s));
+        if (l.sparse) sparse_release(l, pe);
         l.promo_pending_e = -1;
         l.promo_pending_v = -1;
         l.promo_pending_sl = -1;
         ++cpu_admitted_;
     }
 
-    const int k_gpu = (!o_.repeatable && l.host_pinned && (active_offload_ == OffloadMode::kMix || busy_pc_shift_ > 0))
+    const int k_gpu = (!o_.repeatable && l.host_pinned && !l.sparse && (active_offload_ == OffloadMode::kMix || busy_pc_shift_ > 0))
                           ? std::max(o_.mix_k_gpu, busy_pc_shift_)
                           : 0;
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
@@ -4372,8 +4478,13 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
                 CK(cudaMemcpyAsync(l.fl.slot + worst_v, gp.h_neg1, sizeof(int), cudaMemcpyHostToDevice, s));
                 CK(cudaEventRecord(gp.ev_comp[0], s));
                 CK(cudaStreamWaitEvent(gp.s_copy, gp.ev_comp[0], 0));
-                CK(cudaMemcpyAsync(l.fl.vram + (size_t) worst_sl * l.blob, l.host_blobs + (size_t) best_m * l.blob,
-                                   l.blob, cudaMemcpyHostToDevice, gp.s_copy));
+                if (l.sparse) {
+                    sparse_swap(gp, l, best_m, worst_v, worst_sl, gp.s_copy);
+                    l.promo_pending_hs = l.hslot[(size_t) best_m];
+                } else {
+                    CK(cudaMemcpyAsync(l.fl.vram + (size_t) worst_sl * l.blob, l.host_blobs + (size_t) best_m * l.blob,
+                                       l.blob, cudaMemcpyHostToDevice, gp.s_copy));
+                }
                 CK(cudaEventRecord(l.ev_promo, gp.s_copy));
                 l.promo_pending_e = best_m;
                 l.promo_pending_v = worst_v;
@@ -4732,7 +4843,7 @@ bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<
             if (l.n_res <= 0) continue;
             const size_t end_off = l.vram_pool_off + (size_t) l.n_res * l.blob;
             if (end_off <= cut) continue;
-            if (l.host_blobs == nullptr && !l.ssd_backed) {
+            if ((l.host_blobs == nullptr && !l.ssd_backed) || l.sparse) {
                 can_lend = false;
                 break;
             }
@@ -4805,6 +4916,11 @@ bool Model::vlend(size_t& lent_mib, std::string& err) {
             if (l.n_res <= 0) continue;
             const size_t end_off = l.vram_pool_off + (size_t) l.n_res * l.blob;
             if (end_off <= cut) continue;
+            if (l.sparse) {   // (its VRAM experts are not in RAM: they could not be put back)
+                vlend_saved_.clear();
+                err = "host-sparse: the picture's room reaches a layer whose VRAM experts are not kept in RAM";
+                return false;
+            }
             const int sl_first = l.vram_pool_off >= cut ? 0 : (int) ((cut - l.vram_pool_off) / l.blob);
             VlendSaved vs{&l, std::vector<int>((size_t) l.n_res, -1), sl_first};
             CK(cudaMemcpyAsync(vs.owners.data(), l.fl.owner, (size_t) l.n_res * sizeof(int), cudaMemcpyDeviceToHost, g0.s));
