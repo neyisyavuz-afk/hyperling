@@ -1310,6 +1310,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_include_directories(ling_unit_test PRIVATE include src/ling src/ds4)
     target_link_libraries(ling_unit_test PRIVATE Threads::Threads)
     add_test(NAME ling_unit_test COMMAND ling_unit_test)
+    # the prompt lookup's index (ling_spec_helpers.hpp SuffixIndex, --lookup-window / --lookup-maxk) against the scan
+    # it replaces; LING_LOOKUP_TOKS adds real sequences, the time per window and the draft simulation
+    add_executable(ling_lookup_index_test tests/ling_lookup_index_test.cpp)
+    target_include_directories(ling_lookup_index_test PRIVATE src/ling)
+    add_test(NAME ling_lookup_index_test COMMAND ling_lookup_index_test)
     # the sampler (ling_sample.hpp): the card's candidates and distribution (k::sample_rows' code) against the host's
     # row, bit for bit, and its draws against that distribution
     add_executable(ling_sample_test tests/ling_sample_test.cpp)

@@ -8,6 +8,7 @@
 #include <cuda.h>   // (cuStreamWaitValue32's types: the function itself comes from the driver at run time)
 #include <mma.h>   // (nvcuda::wmma: CUDA only - on AMD the tensor-core MLA kernel's body is empty and never launched)
 #endif
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -3479,12 +3480,11 @@ __global__ void __launch_bounds__(256)
 
 __global__ void __launch_bounds__(32)
     pack_route_win_cpu_kernel(const int* __restrict__ ids, const float* __restrict__ w, const int* __restrict__ who,
-                              int n_ent, RoutePackWin* __restrict__ dst) {
-    const int i = threadIdx.x;
-    if (i < n_ent) {
-        dst->ids[i] = ids[i];
-        dst->w[i] = w[i];
-        dst->who[i] = who[i];
+                              int n_ent, int* __restrict__ d_ids, float* __restrict__ d_w, int* __restrict__ d_who) {
+    for (int i = threadIdx.x; i < n_ent; i += blockDim.x) {   // (n_ent <= the pack's cap: the caller's check)
+        d_ids[i] = ids[i];
+        d_w[i] = w[i];
+        d_who[i] = who[i];
     }
 }
 
@@ -3608,15 +3608,17 @@ __global__ void set_step_kernel(int* __restrict__ d_step, int tok, int pos, int 
     d_step[3] = rope_delta;
 }
 
+struct StepWinToks {
+    int t[kStepWinMax];
+};
 __global__ void set_step_win_kernel(int* __restrict__ d_step, int* __restrict__ d_tok, int* __restrict__ d_pos,
-                                    int t0, int t1, int t2, int t3, int W, int pos0, int rope_delta) {
-    d_step[0] = t0;
+                                    StepWinToks ts, int W, int pos0, int rope_delta) {
+    d_step[0] = ts.t[0];
     d_step[1] = pos0;
     d_step[2] = pos0 + W;
     d_step[3] = rope_delta;
-    const int ts[4] = {t0, t1, t2, t3};
     for (int i = 0; i < W; ++i) {
-        d_tok[i] = ts[i];
+        d_tok[i] = ts.t[i];
         d_pos[i] = pos0 + i;
 #if defined(MAYA_USE_HIP)
         d_step[kStepWinCounts + i] = pos0 + i + 1;   // (AMD: each window row's own cache length - mla_decode_win)
@@ -4288,21 +4290,24 @@ void kda_commit_window(const float* k, const float* v, const float* g1, const fl
     kda_replay_state_kernel<<<(unsigned) n_head, 256, 0, s>>>(k, v, g1, beta_raw, state, a, n_head);
 }
 
-void pack_route_win_cpu(const int* ids, const float* w, const int* who, int n_ent, RoutePackWin* dst, cudaStream_t s) {
-    pack_route_win_cpu_kernel<<<1, 32, 0, s>>>(ids, w, who, n_ent, dst);
+void pack_route_win_cpu(const int* ids, const float* w, const int* who, int n_ent, RoutePackWin dst, cudaStream_t s) {
+    pack_route_win_cpu_kernel<<<1, 32, 0, s>>>(ids, w, who, n_ent, dst.ids, dst.w, dst.who);
 }
 
 // ---- part M: the lane doorbell (the protocol: ling_lane_graph.hpp) ----
 
 __global__ void __launch_bounds__(32)
     lane_publish_kernel(const int* __restrict__ ids, const float* __restrict__ w, const int* __restrict__ who, int n_ent,
-                        RoutePackWin* __restrict__ pack, laneg::Doorbell* db, uint32_t* counter) {
+                        int* p_ids, float* p_w, int* p_who, laneg::Doorbell* db, uint32_t* counter) {
     const int i = threadIdx.x;
-    volatile RoutePackWin* vp = pack;   // (host memory over PCIe: the stores are real stores, once each, in order)
-    if (i < n_ent) {
-        vp->ids[i] = ids[i];
-        vp->w[i] = w[i];
-        vp->who[i] = who[i];
+    // (host memory over PCIe: the stores are real stores, once each, in order)
+    volatile int* v_ids = p_ids;
+    volatile float* v_w = p_w;
+    volatile int* v_who = p_who;
+    for (int j = i; j < n_ent; j += blockDim.x) {   // (n_ent <= the pack's cap: the caller's check)
+        v_ids[j] = ids[j];
+        v_w[j] = w[j];
+        v_who[j] = who[j];
     }
     // every thread's payload stores reach the host before the ring: the fence is each writer's own (a block fence
     // alone would only order them inside the block)
@@ -4361,9 +4366,9 @@ __global__ void __launch_bounds__(256) lane_add_rows_kernel(float* __restrict__ 
     for (int i = threadIdx.x; i < n; i += blockDim.x) d[i] = d[i] + s[i];
 }
 
-void lane_publish(const int* ids, const float* w, const int* who, int n_ent, RoutePackWin* pack, laneg::Doorbell* db,
+void lane_publish(const int* ids, const float* w, const int* who, int n_ent, RoutePackWin pack, laneg::Doorbell* db,
                   uint32_t* counter, cudaStream_t s) {
-    lane_publish_kernel<<<1, 32, 0, s>>>(ids, w, who, n_ent, pack, db, counter);
+    lane_publish_kernel<<<1, 32, 0, s>>>(ids, w, who, n_ent, pack.ids, pack.w, pack.who, db, counter);
 }
 
 void lane_wait(const uint32_t* ack, uint32_t* err, unsigned long long timeout_ns, cudaStream_t s) {
@@ -4498,9 +4503,12 @@ void set_step(int* d_step, int tok, int pos, int n_kv, int rope_delta, cudaStrea
     set_step_kernel<<<1, 1, 0, s>>>(d_step, tok, pos, n_kv, rope_delta);
 }
 
-void set_step_win(int* d_step, int* d_tok, int* d_pos, int t0, int t1, int t2, int t3, int W, int pos0, int rope_delta,
+void set_step_win(int* d_step, int* d_tok, int* d_pos, const int* tokens, int W, int pos0, int rope_delta,
                   cudaStream_t s) {
-    set_step_win_kernel<<<1, 1, 0, s>>>(d_step, d_tok, d_pos, t0, t1, t2, t3, W, pos0, rope_delta);
+    StepWinToks ts{};   // (the rows past W stay 0, as the four arguments' did)
+    W = std::max(1, std::min(W, kStepWinMax));
+    for (int i = 0; i < W; ++i) ts.t[i] = tokens[i];
+    set_step_win_kernel<<<1, 1, 0, s>>>(d_step, d_tok, d_pos, ts, W, pos0, rope_delta);
 }
 
 void q8k_rows(const float* x, int rows, int k, int8_t* xq, float* xd, cudaStream_t s) {

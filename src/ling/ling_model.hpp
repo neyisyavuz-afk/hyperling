@@ -123,6 +123,12 @@ struct Options {
                                      // from changes). 0: off (the single-slot promotion as before)
     int lookup_min_gram = 2;
     bool lookup_gate = false;
+    int lookup_window = -1;          // --lookup-window N|all (H5-B): the lookup over the index (SuffixIndex), matches
+                                     // starting in the last N positions (0: all); -1: the scan over 16384, as before
+    int lookup_maxk = 0;             // --lookup-maxk N: the index's longest match (up to 64 tokens) and drafts of
+                                     // clamp(L / 4, 3, N) tokens; 0: the scan's rule and 3 drafts
+    int win_cap = 4;                 // a verify window's rows the decode buffers hold (4 .. kMaxWinCap): 8 with
+                                     // --lookup-maxk above 3 (H5-B), else 4 - the buffers and the VRAM plan as before
     int mtp_window = 0;
     bool mtp_catchup_kv = false;
     bool load_mtp = false;           // also load blk.<n_layers> MTP block
@@ -334,7 +340,9 @@ public:
     void mtp_prepare(const float* h_nextn_dev, int next_token, int pos);
     void mtp_kv_row(const float* h_nextn_dev, int next_token, int pos);
 
-    static constexpr int kMaxWin = 4;
+    static constexpr int kMaxWin = 4;      // a verify window's rows by default (the MTP drafts' limit: up to 3)
+    static constexpr int kMaxWinCap = 8;   // ... at most (Options::win_cap; the per-W graph arrays)
+    int win_cap() const { return win_cap_; }
     const float* step_window(const int* tokens, int W, int pos0);
     void commit_window(int n_accept, int W, int pos0, const int* tokens);
 
@@ -457,7 +465,7 @@ private:
         cudaStream_t s_copy = nullptr;
         cudaStream_t s_d2h = nullptr;
         // --sparse-fetch: the promotion copies' stream, the routing ids of the GPU-mode layers after a window (pinned,
-        // (l1 - l0) x kMaxWin x 16, written by the window - a graph too), the table values the host writes (pinned, one
+        // (l1 - l0) x win_cap x 16, written by the window - a graph too), the table values the host writes (pinned, one
         // set a layer) and the sampled fetch timing (an event pair around one layer's fetch copy, its copy count)
         cudaStream_t s_sp = nullptr;
         cudaEvent_t ev_sp_issue = nullptr, ev_sf_ids = nullptr, ev_fc0 = nullptr, ev_fc1 = nullptr;
@@ -511,8 +519,8 @@ private:
         int* h_arg_out = nullptr;
         k::RoutePack* d_route_pack = nullptr;
         k::RoutePack* h_route_pack = nullptr;
-        k::RoutePackWin* d_route_win = nullptr;
-        k::RoutePackWin* h_route_win = nullptr;
+        void* d_route_win = nullptr;   // (k::RoutePackWin's layout, rpk_cap_ entries an array)
+        void* h_route_win = nullptr;
         int* h_neg1 = nullptr;
         int* d_pos_win = nullptr;
         int* h_pos_win = nullptr;
@@ -589,9 +597,9 @@ private:
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t graph_exec = nullptr;
         bool graph_ready = false;
-        cudaGraph_t wgraph[kMaxWin] = {};
-        cudaGraphExec_t wgraph_exec[kMaxWin] = {};
-        bool wgraph_ready[kMaxWin] = {};
+        cudaGraph_t wgraph[kMaxWinCap] = {};
+        cudaGraphExec_t wgraph_exec[kMaxWinCap] = {};
+        bool wgraph_ready[kMaxWinCap] = {};
         // part H: the phase profiler's event pairs (5 per probe slot: attn start/end, ffn end, lane start/end), one
         // slot per layer, one for the MTP block and one for the whole window.  Empty unless LING_PROF is on.
         std::vector<cudaEvent_t> prof_ev;
@@ -599,7 +607,7 @@ private:
         // part H on the GPU-fetch layers (mixed gate/up types without --lane-mixed): their VRAM table is the card's
         // (fetch_resolve admits on the device, l.h_slot is stale), so the routing and the slot table are copied
         // into this pinned buffer ahead of the resolve and read once the streams are idle (fx_collect).  One region
-        // per probe slot: kMaxWin * n_used ids, then n_expert slots.  nullptr unless LING_PROF or LING_TRACE is on.
+        // per probe slot: win_cap * n_used ids, then n_expert slots.  nullptr unless LING_PROF or LING_TRACE is on.
         int* fx_h = nullptr;
         std::vector<std::pair<int, int>> fx_pend;   // (layer, W) staged since the last collect
         // --lane-graph: one doorbell slot per layer this GPU runs (il - l0), its mapped payload regions and their
@@ -608,8 +616,8 @@ private:
         struct LaneSlot {
             laneg::Doorbell* h_db = nullptr;    // the doorbell (mapped)
             laneg::Doorbell* m_db = nullptr;    //  ... and its device alias
-            k::RoutePackWin* h_pack = nullptr;  // ids / w / who, published by lane_publish
-            k::RoutePackWin* m_pack = nullptr;
+            void* h_pack = nullptr;  // ids / w / who (k::RoutePackWin, rpk_cap_), published by lane_publish
+            void* m_pack = nullptr;
             float *h_x = nullptr, *m_x = nullptr;      // the layer's input rows (the D2H copy's target)
             float *h_out = nullptr, *m_out = nullptr;  // the lane's rows (the card adds them from mapped memory)
             uint32_t* d_ctr = nullptr;                 // the slot's sequence counter, on the device
@@ -620,7 +628,7 @@ private:
         cudaEvent_t ev_lg_join = nullptr;     // the layer's input rows have landed in the slot's mapped x
         // what each recorded doorbell graph baked in (every layer's k_gpu at its capture: the T = 1 graph and the
         // window graphs), and the one the window now running replays - its promotions are decided with that
-        laneg::CaptureSig lg_sig, lg_wsig[kMaxWin];
+        laneg::CaptureSig lg_sig, lg_wsig[kMaxWinCap];
         const laneg::CaptureSig* lg_run_sig = nullptr;
     };
 
@@ -740,8 +748,10 @@ private:
     // needs to be written out: the staged routing rows of the window and the same for one prefill macro block.
     bool prof_on_ = false;        // LING_PROF set (latched at construction: the run's mode never changes)
     bool prof_suspend_ = false;   // true inside a CUDA graph capture (no cudaEventRecord there)
-    std::vector<uint16_t> tr_ids_;    // kMaxWin rows x n_moe_layers x n_used expert ids
-    std::vector<uint16_t> tr_mask_;   // kMaxWin rows x n_moe_layers resident bitmaps
+    std::vector<uint16_t> tr_ids_;    // win_cap rows x n_moe_layers x n_used expert ids
+    std::vector<uint16_t> tr_mask_;   // win_cap rows x n_moe_layers resident bitmaps
+    int win_cap_ = kMaxWin;           // Options::win_cap, clamped (set first in the constructor)
+    int rpk_cap_ = 32;                // the route pack's entries an array (k::RoutePackWin::cap_for(win_cap_))
     bool tr_open_ = false;            // a window is staging (ffn_moe_decode fills it)
     int tr_w_ = 0;                    // rows of that window
     int tr_pos0_ = 0;                 // its first position
@@ -762,7 +772,7 @@ private:
     void tr_flush_window(int n_accept);
     // res: -1 the bits from h_slot (refreshed from the card for this block), 0 none resident, 1 all resident
     void pf_tr_stage(int il, int B, const int* ids, const std::vector<int>& h_slot, int res = -1);
-    size_t fx_region() const { return (size_t) kMaxWin * (size_t) c_.n_used + (size_t) c_.n_expert; }
+    size_t fx_region() const { return (size_t) win_cap_ * (size_t) c_.n_used + (size_t) c_.n_expert; }
     void fx_setup();
     void fx_free();
     void fx_stage(Gpu& gp, const Layer& l, int il, int W);

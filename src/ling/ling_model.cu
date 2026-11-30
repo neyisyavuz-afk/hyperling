@@ -496,7 +496,7 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
         // Always allocate window KDA scratch so prompt lookup works without --mtp and trunk VRAM plan is MTP-invariant
         l.conv_bak = (float*) dev_alloc(g, cs);
         l.state_tmp = (float*) dev_alloc(g, st);
-        const size_t wb = ((size_t) 6 * kMaxWin * DI + (size_t) kMaxWin * H) * sizeof(float);
+        const size_t wb = ((size_t) 6 * win_cap_ * DI + (size_t) win_cap_ * H) * sizeof(float);
         l.w_kda_buf = (float*) dev_alloc(g, wb);
     } else {
         l.wqm = dev_mat(at(b + "attn_q.weight"), E, H * c.qk_head);
@@ -547,6 +547,9 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
 // ------------------------------ constructor ------------------------------
 
 Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(path) {
+    win_cap_ = std::max(kMaxWin, std::min(kMaxWinCap, o_.win_cap));   // (before any window buffer is sized)
+    rpk_cap_ = k::RoutePackWin::cap_for(win_cap_);
+    o_.win_cap = win_cap_;
     if (o_.gpus.empty()) o_.gpus = {0};
     if (o_.repeatable) {
         o_.lane_parity = true;
@@ -962,12 +965,17 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         else if (min_free_b < (size_t) 10ULL << 30) P = std::min(P, 512);
         else if (min_free_b < (size_t) 14ULL << 30) P = std::min(P, 1024);
     }
-    const size_t mla_part_b = std::max(glmd::mla_dec_part_bytes(H), k::mla_dec_wmma_part_bytes(H, kMaxWin));
+    const size_t mla_part_b = std::max(glmd::mla_dec_part_bytes(H), k::mla_dec_wmma_part_bytes(H, win_cap_));
     const size_t max_w16_elems = std::max<size_t>(
         {(size_t) H * c.qk_head * (size_t) E, (size_t) c.n_ff * (size_t) E, (size_t) H * (size_t) KL * c.qk_nope,
          (size_t) H * (size_t) c.v_head * (size_t) KL, (size_t) DI * (size_t) E});
-    // Always allocate Wcap = kMaxWin (~18 MiB) so prompt lookup works without MTP and trunk VRAM plan is MTP-invariant!
-    const int Wcap = kMaxWin;
+    // Always allocate Wcap = win_cap (~18 MiB at 4) so prompt lookup works without MTP and trunk VRAM plan is
+    // MTP-invariant!  (win_cap 8 with --lookup-maxk above 3: about twice that, the expert pool takes what is left)
+    const int Wcap = win_cap_;
+    static_assert(kMaxWinCap <= k::kStepWinMax, "set_step_win takes a window's tokens");
+    if (Wcap > kMaxWin && Wcap * c.n_used > rpk_cap_)   // (4 rows: the pack as before)
+        throw std::runtime_error("a window of " + std::to_string(Wcap) + " rows x " + std::to_string(c.n_used) +
+                                 " experts exceeds the route pack (" + std::to_string(rpk_cap_) + ")");
     // (--pf-scratch-borrow: the large prompt buffers are only sized here - pf_lend_sz, in pf_scratch_point's order -
     //  and lent from the pool's tail for each prompt; the drafter's catch-up buffers join the loan on the last GPU)
     const bool will_mtp = o_.load_mtp && c.n_nextn >= 1 && !mtp_want.empty();
@@ -1037,8 +1045,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         gp.h_pos_win = (int*) host_alloc(gp, (size_t) Wcap * sizeof(int));
         gp.d_tok_win = (int*) dev_alloc(gp, (size_t) Wcap * sizeof(int));
         gp.h_tok_win = (int*) host_alloc(gp, (size_t) Wcap * sizeof(int));
-        gp.d_route_win = (k::RoutePackWin*) dev_alloc(gp, sizeof(k::RoutePackWin));
-        gp.h_route_win = (k::RoutePackWin*) host_alloc(gp, sizeof(k::RoutePackWin));
+        gp.d_route_win = dev_alloc(gp, k::RoutePackWin::bytes(rpk_cap_));
+        gp.h_route_win = host_alloc(gp, k::RoutePackWin::bytes(rpk_cap_));
         if (gi == ngpu - 1) {
             gp.logits = (float*) dev_alloc(gp, (size_t) Wcap * c_.vocab * 4);
             gp.d_top = (float*) dev_alloc(gp, 2 * sizeof(float));
@@ -2176,7 +2184,7 @@ Model::~Model() {
         cudaStreamSynchronize(gp.s_copy);
         if (gp.graph_exec != nullptr) cudaGraphExecDestroy(gp.graph_exec);
         if (gp.graph != nullptr) cudaGraphDestroy(gp.graph);
-        for (int wi = 0; wi < kMaxWin; ++wi) {
+        for (int wi = 0; wi < kMaxWinCap; ++wi) {
             if (gp.wgraph_exec[wi] != nullptr) cudaGraphExecDestroy(gp.wgraph_exec[wi]);
             if (gp.wgraph[wi] != nullptr) cudaGraphDestroy(gp.wgraph[wi]);
         }
@@ -2591,8 +2599,8 @@ void Model::prof_trace_open() {
                  prof::gtr().record_bytes(), (double) prof::trace_max_bytes() / 1048576.0);
     if (gpus_.size() > 1)
         std::fprintf(stderr, "ling trace: prefill positions are not recorded on a multi-GPU split (decode is)\n");
-    tr_ids_.assign((size_t) kMaxWin * (size_t) M * (size_t) c_.n_used, 0xffffu);
-    tr_mask_.assign((size_t) kMaxWin * (size_t) M, 0);
+    tr_ids_.assign((size_t) win_cap_ * (size_t) M * (size_t) c_.n_used, 0xffffu);
+    tr_mask_.assign((size_t) win_cap_ * (size_t) M, 0);
 }
 
 void Model::tr_stage_row(int row, int il, const int* ids, int n, const std::vector<int>& h_slot) {
@@ -2651,7 +2659,7 @@ void Model::fx_free() {
 }
 
 void Model::fx_stage(Gpu& gp, const Layer& l, int il, int W) {
-    if (gp.fx_h == nullptr || prof_suspend_ || il < 0 || il >= prof_slots() - 1 || W < 1 || W > kMaxWin) return;
+    if (gp.fx_h == nullptr || prof_suspend_ || il < 0 || il >= prof_slots() - 1 || W < 1 || W > win_cap_) return;
     if (!prof_on_ && !tr_open_) return;   // (a trace-only run outside a staged window: nothing to record)
     // (one region a layer: a second pass before the collect - the MTP block's catch-up steps - would overwrite the
     //  first one's bytes under its entry, so it is left out of the counts instead)
@@ -2659,7 +2667,7 @@ void Model::fx_stage(Gpu& gp, const Layer& l, int il, int W) {
         if (pw.first == il) return;
     const int NU = c_.n_used, NE = c_.n_expert;
     int* reg = gp.fx_h + (size_t) il * fx_region();
-    int* reg_slot = reg + (size_t) kMaxWin * (size_t) NU;
+    int* reg_slot = reg + (size_t) win_cap_ * (size_t) NU;
     CK(cudaMemcpyAsync(reg, gp.d_ids, (size_t) W * NU * sizeof(int), cudaMemcpyDeviceToHost, gp.s));
     if (l.n_res > 0)
         CK(cudaMemcpyAsync(reg_slot, l.fl.slot, (size_t) NE * sizeof(int), cudaMemcpyDeviceToHost, gp.s));
@@ -2675,7 +2683,7 @@ void Model::fx_collect(Gpu& gp) {
     for (const auto& pw : gp.fx_pend) {
         const int il = pw.first, W = pw.second;
         const int* reg = gp.fx_h + (size_t) il * fx_region();
-        const int* reg_slot = reg + (size_t) kMaxWin * (size_t) NU;
+        const int* reg_slot = reg + (size_t) win_cap_ * (size_t) NU;
         slot.assign(reg_slot, reg_slot + NE);
         if (tr_open_)
             for (int t = 0; t < W && t < tr_w_; ++t) tr_stage_row(t, il, reg + (size_t) t * NU, NU, slot);
@@ -2817,7 +2825,7 @@ void Model::sf_setup() {
         CK(cudaEventCreate(&gp.ev_fc1));
         gp.h_sp_vals = (Gpu::SpVals*) host_alloc(gp, nl * sizeof(Gpu::SpVals));
         gp.h_sf_nf = (unsigned*) host_alloc(gp, sizeof(unsigned));
-        if (gpu_mode) gp.h_sf_ids = (int*) host_alloc(gp, nl * (size_t) kMaxWin * (size_t) c_.n_used * sizeof(int));
+        if (gpu_mode) gp.h_sf_ids = (int*) host_alloc(gp, nl * (size_t) win_cap_ * (size_t) c_.n_used * sizeof(int));
     }
     std::string ks;
     for (int m = 1; m <= 8; ++m) ks += (m > 1 ? " " : "") + std::to_string((int) sf_tab_.k[m]);
@@ -2945,7 +2953,7 @@ void Model::sf_between() {
         for (int il = std::max(gp.l0, c_.n_dense_lead); il < gp.l1; ++il) {
             Layer& l = layers_[(size_t) il];
             if (!sf_gpu_layer(l)) continue;
-            const int* ids = gp.h_sf_ids + (size_t) (il - gp.l0) * (size_t) kMaxWin * (size_t) NU;
+            const int* ids = gp.h_sf_ids + (size_t) (il - gp.l0) * (size_t) win_cap_ * (size_t) NU;
             cands.clear();
             for (int i = 0; i < W * NU; ++i) {
                 const int e = ids[i];
@@ -3480,11 +3488,11 @@ void Model::lg_init() {
     int n_slots = 0;
     for (int il = gp.l0; il < gp.l1; ++il) n_slots += lane_layer(layers_[(size_t) il]) ? 1 : 0;
     if (n_slots == 0) return off("no layer of this configuration has a CPU lane");
-    const int W = kMaxWin;
+    const int W = win_cap_;
     const size_t E = (size_t) c_.n_embd;
     const size_t x_bytes = align256((size_t) W * E * sizeof(float));
     const size_t db_bytes = align256(sizeof(laneg::Doorbell));
-    const size_t pk_bytes = align256(sizeof(k::RoutePackWin));
+    const size_t pk_bytes = align256(k::RoutePackWin::bytes(rpk_cap_));
     gp.lg_slots.assign((size_t) (gp.l1 - gp.l0), Gpu::LaneSlot{});
     gp.lg_hs.assign((size_t) (gp.l1 - gp.l0), laneg::Slot{});
     for (int il = gp.l0; il < gp.l1; ++il) {
@@ -3502,8 +3510,8 @@ void Model::lg_init() {
         sl.h_db = (laneg::Doorbell*) (hb + off);
         sl.m_db = (laneg::Doorbell*) (mb + off);
         off += db_bytes;
-        sl.h_pack = (k::RoutePackWin*) (hb + off);
-        sl.m_pack = (k::RoutePackWin*) (mb + off);
+        sl.h_pack = (void*) (hb + off);
+        sl.m_pack = (void*) (mb + off);
         off += pk_bytes;
         sl.h_x = (float*) (hb + off);
         sl.m_x = (float*) (mb + off);
@@ -3575,7 +3583,7 @@ uint32_t Model::lg_serve_slot(Gpu& gp, int il, uint32_t seq) {
     Gpu::LaneSlot& sl = gp.lg_slots[(size_t) (il - gp.l0)];
     const int W = lg_rows_;
     const int NU = c_.n_used;
-    const k::RoutePackWin& rp = *sl.h_pack;
+    const k::RoutePackWin rp(sl.h_pack, rpk_cap_);
     std::vector<hy4::CpuEntry> entries;
     entries.reserve((size_t) (W * NU));
     for (int t = 0; t < W; ++t) {
@@ -4026,7 +4034,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
                 //  host's promotion decision after the window)
                 k::fetch_resolve_rows(gp.d_ids, 1, NU, l.fl, gp.fxs, sf_tab_, s);
                 if (gp.h_sf_ids != nullptr)
-                    CK(cudaMemcpyAsync(gp.h_sf_ids + (size_t) (il - gp.l0) * (size_t) kMaxWin * (size_t) NU, gp.d_ids,
+                    CK(cudaMemcpyAsync(gp.h_sf_ids + (size_t) (il - gp.l0) * (size_t) win_cap_ * (size_t) NU, gp.d_ids,
                                        (size_t) NU * sizeof(int), cudaMemcpyDeviceToHost, s));
             } else {
                 k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, -1,
@@ -4083,7 +4091,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
             // part M: the pack goes straight into the layer's mapped slot and rings the doorbell - no D2H copy, no
             // host
             CK(cudaStreamWaitEvent(s, gp.ev_lg_join, 0));   // (the slot's input rows have landed; the fork rejoins)
-            k::lane_publish(gp.d_ids, gp.d_w, gp.fxs.who, NU, lgsl->m_pack, lgsl->m_db, lgsl->d_ctr, s);
+            k::lane_publish(gp.d_ids, gp.d_w, gp.fxs.who, NU, k::RoutePackWin(lgsl->m_pack, rpk_cap_), lgsl->m_db, lgsl->d_ctr, s);
         } else {
             k::pack_route_cpu(gp.d_ids, gp.d_w, gp.fxs.who, NU, gp.d_route_pack, s);
             CK(cudaEventRecord(gp.ev_route, s));
@@ -6467,12 +6475,12 @@ void Model::kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
     const int DI = c.d_inner(), H = c.n_head;
     cudaStream_t s = gp.s;
     float* q_buf = l.w_kda_buf;
-    float* k_buf = q_buf + (size_t) kMaxWin * DI;
-    float* v_buf = k_buf + (size_t) kMaxWin * DI;
-    float* kc_buf = v_buf + (size_t) kMaxWin * DI;
-    float* vc_buf = kc_buf + (size_t) kMaxWin * DI;
-    float* g1_buf = vc_buf + (size_t) kMaxWin * DI;
-    float* beta_buf = g1_buf + (size_t) kMaxWin * DI;
+    float* k_buf = q_buf + (size_t) win_cap_ * DI;
+    float* v_buf = k_buf + (size_t) win_cap_ * DI;
+    float* kc_buf = v_buf + (size_t) win_cap_ * DI;
+    float* vc_buf = kc_buf + (size_t) win_cap_ * DI;
+    float* g1_buf = vc_buf + (size_t) win_cap_ * DI;
+    float* beta_buf = g1_buf + (size_t) win_cap_ * DI;
 
     iq::MvJob j[6];
     auto mk = [&](const Mat& m, float* y, const float* bias = nullptr) {
@@ -6678,7 +6686,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
                 // (--sparse-fetch gpu: see ffn_moe_decode)
                 k::fetch_resolve_rows(gp.d_ids, W, NU, l.fl, gp.fxs, sf_tab_, s);
                 if (gp.h_sf_ids != nullptr)
-                    CK(cudaMemcpyAsync(gp.h_sf_ids + (size_t) (il - gp.l0) * (size_t) kMaxWin * (size_t) NU, gp.d_ids,
+                    CK(cudaMemcpyAsync(gp.h_sf_ids + (size_t) (il - gp.l0) * (size_t) win_cap_ * (size_t) NU, gp.d_ids,
                                        (size_t) W * NU * sizeof(int), cudaMemcpyDeviceToHost, s));
             } else {
                 k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, -1,
@@ -6731,13 +6739,13 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
             // part M: the pack goes straight into the layer's mapped slot and rings the doorbell - no D2H copy, no
             // host
             CK(cudaStreamWaitEvent(s, gp.ev_lg_join, 0));   // (the slot's input rows have landed; the fork rejoins)
-            k::lane_publish(gp.d_ids, gp.d_w, gp.fxs.who, W * NU, lgsl->m_pack, lgsl->m_db, lgsl->d_ctr, s);
+            k::lane_publish(gp.d_ids, gp.d_w, gp.fxs.who, W * NU, k::RoutePackWin(lgsl->m_pack, rpk_cap_), lgsl->m_db, lgsl->d_ctr, s);
         } else {
-            k::pack_route_win_cpu(gp.d_ids, gp.d_w, gp.fxs.who, W * NU, gp.d_route_win, s);
+            k::pack_route_win_cpu(gp.d_ids, gp.d_w, gp.fxs.who, W * NU, k::RoutePackWin(gp.d_route_win, rpk_cap_), s);
             CK(cudaEventRecord(gp.ev_route, s));
 
             CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
-            CK(cudaMemcpyAsync(gp.h_route_win, gp.d_route_win, sizeof(k::RoutePackWin), cudaMemcpyDeviceToHost,
+            CK(cudaMemcpyAsync(gp.h_route_win, gp.d_route_win, k::RoutePackWin::bytes(rpk_cap_), cudaMemcpyDeviceToHost,
                                gp.s_d2h));
             CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
         }
@@ -6775,7 +6783,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         LING_PROF_SCOPE(LaneWait);
         CK(cudaEventSynchronize(gp.ev_d2h));
     }
-    const k::RoutePackWin& rp = *gp.h_route_win;
+    const k::RoutePackWin rp(gp.h_route_win, rpk_cap_);
     std::vector<hy4::CpuEntry> entries;
     std::vector<int> entry_slots;
     entries.reserve((size_t) (W * NU));
@@ -6912,7 +6920,9 @@ void Model::decode_segment_win(int gi, int W, bool capture_safe) {
 const float* Model::step_window(const int* tokens, int W, int pos0) {
     wait_warmup();
     if (W <= 1) return step(tokens[0], pos0);
-    if (W > kMaxWin) throw std::runtime_error("step_window requires W <= 4");
+    if (W > win_cap_)
+        throw std::runtime_error("step_window requires W <= " + std::to_string(win_cap_) +
+                                 " (a longer window: --lookup-maxk above 3 sizes the buffers for 8)");
     for (int t = 0; t < W; ++t) check_token_id(tokens[t], "step_window");
     LING_PROF_SCOPE(StepWin);
     // part H: the window stages W routing rows; the serve loop's commit_window writes them out (it knows how many of
@@ -6936,8 +6946,7 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
     for (int gi = 0; gi < ngpu; ++gi) {
         Gpu& gp = gpus_[(size_t) gi];
         set_dev(gp.dev);
-        k::set_step_win(gp.d_step, gp.d_tok_win, gp.d_pos_win, tokens[0], W > 1 ? tokens[1] : 0,
-                        W > 2 ? tokens[2] : 0, W > 3 ? tokens[3] : 0, W, pos0, rope_delta_, gp.s);
+        k::set_step_win(gp.d_step, gp.d_tok_win, gp.d_pos_win, tokens, W, pos0, rope_delta_, gp.s);
         if (gi > 0) transfer_x(gi - 1, gi, W, false);
 
         if (graph_ok) {
@@ -6996,12 +7005,12 @@ void Model::commit_window(int n_accept, int W, int pos0, const int* tokens) {
         Gpu& gp = gpus_[(size_t) l.dev_idx];
         set_dev(gp.dev);
         float* q_buf = l.w_kda_buf;
-        float* k_buf = q_buf + (size_t) kMaxWin * DI;
-        float* v_buf = k_buf + (size_t) kMaxWin * DI;
-        float* kc_buf = v_buf + (size_t) kMaxWin * DI;
-        float* vc_buf = kc_buf + (size_t) kMaxWin * DI;
-        float* g1_buf = vc_buf + (size_t) kMaxWin * DI;
-        float* beta_buf = g1_buf + (size_t) kMaxWin * DI;
+        float* k_buf = q_buf + (size_t) win_cap_ * DI;
+        float* v_buf = k_buf + (size_t) win_cap_ * DI;
+        float* kc_buf = v_buf + (size_t) win_cap_ * DI;
+        float* vc_buf = kc_buf + (size_t) win_cap_ * DI;
+        float* g1_buf = vc_buf + (size_t) win_cap_ * DI;
+        float* beta_buf = g1_buf + (size_t) win_cap_ * DI;
         if (n_accept < W) {
             k::kda_conv_rollback(l.conv_bak, q_buf, k_buf, v_buf, n_accept, H, c.kda_head, c.d_conv, l.conv_state, gp.s);
         }

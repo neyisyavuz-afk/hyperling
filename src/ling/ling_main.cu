@@ -958,6 +958,18 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         }
     }
     std::vector<int> live_tokens;
+    // --lookup-window / --lookup-maxk (H5-B): the prompt lookup over an index of live_tokens' grams - kept across
+    // requests (a request's sync drops what changed and adds the rest)
+    const bool lk_index_on = model.opts().lookup_window >= 0 || model.opts().lookup_maxk > 0;
+    const int lk_window = model.opts().lookup_window >= 0 ? model.opts().lookup_window : 16384;
+    const int lk_maxk = model.opts().lookup_maxk;
+    ling::spec::SuffixIndex lk_index;
+    lk_index.configure(model.opts().lookup_min_gram);
+    if (lk_index_on)
+        std::fprintf(stderr, "ling lookup: index over %s, %s, drafts up to %d (window rows %d)\n",
+                     model.opts().lookup_window == 0 ? "the whole context" : (std::to_string(lk_window) + " positions").c_str(),
+                     lk_maxk > 0 ? "longest match up to 64" : "the scan's match rule",
+                     lk_maxk > 0 ? std::min(lk_maxk, model.win_cap() - 1) : ling::Model::kMaxWin - 1, model.win_cap());
     std::vector<std::pair<int64_t, uint64_t>> live_pics;
     // (--restore-dedup: which blocks the card's rows are, so a point shares only its own lineage's rows - exact)
     ling::snap::DeviceRows dev_rows;
@@ -1095,10 +1107,10 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             if (p != nullptr) cudaFree(p);
         }
     } samp_buf;
-    std::vector<ling::k::SampleRow> h_samp((size_t) ling::Model::kMaxWin);
+    std::vector<ling::k::SampleRow> h_samp((size_t) model.win_cap());
     if (gpu_sample || sample_check) {
         cudaSetDevice(model.output_dev());
-        if (cudaMalloc(&samp_buf.p, sizeof(ling::k::SampleRow) * (size_t) ling::Model::kMaxWin) != cudaSuccess) {
+        if (cudaMalloc(&samp_buf.p, sizeof(ling::k::SampleRow) * (size_t) model.win_cap()) != cudaSuccess) {
             samp_buf.p = nullptr;
             std::fprintf(stderr, "ling sample: no room for the card's candidates - the host's distributions\n");
         }
@@ -1666,6 +1678,10 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     ling::spec::LookupGate lookup_gate;
                     std::vector<int> drafts;
                     std::vector<float> confs;
+                    if (lk_index_on && req_lookup) {
+                        LING_PROF_SCOPE(Suffix);
+                        lk_index.sync_full(live_tokens);   // (this request's history: once, then window by window)
+                    }
                     while (alive && pos < model.max_ctx() - 1) {
                         if (in_think && (produced >= r.think_budget || in.wrap.load())) {
                             cur_tok = r.think_end;
@@ -1681,7 +1697,23 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         drafts.clear();
                         const double td0 = now_ms();
                         bool lookup_used = false;
-                        if (cap_k > 0 && req_lookup && lookup_gate.allow(model.opts().lookup_gate)) {
+                        if (lk_index_on) {
+                            // (H5-B: drafts up to --lookup-maxk, the window's rows permitting)
+                            const int lk_cap = std::min({lk_maxk > 0 ? std::min(lk_maxk, model.win_cap() - 1)
+                                                                     : ling::Model::kMaxWin - 1,
+                                                         rem - 1, std::max(0, think_rem - 1)});
+                            if (lk_cap > 0 && req_lookup && lookup_gate.allow(model.opts().lookup_gate)) {
+                                LING_PROF_SCOPE(Suffix);
+                                lk_index.sync_append(live_tokens);
+                                const int mg = model.opts().lookup_min_gram;
+                                const int L = lk_index.draft(live_tokens, cur_tok, lk_cap, lk_window,
+                                                             lk_maxk > 0 ? 64 : std::max(8, mg), lk_maxk > 0 ? 256 : 0,
+                                                             drafts);
+                                if (lk_maxk > 0 && L > 0)
+                                    drafts.resize(std::min(drafts.size(), (size_t) ling::spec::adaptive_k(L, lk_maxk)));
+                                lookup_used = !drafts.empty();
+                            }
+                        } else if (cap_k > 0 && req_lookup && lookup_gate.allow(model.opts().lookup_gate)) {
                             LING_PROF_SCOPE(Suffix);
                             ling::spec::suffix_draft(live_tokens, cur_tok, cap_k, model.opts().lookup_min_gram, drafts);
                             lookup_used = !drafts.empty();
@@ -1709,7 +1741,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                             alive = emit_token(cur_tok);
                             continue;
                         }
-                        int win_toks[ling::Model::kMaxWin];
+                        int win_toks[ling::Model::kMaxWinCap];
                         win_toks[0] = cur_tok;
                         for (int i = 0; i < K; ++i) win_toks[1 + i] = drafts[(size_t) i];
                         const int W = 1 + K;
@@ -1723,7 +1755,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                             wlogits = model.step_window(win_toks, W, pos);
                         }
                         if (r.temperature <= 0.0f) {
-                            int pred[ling::Model::kMaxWin];
+                            int pred[ling::Model::kMaxWinCap];
                             model.argmax_rows(wlogits, W, pred);
                             while (kept < K && pred[kept] == drafts[(size_t) kept]) ++kept;
                             bonus_tok = pred[kept];
@@ -1863,7 +1895,7 @@ static void print_usage(FILE* f) {
                  "          [--warm-min-tokens N] [--warm-blend F] [--promo-hyst F] [--promo-margin F] [--promo-decay F]\n"
                  "          [--promo-budget N] [--profile-out PATH [--profile-save-every N] [--profile-accumulate TOKENS]] [--profile-readonly]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop] [--sampling host|gpu]\n"
-                 "          [--mtp-catchup full|kv] [--mtp-window N] [--lookup-min-gram 2..16] [--lookup-gate on|off] [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
+                 "          [--mtp-catchup full|kv] [--mtp-window N] [--lookup-min-gram 2..16] [--lookup-gate on|off] [--lookup-window N|all] [--lookup-maxk 1..7] [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
                  "          [--restore-dir DIR [--restore-dir-max-mb N]] [--restore-ram-mib N] [--restore-dedup] [--onepass-cuts] [--lane-graph]\n"
                  "(docs/LING.md: setting it up and its options)\n");
@@ -1965,7 +1997,8 @@ int main(int argc, char** argv) {
                 spec_k = -1;
                 opt.load_mtp = true;
             } else {
-                spec_k = std::max(0, std::min(ling::Model::kMaxWin - 1, std::atoi(v.c_str())));
+                // (up to 7 here; the window's rows cap it below - 3 unless --lookup-maxk above 3 sized them for 8)
+                spec_k = std::max(0, std::min(ling::Model::kMaxWinCap - 1, std::atoi(v.c_str())));
                 if (spec_k > 0) opt.load_mtp = true;
             }
         } else if (a == "--draft-floor") {
@@ -2098,6 +2131,26 @@ int main(int argc, char** argv) {
             size_t used = 0; long n = std::stol(v, &used);
             if (used != v.size() || n < 2 || n > 16) throw std::runtime_error("invalid --lookup-min-gram " + v);
             opt.lookup_min_gram = (int) n;
+        } else if (a == "--lookup-window") {
+            const std::string v = val("--lookup-window");
+            if (v == "all") {
+                opt.lookup_window = 0;
+            } else {
+                size_t used = 0;
+                long n = -1;
+                try { n = std::stol(v, &used); } catch (...) { used = 0; }
+                if (used != v.size() || n < 16 || n > (1L << 30)) throw std::runtime_error("invalid --lookup-window " + v);
+                opt.lookup_window = (int) n;
+            }
+        } else if (a == "--lookup-maxk") {
+            const std::string v = val("--lookup-maxk");
+            size_t used = 0;
+            long n = -1;
+            try { n = std::stol(v, &used); } catch (...) { used = 0; }
+            if (used != v.size() || n < 1 || n > ling::Model::kMaxWinCap - 1)
+                throw std::runtime_error("invalid --lookup-maxk " + v);
+            opt.lookup_maxk = (int) n;
+            opt.win_cap = n > ling::Model::kMaxWin - 1 ? ling::Model::kMaxWinCap : ling::Model::kMaxWin;
         } else if (a == "--lookup-gate") {
             const std::string v = val("--lookup-gate");
             if (v == "on") opt.lookup_gate = true;
@@ -2123,6 +2176,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-stop") no_stop = true;
         else throw std::runtime_error("unknown argument " + a);
     }
+    spec_k = std::min(spec_k, opt.win_cap - 1);   // (default rows 4: --spec-k 0..3 as before)
     } catch (const std::exception& e) {
         std::fprintf(stderr, "maya-ling: %s\n", e.what());
         print_usage(stderr);
@@ -2388,7 +2442,7 @@ int main(int argc, char** argv) {
                         want_k = std::min(max_k_lim, base_k + (streak >= 2 ? 1 : 0));
                     }
                 }
-                want_k = std::min(want_k, std::min(ling::Model::kMaxWin - 1, rem - 1));
+                want_k = std::min(want_k, std::min(model.win_cap() - 1, rem - 1));
                 drafts.clear();
                 if (want_k > 0) {
                     model.mtp_draft(cur_tok, pos, want_k, draft_floor, drafts, confs, f0);
@@ -2403,13 +2457,13 @@ int main(int argc, char** argv) {
                     ++spec_steps;
                     continue;
                 }
-                int win_toks[ling::Model::kMaxWin];
+                int win_toks[ling::Model::kMaxWinCap];
                 win_toks[0] = cur_tok;
                 for (int i = 0; i < K; ++i) win_toks[1 + i] = drafts[(size_t) i];
                 const int W = 1 + K;
                 const float* wlogits = model.step_window(win_toks, W, pos);
 
-                int pred[ling::Model::kMaxWin];
+                int pred[ling::Model::kMaxWinCap];
                 if (temp <= 0.0f) {
                     model.argmax_rows(wlogits, W, pred);
                 } else {

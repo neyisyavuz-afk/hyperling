@@ -204,13 +204,20 @@ void kda_rec_window_q8(const float* q, const float* k, const float* v, const flo
 void kda_commit_window(const float* k, const float* v, const float* g1, const float* beta_raw, float* state,
                        const float* state_tmp, int a, int W, int n_head, int head_dim, cudaStream_t s);
 
-/// Pack routing outputs for a window W <= 4 into one contiguous device struct for single D2H transfer in kCpu mode.
+/// Pack routing outputs for a window into one contiguous block for single D2H transfer in kCpu mode: three arrays of
+/// `cap` entries each - ids, then w, then who.  cap 32 (windows of 4 rows of 8 entries: the layout and size as
+/// before) or 64 (H5-B: --lookup-maxk above 3, windows of 8 rows).
 struct RoutePackWin {
-    int ids[32];
-    float w[32];
-    int who[32];
+    static constexpr int kCapMax = 64;
+    static int cap_for(int win_rows) { return win_rows > 4 ? 64 : 32; }
+    static size_t bytes(int cap) { return (size_t) cap * 12u; }
+    int* ids;
+    float* w;
+    int* who;
+    RoutePackWin(void* p, int cap)
+        : ids((int*) p), w((float*) ((char*) p + (size_t) cap * 4u)), who((int*) ((char*) p + (size_t) cap * 8u)) {}
 };
-void pack_route_win_cpu(const int* ids, const float* w, const int* who, int n_ent, RoutePackWin* dst, cudaStream_t s);
+void pack_route_win_cpu(const int* ids, const float* w, const int* who, int n_ent, RoutePackWin dst, cudaStream_t s);
 
 // ---- part M: the lane doorbell (its protocol, host side: ling_lane_graph.hpp) ------------------------------
 //
@@ -221,7 +228,7 @@ void pack_route_win_cpu(const int* ids, const float* w, const int* who, int n_en
 /// Publishes `n_ent` route entries (ids / weights / who) into `pack` (mapped host memory, the slot's device alias)
 /// and rings `db`: the payload stores by every thread, a system fence each, then (thread 0) ack = 0, rows = 0, a
 /// fence, and seq = the next generation of `counter` (device memory, one word per slot).
-void lane_publish(const int* ids, const float* w, const int* who, int n_ent, RoutePackWin* pack,
+void lane_publish(const int* ids, const float* w, const int* who, int n_ent, RoutePackWin pack,
                   laneg::Doorbell* db, uint32_t* counter, cudaStream_t s);
 
 /// The card's half: a one-thread spin until `ack >= 1` (the lane's rows, or the watchdog's release).  `timeout_ns`
@@ -260,12 +267,14 @@ void set_step(int* d_step, int tok, int pos, int n_kv, int rope_delta, cudaStrea
 /// d_step: [tok, pos, n_kv, rope_delta]; on AMD (no tensor-core window kernel) set_step_win also writes each window
 /// row's own cache length at d_step[kStepWinCounts + i] (kStepInts in all), for the row-by-row MLA decode
 constexpr int kStepWinCounts = 4;
+constexpr int kStepWinMax = 8;   // a window's rows at most (Model::kMaxWinCap)
 #if defined(MAYA_USE_HIP)
-constexpr int kStepInts = 8;
+constexpr int kStepInts = kStepWinCounts + kStepWinMax;
 #else
 constexpr int kStepInts = 4;
 #endif
-void set_step_win(int* d_step, int* d_tok, int* d_pos, int t0, int t1, int t2, int t3, int W, int pos0, int rope_delta,
+/// tokens[0 .. W-1], W <= kStepWinMax
+void set_step_win(int* d_step, int* d_tok, int* d_pos, const int* tokens, int W, int pos0, int rope_delta,
                   cudaStream_t s);
 
 /// Per-256 Q8_K activation quantization matching maya::ds4::par::quant bit-for-bit (for --lane-parity / --repeatable).

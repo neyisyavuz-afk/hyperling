@@ -81,6 +81,12 @@ Nothing here is a fixed number for one machine: the setup reads the PC, and the 
   `--mtp-window N` restricts MTP attention to the last N rows (default 0, full context). `--lookup-min-gram N`
   sets the minimum lookup match length from 2 through 8 (default 2); `--lookup-gate on` pauses lookup when its
   acceptance EMA falls below 0.25 and probes again after 16 rounds (default off). Verification remains enabled.
+  `--lookup-window N|all` looks the match up in an index of the context's grams instead of scanning the last 16384
+  positions (`all`: the whole context; `16384` drafts exactly what the scan drafts). `--lookup-maxk N` (1 through 7)
+  takes the longest match (up to 64 tokens) and drafts clamp(L / 4, 3, N) tokens for a match of L; above 3 the verify
+  window's buffers are sized for 8 rows (some 30 to 45 MiB more VRAM, `--vram-ledger` shows them; the expert pool
+  takes what is left). Both off by default: the scan as before. The acceptance is the same exact rejection sampling
+  either way.
 - **The cache format**: FP16 rows by default. `--kv q8` in the config's arguments halves the cache (8-bit rows); the
   engine has no measured choice between the two yet.
 
