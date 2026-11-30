@@ -47,6 +47,20 @@ class Pieces(unittest.TestCase):
         u.latest = {"version": "1.0.17", "tag": "v1.0.17"}
         self.assertFalse(u.newer())
 
+    def test_hyperling_series_is_what_the_check_compares(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "VERSION").write_text("1.1.84\n")
+            self.assertEqual(U.release_version(d), "1.1.84")          # (plain Maya: its own VERSION)
+            (Path(d) / "HYPERLING_VERSION").write_text("0.1.0\n")
+            self.assertEqual(U.release_version(d), "0.1.0")           # (the fork: its own series)
+        u = U.Updater("0.1.0")
+        u.latest = {"version": "0.1.1", "tag": "v0.1.1"}
+        self.assertTrue(u.newer())
+        u.latest = {"version": "0.1.0", "tag": "v0.1.0"}
+        self.assertFalse(u.newer())
+        self.assertIsNone(U.vtuple("v1.1.84-hl.1"))                    # (why the fork does not tag that way)
+        self.assertTrue(U.vtuple("v0.1.0") < U.vtuple("1.1.84"))      # (... nor compares v0.1.0 with Maya's VERSION)
+
     def test_github_unreachable_is_said_and_retried_later(self):
         u = U.Updater("1.0.17")
         with mock.patch.object(U.urllib.request, "urlopen", side_effect=OSError("offline")):

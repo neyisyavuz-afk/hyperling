@@ -24,6 +24,19 @@ RETRY_AFTER = 10 * 60               # GitHub not reached: ask again after this
 TAG = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
 
+def release_version(root=ROOT) -> str | None:
+    """The version the update check compares with this repository's release tags: HYPERLING_VERSION (this fork's own
+    series, v0.1.0, v0.1.1, ...), else Maya's VERSION.  VERSION stays Maya's release the fork is based on."""
+    for name in ("HYPERLING_VERSION", "VERSION"):
+        try:
+            v = (Path(root) / name).read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if v:
+            return v
+    return None
+
+
 def vtuple(v):
     m = TAG.match(str(v or "").strip())
     return tuple(int(x) for x in m.groups()) if m else None
