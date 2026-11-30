@@ -3241,10 +3241,11 @@ class Service:
             raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "
                              "engine does - update Maya (./maya.sh --setup) if it is that one)")
 
-    def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
+    def render_ids(self, messages, tools, kwargs, suffix="", close_think=False) -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
-        template (or the suffix) writes are special tokens."""
+        template (or the suffix) writes are special tokens.  `close_think`: a prompt that ends in an open thinking
+        block gets "</think>" before the suffix (prepare: a required call on Ling's prompt as rendered with thinking)."""
         memo = prompt_memo_on()
         turn_mark("render_start")
         if memo:
@@ -3262,6 +3263,8 @@ class Service:
             # does not know means 'max'): with thinking off the answer was written inside an open <think>.  Close
             # it empty, the form the same template writes for a past turn that did not think.
             prompt += "</think>"
+        if close_think and self._opens_thinking(prompt):
+            suffix = "</think>" + suffix
         if memo and not suffix and self._prompt_memo.usable():
             ids = self._prompt_memo.encode(prompt, changed)
             turn_mark("encoded")
@@ -4280,7 +4283,8 @@ class Service:
     def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
-        starts the answer with the call's opening, thinking off; that text goes back in kwargs["_prefill"] for run().
+        starts the answer with the call's opening, thinking off (Ling: in the prefill only, its prompt stays the free
+        request's); that text goes back in kwargs["_prefill"] for run().
         With the loop guard (`guard`, else the server's) a tool call the model keeps making with the same result gets
         a note after that result (_tool_repeat); one it made again after TOOL_NUDGES such notes is blocked in this
         answer (kwargs["_blocked"] for run(), _block_suffixes); and in a conversation that repeats itself an answer
@@ -4297,7 +4301,14 @@ class Service:
             messages = self._collapse(messages) + noted[len(messages):]
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
-        if force is not None and tools:
+        # Ling-3.2-air writes its thinking switch into the SYSTEM block ("detailed thinking on|off", after the tools):
+        # thinking off there would change the prompt from that point on, and a required call (an agent's notes turn
+        # on the same conversation) would read the whole context again instead of going on from the live state.  Its
+        # prompt is rendered as the request's own (the same ids as a free request up to the generation prompt); only
+        # the prefill closes the thinking ("</think>" before the call's opening, as the template writes a past turn
+        # that did not think - render_ids, close_think) and the answer is read with thinking off
+        keep_think = force is not None and bool(tools) and getattr(self.template, "ling", False)
+        if force is not None and tools and not keep_think:
             kwargs["enable_thinking"] = False
         own_level = kwargs.get("reasoning_effort")  # (the request's own level, before the run config's below)
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
@@ -4350,7 +4361,8 @@ class Service:
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
             messages = hy4_tool_pictures_noted(messages)   # (a tool result's picture: a text note, not a 400)
-        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
+        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill,   # (Qwen3.x: the model's own ids)
+                                               close_think=keep_think))
         self.embeddings.path = None
         media = media_of(messages)
         if media and self.text_only() and getattr(self.template, "glm_dsa", False) and \
@@ -4509,7 +4521,7 @@ class Service:
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
-        thinking = kwargs.get("enable_thinking", True) is not False
+        thinking = kwargs.get("enable_thinking", True) is not False and not keep_think
         if thinking and self.think_end_id is not None:
             # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
             # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
