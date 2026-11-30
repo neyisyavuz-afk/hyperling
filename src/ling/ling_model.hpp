@@ -95,6 +95,8 @@ struct Options {
     bool use_graph = true;           // CUDA graph for single-token / windowed decode
     bool cache_warm = true;          // warm VRAM expert cache from prompt routing frequencies
     bool no_promo = false;           // disable per-token async VRAM promotions (for isolated placement checks)
+    bool onepass_cuts = false;       // --onepass-cuts: the serve loop's restore points are copied out inside one prefill
+                                     // pass (same chunks as the cut-by-cut calls) instead of one prefill call per cut
     bool host_sparse = false;        // --host-sparse: a RAM-tier layer keeps only its experts outside VRAM in RAM
                                      // (plus one spare slot); a VRAM expert that is evicted is copied back from VRAM
     int promote_async = 0;           // --promote-async N: a CPU-lane promotion is copied into one of N spare VRAM
@@ -208,8 +210,21 @@ public:
 
     using KdaSnapshot = sys::RestoreSnapshotData;
     const sys::RestoreExpect& restore_expect() const { return restore_expect_; }
+    // A restore point inside one prefill pass (--onepass-cuts): `rel` is its position relative to the call's first
+    // token; with `want` every KDA layer's state and conv state are copied out after the chunk that ends there
+    // (`taken` once the whole pass ran). Its MLA rows need no copy: rows below the cut are final in the cache.
+    struct CutCapture {
+        int rel = 0;
+        bool want = false;
+        bool taken = false;
+        int rope_delta = 0;
+        std::vector<std::vector<float>> states, convs;
+    };
+    // Whether the next prefill can take cuts: the batched path, no image in it and no M-RoPE offset
+    bool prefill_cuts_ok() const;
+    // With `from`: the KDA states are taken (moved) from a capture instead of read from the live layers
     void save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
-                           const std::vector<std::pair<int64_t, uint64_t>>& pics) const;
+                           const std::vector<std::pair<int64_t, uint64_t>>& pics, CutCapture* from = nullptr) const;
     void restore_kda_snapshot(const KdaSnapshot& snap);
     bool save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const;
     bool load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& out,
@@ -222,7 +237,7 @@ public:
 
     const float* prefill(const int* tokens, int n, int pos0, std::vector<float>* all_logits_host = nullptr,
                          const std::function<bool(int, int)>& on_progress = nullptr,
-                         const std::atomic<bool>* stop_flag = nullptr);
+                         const std::atomic<bool>* stop_flag = nullptr, std::vector<CutCapture>* cut_caps = nullptr);
 
     const float* mtp_step(const float* h_nextn_dev, int next_token, int pos);
 

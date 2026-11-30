@@ -36,6 +36,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "ling_cuts.hpp"
 
 static int g_fail = 0;
 #define EXPECT(cond, msg, ...)                                                                    \
@@ -1537,6 +1538,148 @@ static void test_mla_dec_split_plan() {
     std::printf("PASS test_mla_dec_split_plan (default/auto splits, emulation err %.2e)\n", worst);
 }
 
+// --onepass-cuts (ling_cuts.hpp): the chunks are exactly those of the cut-by-cut calls, every cut is a chunk end,
+// blocks hold whole chunks within B_max and are as few as an ordered packing allows; no cuts = a plain call
+static void check_plan_invariants(const ling::cuts::Plan& p, int n, const std::vector<int>& cuts, int P, int B_max,
+                                  const char* tag) {
+    const int cap = std::max(P, B_max);
+    const std::vector<int> kept = ling::cuts::normalize(cuts, n);
+    EXPECT(p.ok, "%s: plan ok", tag);
+    if (kept.empty()) {
+        const ling::cuts::Plan pl = ling::cuts::plain(n, P, B_max);
+        EXPECT(p.chunks == pl.chunks && p.blocks.size() == pl.blocks.size(), "%s: no cuts = plain call", tag);
+    } else {
+        EXPECT(p.chunks == ling::cuts::multi_call_chunks(n, kept, P), "%s: chunks = the cut-by-cut calls' chunks", tag);
+    }
+    int pos = 0;
+    for (const auto& ch : p.chunks) {
+        EXPECT(ch.off == pos && ch.len >= 1 && ch.len <= P, "%s: chunk at %d len %d (P %d)", tag, ch.off, ch.len, P);
+        pos += ch.len;
+    }
+    EXPECT(pos == n, "%s: chunks cover %d of %d", tag, pos, n);
+    int bpos = 0, cnext = 0;
+    for (const auto& b : p.blocks) {
+        EXPECT(b.off == bpos && b.len >= 1 && b.len <= cap, "%s: block at %d len %d (cap %d)", tag, b.off, b.len, cap);
+        EXPECT(b.c0 == cnext && b.c1 > b.c0, "%s: block chunks [%d,%d) follow %d", tag, b.c0, b.c1, cnext);
+        int sum = 0;
+        for (int ci = b.c0; ci < b.c1 && ci < (int) p.chunks.size(); ++ci) sum += p.chunks[(size_t) ci].len;
+        EXPECT(sum == b.len && p.chunks[(size_t) b.c0].off == b.off, "%s: block = whole chunks", tag);
+        bpos += b.len;
+        cnext = b.c1;
+    }
+    EXPECT(bpos == n && cnext == (int) p.chunks.size(), "%s: blocks cover all", tag);
+    EXPECT(p.cuts == kept && p.cut_chunk.size() == kept.size(), "%s: every cut has its chunk", tag);
+    for (size_t k = 0; k < p.cut_chunk.size() && k < kept.size(); ++k) {
+        const auto& ch = p.chunks[(size_t) p.cut_chunk[k]];
+        EXPECT(ch.off + ch.len == kept[k], "%s: cut %d ends chunk %d", tag, kept[k], p.cut_chunk[k]);
+    }
+    // fewest blocks an ordered packing of these chunks can have (DP) - next-fit must reach it
+    if (!kept.empty() && p.chunks.size() <= 400) {
+        const size_t m = p.chunks.size();
+        std::vector<int> best(m + 1, 1 << 30);
+        best[0] = 0;
+        for (size_t i = 1; i <= m; ++i) {
+            int sum = 0;
+            for (size_t j = i; j-- > 0;) {
+                sum += p.chunks[j].len;
+                if (sum > cap) break;
+                best[i] = std::min(best[i], best[j] + 1);
+            }
+        }
+        EXPECT((int) p.blocks.size() == best[m], "%s: %zu blocks, fewest possible %d", tag, p.blocks.size(), best[m]);
+    }
+    const int lower = (n + cap - 1) / cap;
+    EXPECT((int) p.blocks.size() >= lower && (int) p.blocks.size() <= lower + (int) kept.size(),
+           "%s: %zu blocks within [%d, %d]", tag, p.blocks.size(), lower, lower + (int) kept.size());
+}
+
+static void test_onepass_cut_plan() {
+    using namespace ling::cuts;
+    // 1. no cuts: the plain call's layout (blocks of B_max, chunks of P from each block start)
+    {
+        const Plan p = plan(37000, {}, 2048, 16384);
+        EXPECT(p.ok && p.blocks.size() == 3 && p.blocks[2].off == 32768 && p.blocks[2].len == 4232, "plain blocks");
+        EXPECT(p.chunks.size() == 8 + 8 + 3 && p.chunks.back().off == 36864 && p.chunks.back().len == 136, "plain chunks");
+        check_plan_invariants(p, 37000, {}, 2048, 16384, "plain");
+        const Plan q = plan(37000, {0, 37000, -5, 90000}, 2048, 16384);   // only out-of-range cuts: plain too
+        EXPECT(q.chunks == p.chunks && q.cuts.empty(), "out-of-range cuts dropped");
+    }
+    // 2. the logged turn: 3,687 new tokens, cuts at 1,849 and 3,175 (three calls 1849/1326/512 before) -> one block
+    {
+        const Plan p = plan(3687, {1849, 3175}, 2048, 4096);
+        check_plan_invariants(p, 3687, {1849, 3175}, 2048, 4096, "turn3687");
+        EXPECT(p.blocks.size() == 1 && p.chunks.size() == 3, "turn3687: 1 block, 3 chunks (got %zu/%zu)", p.blocks.size(),
+               p.chunks.size());
+        EXPECT(p.chunks[0].len == 1849 && p.chunks[1].len == 1326 && p.chunks[2].len == 512, "turn3687 chunk sizes");
+        EXPECT(p.cut_chunk.size() == 2 && p.cut_chunk[0] == 0 && p.cut_chunk[1] == 1, "turn3687 cut chunks");
+        const Plan small = plan(3687, {1849, 3175}, 2048, 2048);   // B_max = P (no borrowed VRAM): 1849 | 1326+512
+        check_plan_invariants(small, 3687, {1849, 3175}, 2048, 2048, "turn3687-P");
+        EXPECT(small.blocks.size() == 2 && small.blocks[1].len == 1838, "turn3687-P: 2 blocks");
+    }
+    // 3. serve cuts of a cold 70k prompt with shared start, tail and every 16K, as the serve loop builds them
+    {
+        const std::vector<size_t> sc = serve_cuts(1000, 70000, 1500, 69000, {40000, 1500, 500, 70000});
+        const std::vector<size_t> want = {1500, 16384, 32768, 40000, 49152, 65536, 69000};
+        EXPECT(sc == want, "serve_cuts sorted/unique/inside (got %zu)", sc.size());
+        EXPECT(serve_cuts(0, 100, 0, 0, {}).empty(), "no marks, short prompt: no cut");
+        EXPECT(serve_cuts(16384, 16385, 0, 0, {}).empty(), "cut at the reused end is not a cut");
+        std::vector<int> rel;
+        for (size_t c : sc) rel.push_back((int) (c - 1000));
+        const int n = 69000;
+        const Plan p = plan(n, rel, 2048, 16384);
+        check_plan_invariants(p, n, rel, 2048, 16384, "cold70k");
+        // the cut-by-cut way: 8 calls; here one call with as many blocks as the packing needs
+        EXPECT(p.blocks.size() <= 8, "cold70k: %zu blocks (8 calls before)", p.blocks.size());
+    }
+    // 4. a cut inside a chunk of the plain layout: the chunk is split there (chunk boundaries start at each segment)
+    {
+        const Plan p = plan(5000, {100}, 2048, 8192);
+        check_plan_invariants(p, 5000, {100}, 2048, 8192, "early");
+        EXPECT(p.chunks.size() == 4 && p.chunks[0].len == 100 && p.chunks[1].off == 100 && p.chunks[1].len == 2048 &&
+                   p.chunks[3].len == 804,
+               "early cut chunks");
+        const Plan q = plan(5000, {100, 100, 4999}, 2048, 1024);   // duplicate cut; B_max < P is read as P
+        check_plan_invariants(q, 5000, {100, 100, 4999}, 2048, 1024, "dup");
+        EXPECT(q.cuts.size() == 2 && q.chunks.back().len == 1 && q.chunks.back().off == 4999, "dup/last-token cut");
+    }
+    // 5. fuzz: random prompts, cuts, chunk and block caps
+    {
+        uint64_t st = 0x9E3779B97F4A7C15ull;
+        auto rnd = [&](int m) {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            return (int) (st % (uint64_t) m);
+        };
+        const int Ps[] = {16, 64, 512, 2048};
+        for (int it = 0; it < 400; ++it) {
+            const int P = Ps[rnd(4)];
+            const int B_max = P << rnd(4);
+            const int n = 1 + rnd(40000);
+            std::vector<int> cuts;
+            const int nc = rnd(7);
+            for (int k = 0; k < nc; ++k) cuts.push_back(rnd(n + 10) - 5);
+            char tag[64];
+            std::snprintf(tag, sizeof tag, "fuzz%d", it);
+            check_plan_invariants(plan(n, cuts, P, B_max), n, cuts, P, B_max, tag);
+        }
+    }
+    // 6. capture only what can be kept; the RAM the copies hold until the pass ends
+    {
+        EXPECT(!want_capture(true, 1, 0, false), "RAM ring off, no disk: no copy");
+        EXPECT(want_capture(false, 0, 0, true), "disk restore points: copy");
+        EXPECT(want_capture(true, 80u << 20, 2048ull << 20, false), "within the budget: copy");
+        EXPECT(!want_capture(true, 3000ull << 20, 2048ull << 20, false), "over the budget: no copy");
+        EXPECT(!want_capture(false, 0, 2048ull << 20, false), "no estimate: no copy");
+        const uint64_t b = capture_bytes(3, 35, 32ull * 128 * 128, 3ull * 4096 * 3);
+        EXPECT(b == 3ull * 35 * (32ull * 128 * 128 + 3ull * 4096 * 3) * 4, "capture bytes");
+    }
+    std::printf("PASS test_onepass_cut_plan\n");
+}
+
+
+
+
 int main() {
     test_expert_slot_order_regression();
     test_ram_snapshot_restore_decision();
@@ -1557,6 +1700,7 @@ int main() {
     test_numa_helpers();
     test_direct_reader();
     test_os_layer();
+    test_onepass_cut_plan();
     if (g_fail != 0) {
         std::fprintf(stderr, "ling_unit_test: %d failure(s)\n", g_fail);
         return 1;

@@ -2,6 +2,7 @@
 // double-buffered batched prefill (KDA + MLA WMMA + grouped MoE), multi-GPU layer split, and optional MTP block.
 #include "ling_model.hpp"
 
+#include "ling_cuts.hpp"
 #include "ling_dense.hpp"
 #include "ling_kernels.cuh"
 #include "ling_kv_reuse.hpp"
@@ -3807,9 +3808,11 @@ void Model::kv_reuse_begin(int pos0, int n, bool mtp_device_stage) {
 
 const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<float>* all_logits_host,
                             const std::function<bool(int, int)>& on_progress,
-                            const std::atomic<bool>* stop_flag) {
+                            const std::atomic<bool>* stop_flag, std::vector<CutCapture>* cut_caps) {
     wait_warmup();
     if (n <= 0) throw std::runtime_error("prefill: empty prompt");
+    if (cut_caps != nullptr && !cut_caps->empty() && (!prefill_cuts_ok() || all_logits_host != nullptr))
+        throw std::logic_error("prefill: cuts need the batched path without images or all-logits output");
     for (int i = 0; i < n; ++i) check_token_id(tokens[i], "prefill");
     promo_async_switch(true);   // (before the prompt reads and re-plans the slot tables)
     for (auto& l : layers_) {
@@ -4023,7 +4026,56 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         }
     }
 
-    const int n_blocks = (n + B_max - 1) / B_max;
+    // The macro blocks and attention chunks. Without cuts: blocks of B_max, chunks of P (a plain call). With cuts
+    // (--onepass-cuts): each segment between two cuts chunked from its own start, as the cut-by-cut calls did, so KDA
+    // and MLA see the same chunk boundaries; blocks packed from whole chunks (ling_cuts.hpp).
+    std::vector<int> cut_rel;
+    if (cut_caps != nullptr)
+        for (const auto& cc : *cut_caps) cut_rel.push_back(cc.rel);
+    const cuts::Plan lay = cut_rel.empty() ? cuts::plain(n, P, B_max) : cuts::plan(n, cut_rel, P, B_max);
+    if (!lay.ok || lay.blocks.empty()) throw std::logic_error("prefill: no chunk plan");
+    // chunk index -> capture to fill after it (-1: none); KDA layer -> its index among the KDA layers
+    std::vector<int> chunk_cap(lay.chunks.size(), -1);
+    std::vector<int> kda_idx((size_t) c.n_layers, -1);
+    const size_t cap_st_elems = (size_t) c.n_head * (size_t) c.kda_head * (size_t) c.kda_head;
+    const size_t cap_cs_elems = (size_t) 3 * (size_t) c.d_inner() * (size_t) (c.d_conv - 1);
+    if (cut_caps != nullptr && !cut_caps->empty()) {
+        int nk = 0;
+        for (int il = 0; il < c.n_layers; ++il)
+            if (layers_[(size_t) il].kda) kda_idx[(size_t) il] = nk++;
+        for (auto& cc : *cut_caps) {
+            cc.taken = false;
+            cc.rope_delta = rope_delta_;
+            cc.states.clear();
+            cc.convs.clear();
+        }
+        for (size_t k = 0; k < lay.cuts.size(); ++k) {
+            for (size_t ci = 0; ci < cut_caps->size(); ++ci) {
+                CutCapture& cc = (*cut_caps)[ci];
+                if (cc.rel != lay.cuts[k]) continue;
+                if (cc.want && nk > 0) {
+                    cc.states.assign((size_t) nk, std::vector<float>(cap_st_elems));
+                    cc.convs.assign((size_t) nk, std::vector<float>(cap_cs_elems));
+                    chunk_cap[(size_t) lay.cut_chunk[k]] = (int) ci;
+                }
+                break;   // (a repeated position is one cut; its later entries stay empty and are never taken)
+            }
+        }
+    }
+    // After the chunk that ends at a cut: this KDA layer's state as it stands there (a pageable copy on the layer's
+    // stream: it returns once the copy is done, so the next chunk cannot overwrite it first)
+    auto capture_kda = [&](Gpu& gp, const Layer& l, int il, int ci) {
+        const int k = chunk_cap[(size_t) ci];
+        if (k < 0) return;
+        CutCapture& cc = (*cut_caps)[(size_t) k];
+        const int ki = kda_idx[(size_t) il];
+        CK(cudaMemcpyAsync(cc.states[(size_t) ki].data(), l.state, cap_st_elems * sizeof(float), cudaMemcpyDeviceToHost,
+                           gp.s));
+        CK(cudaMemcpyAsync(cc.convs[(size_t) ki].data(), l.conv_state, cap_cs_elems * sizeof(float),
+                           cudaMemcpyDeviceToHost, gp.s));
+    };
+
+    const int n_blocks = (int) lay.blocks.size();
     const bool use_stage_pipe = (ngpu >= 2 && n_blocks >= 2 && has_pipe_x && all_logits_host == nullptr && !o_.ep_prefill);
 
     // The drafter's prompt catch-up (blk.42's latent cache over the prompt): a macro block hands its token pairs
@@ -4066,8 +4118,10 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         prompt_bufs.host = true;
     }
 
-    auto run_gpu_stage = [&](int gi, int off, int B, bool is_last, float* x_buf) {
+    auto run_gpu_stage = [&](int gi, int blk, bool is_last, float* x_buf) {
         Gpu& gp = gpus_[(size_t) gi];
+        const cuts::Block& bl = lay.blocks[(size_t) blk];
+        const int off = bl.off, B = bl.len;
         std::vector<MacroBufs> local_mb = mbufs;
         local_mb[(size_t) gi].x = x_buf;
         const int cp0 = pos0 + off;
@@ -4098,16 +4152,20 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         for (int il = gp.l0; il < gp.l1; ++il) {
             Layer& l = layers_[(size_t) il];
             set_dev(gp.dev);
-            for (int t0 = 0; t0 < B; t0 += P) {
-                const int T = std::min(P, B - t0);
+            for (int ci = bl.c0; ci < bl.c1; ++ci) {
+                const int t0 = lay.chunks[(size_t) ci].off - off;
+                const int T = lay.chunks[(size_t) ci].len;
                 float* x_t = x_buf + (size_t) t0 * E;
                 hy::rmsnorm(x_t, (size_t) E, T, E, l.attn_norm, c.eps, gp.pf_cur, (size_t) E, gp.s);
-                if (l.kda) kda_prefill(gp, l, T, x_t);
-                else mla_prefill(gp, l, T, cp0 + t0, x_t, use_mrope ? (gp.d_mrope_pos + (cp0 - pos0) + t0) : nullptr, use_mrope ? n : 0);
+                if (l.kda) {
+                    kda_prefill(gp, l, T, x_t);
+                    capture_kda(gp, l, il, ci);
+                } else mla_prefill(gp, l, T, cp0 + t0, x_t, use_mrope ? (gp.d_mrope_pos + (cp0 - pos0) + t0) : nullptr, use_mrope ? n : 0);
             }
             if (il < c.n_dense_lead) {
-                for (int t0 = 0; t0 < B; t0 += P) {
-                    const int T = std::min(P, B - t0);
+                for (int ci = bl.c0; ci < bl.c1; ++ci) {
+                    const int t0 = lay.chunks[(size_t) ci].off - off;
+                    const int T = lay.chunks[(size_t) ci].len;
                     float* x_t = x_buf + (size_t) t0 * E;
                     hy::rmsnorm(x_t, (size_t) E, T, E, l.ffn_norm, c.eps, gp.pf_cur, (size_t) E, gp.s);
                     ffn_dense_prefill(gp, l, il, T, x_t);
@@ -4185,8 +4243,8 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                 for (int blk = 0; blk < n_blocks; ++blk) {
                     if (check_stop()) break;
                     const int slot = blk & 1;
-                    const int off = blk * B_max;
-                    const int B = std::min(B_max, n - off);
+                    const int off = lay.blocks[(size_t) blk].off;
+                    const int B = lay.blocks[(size_t) blk].len;
                     const bool is_last = (blk + 1 == n_blocks);
 
                     if (gi > 0) {
@@ -4201,7 +4259,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                         if (check_stop()) break;
                     }
 
-                    run_gpu_stage(gi, off, B, is_last, x_slots[slot]);
+                    run_gpu_stage(gi, blk, is_last, x_slots[slot]);
                     if (check_stop()) break;
                     if (gi == ngpu - 1 && on_progress) {
                         set_dev(gpus_.back().dev);
@@ -4286,9 +4344,10 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         if (all_logits_host != nullptr) row_tmp.resize((size_t) c_.vocab);
 
         bool nonpipe_abort = false;
-        for (int off = 0; off < n && !nonpipe_abort; off += B_max) {
-            const int B = std::min(B_max, n - off);
-            const bool is_last = (off + B == n);
+        for (int blk = 0; blk < n_blocks && !nonpipe_abort; ++blk) {
+            const int off = lay.blocks[(size_t) blk].off;
+            const int B = lay.blocks[(size_t) blk].len;
+            const bool is_last = (blk + 1 == n_blocks);
             for (int gi = 0; gi < ngpu; ++gi) {
                 if (stop_flag != nullptr && stop_flag->load(std::memory_order_relaxed)) {
                     nonpipe_abort = true;
@@ -4297,7 +4356,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                 if (gi > 0) {
                     transfer_buf(gi - 1, gi, mbufs[(size_t) (gi - 1)].x, mbufs[(size_t) gi].x, (size_t) B * E);
                 }
-                run_gpu_stage(gi, off, B, is_last, mbufs[(size_t) gi].x);
+                run_gpu_stage(gi, blk, is_last, mbufs[(size_t) gi].x);
                 if (stop_flag != nullptr && stop_flag->load(std::memory_order_relaxed)) {
                     nonpipe_abort = true;
                     break;
@@ -4403,6 +4462,8 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         return nullptr;
     }
     check_route_and_fault("prefill");
+    if (cut_caps != nullptr)
+        for (auto& cc : *cut_caps) cc.taken = cc.want && !cc.states.empty();
     if (mtp_loaded_) {
         if ((int) mtp_tokens_.size() < pos0 + n) mtp_tokens_.resize((size_t) (pos0 + n), 0);
         for (int i = 0; i < n; ++i) mtp_tokens_[(size_t) (pos0 + i)] = tokens[i];
@@ -5348,8 +5409,12 @@ size_t Model::kda_snapshot_bytes() const {
     return n_kda * (st_elems + cs_elems) * sizeof(float);
 }
 
+bool Model::prefill_cuts_ok() const {
+    return !gpus_.empty() && o_.prefill_chunk > 1 && o_.seam_dir.empty() && images_.empty() && rope_delta_ == 0;
+}
+
 void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
-                              const std::vector<std::pair<int64_t, uint64_t>>& pics) const {
+                              const std::vector<std::pair<int64_t, uint64_t>>& pics, CutCapture* from) const {
     const Config& c = c_;
     const size_t st_elems = (size_t) c.n_head * (size_t) c.kda_head * (size_t) c.kda_head;
     const size_t cs_elems = (size_t) 3 * (size_t) c.d_inner() * (size_t) (c.d_conv - 1);
@@ -5358,8 +5423,12 @@ void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
     const size_t n_tok = tokens.size();
     snap.tokens = tokens;
     snap.pics = pics;
-    snap.rope_delta = rope_delta_;
+    snap.rope_delta = from != nullptr ? from->rope_delta : rope_delta_;
     snap.kv_q8 = o_.kv_q8;
+    size_t ki = 0;
+    if (from != nullptr && (!from->taken || from->states.size() != restore_expect_.n_kda_layers ||
+                            from->convs.size() != restore_expect_.n_kda_layers))
+        throw std::logic_error("save_kda_snapshot: incomplete cut capture");
     snap.states.clear();
     snap.convs.clear();
     snap.mla_lat.clear();
@@ -5368,7 +5437,12 @@ void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
         const Layer& l = layers_[(size_t) il];
         const Gpu& gp = gpus_[(size_t) l.dev_idx];
         cudaSetDevice(gp.dev);
-        if (l.kda) {
+        if (l.kda && from != nullptr) {
+            // (copied out during the pass, after the chunk that ends at this cut)
+            snap.states.push_back(std::move(from->states[ki]));
+            snap.convs.push_back(std::move(from->convs[ki]));
+            ++ki;
+        } else if (l.kda) {
             std::vector<float> sv(st_elems), cv(cs_elems);
             CK(cudaMemcpyAsync(sv.data(), l.state, st_elems * sizeof(float), cudaMemcpyDeviceToHost, gp.s));
             CK(cudaMemcpyAsync(cv.data(), l.conv_state, cs_elems * sizeof(float), cudaMemcpyDeviceToHost, gp.s));

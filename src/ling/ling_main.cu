@@ -10,6 +10,7 @@
 #include <fstream>
 #include <cstring>
 // src/ling/ling_main.cu - maya-ling CLI for Ling-3.2-air (bailingmoe3).
+#include "ling_cuts.hpp"
 #include "ling_drafting.hpp"
 #include "ling_model.hpp"
 #include "ling_parity.hpp"
@@ -943,8 +944,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         return fa == fb;
     };
 
+    // `cap`: the KDA states were copied out during a one-pass prefill (--onepass-cuts) instead of being read now
     auto push_snap = [&](const std::vector<int>& toks, const std::vector<std::pair<int64_t, uint64_t>>& pics,
-                         bool persist_disk) {
+                         bool persist_disk, ling::Model::CutCapture* cap = nullptr) {
         if (toks.size() < 8) return;
         for (const auto& s : snaps) {
             if (s.tokens.size() == toks.size() && s.tokens == toks && s.pics == pics) return;
@@ -966,7 +968,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         }
         if (!admitted && !to_disk) return;
         ling::Model::KdaSnapshot sp;
-        model.save_kda_snapshot(sp, toks, pics);   // (always with the MLA rows)
+        model.save_kda_snapshot(sp, toks, pics, cap);   // (always with the MLA rows)
         if (to_disk) {
             std::string serr;
             if (!model.save_restore_disk(sp, rdir, serr) && !serr.empty()) {
@@ -1160,56 +1162,86 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
 
         // Build restore-point cut positions within the unread part of the prompt:
         // shared start (system+tools), explicit marks, last user turn (tail), and every 16K tokens.
-        std::vector<size_t> cuts;
-        auto add_cut = [&](size_t cpos) {
-            if (cpos > reused && cpos < r.ids.size()) cuts.push_back(cpos);
-        };
-        if (r.shared_mark > 0) add_cut(r.shared_mark);
-        if (r.tail_mark > 0) add_cut(r.tail_mark);
-        for (size_t mk : r.marks) add_cut(mk);
-        for (size_t ck = 16384; ck < r.ids.size(); ck += 16384) add_cut(ck);
-        std::sort(cuts.begin(), cuts.end());
-        cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+        const std::vector<size_t> inner_cuts =
+            ling::cuts::serve_cuts(reused, r.ids.size(), r.shared_mark, r.tail_mark, r.marks);
+        std::vector<size_t> cuts = inner_cuts;
         cuts.push_back(r.ids.size());
+        auto persist_cut = [&](size_t seg_end) {
+            return seg_end == r.shared_mark || seg_end == r.tail_mark || (seg_end % 16384 == 0) ||
+                   std::find(r.marks.begin(), r.marks.end(), seg_end) != r.marks.end();
+        };
+        auto pics_before = [&](size_t seg_end) {
+            std::vector<std::pair<int64_t, uint64_t>> pp_out;
+            for (const auto& pp : req_pic_sig) if ((size_t) pp.first < seg_end) pp_out.push_back(pp);
+            return pp_out;
+        };
+        // --onepass-cuts: the new tokens in one prefill call, the restore points copied out inside it
+        const bool onepass = model.opts().onepass_cuts && !inner_cuts.empty() && model.prefill_cuts_ok();
 
         bool cancelled = false;
         bool fatal_gpu = false;
         const float* logits = nullptr;
         size_t cur_pos = reused;
+        auto on_pp = [&](int done_rel, int /*tot_rel*/) -> bool {
+            beat("prefill");
+            const double ms = now_ms() - t0;
+            const size_t done_abs = cur_pos + (size_t) done_rel;
+            const size_t tot_new = done_abs - reused;
+            std::printf("PP %zu %zu %.1f %.1f %zu\n", done_abs, r.ids.size(), ms,
+                        ms > 0.0 ? 1000.0 * (double) tot_new / ms : 0.0, reused);
+            std::fflush(stdout);
+            if (in.stop.load() || g_sig_quit.load()) {
+                cancelled = true;
+                return false;
+            }
+            return true;
+        };
         try {
-            for (size_t seg_end : cuts) {
-                const int seg_n = (int) (seg_end - cur_pos);
-                if (seg_n <= 0) continue;
-                beat("prefill");
-                logits = model.prefill(
-                    r.ids.data() + cur_pos, seg_n, (int) cur_pos, nullptr, [&](int done_rel, int /*tot_rel*/) -> bool {
-                        beat("prefill");
-                        const double ms = now_ms() - t0;
-                        const size_t done_abs = cur_pos + (size_t) done_rel;
-                        const size_t tot_new = done_abs - reused;
-                        std::printf("PP %zu %zu %.1f %.1f %zu\n", done_abs, r.ids.size(), ms,
-                                    ms > 0.0 ? 1000.0 * (double) tot_new / ms : 0.0, reused);
-                        std::fflush(stdout);
-                        if (in.stop.load() || g_sig_quit.load()) {
-                            cancelled = true;
-                            return false;
-                        }
-                        return true;
-                    },
-                    &in.stop);
-                if (in.stop.load() || g_sig_quit.load() || logits == nullptr) {
-                    cancelled = true;
-                    break;
+            if (onepass) {
+                std::vector<ling::Model::CutCapture> caps;
+                caps.reserve(inner_cuts.size());
+                for (size_t cp : inner_cuts) {
+                    ling::Model::CutCapture cc;
+                    cc.rel = (int) (cp - reused);
+                    uint64_t est = 0;
+                    const bool est_ok = ling::sys::restore_snapshot_ram_estimate(rex, cp, pics_before(cp).size(), true, est);
+                    cc.want = ling::cuts::want_capture(est_ok, est, snap_budget, persist_cut(cp) && !rdir.empty());
+                    caps.push_back(std::move(cc));
                 }
-                cur_pos = seg_end;
-                if (seg_end < r.ids.size()) {
-                    // Save intermediate restore point (shared start / last user turn / every 16K), persisted to disk if configured
-                    std::vector<int> pref(r.ids.begin(), r.ids.begin() + (ptrdiff_t) seg_end);
-                    std::vector<std::pair<int64_t, uint64_t>> pref_pics;
-                    for (const auto& pp : req_pic_sig) if ((size_t) pp.first < seg_end) pref_pics.push_back(pp);
-                    const bool persist_it = (seg_end == r.shared_mark || seg_end == r.tail_mark || (seg_end % 16384 == 0) ||
-                                             std::find(r.marks.begin(), r.marks.end(), seg_end) != r.marks.end());
-                    push_snap(pref, pref_pics, persist_it);
+                beat("prefill");
+                logits = model.prefill(r.ids.data() + reused, (int) (r.ids.size() - reused), (int) reused, nullptr,
+                                       on_pp, &in.stop, &caps);
+                if (cancelled || in.stop.load() || g_sig_quit.load() || logits == nullptr) {
+                    cancelled = true;
+                } else {
+                    cur_pos = r.ids.size();
+                    for (size_t k = 0; k < inner_cuts.size(); ++k) {
+                        if (!caps[k].taken) continue;
+                        const size_t seg_end = inner_cuts[k];
+                        std::vector<int> pref(r.ids.begin(), r.ids.begin() + (ptrdiff_t) seg_end);
+                        push_snap(pref, pics_before(seg_end), persist_cut(seg_end), &caps[k]);
+                        caps[k].states.clear();
+                        caps[k].states.shrink_to_fit();
+                        caps[k].convs.clear();
+                        caps[k].convs.shrink_to_fit();
+                    }
+                }
+            } else {
+                for (size_t seg_end : cuts) {
+                    const int seg_n = (int) (seg_end - cur_pos);
+                    if (seg_n <= 0) continue;
+                    beat("prefill");
+                    logits = model.prefill(r.ids.data() + cur_pos, seg_n, (int) cur_pos, nullptr, on_pp, &in.stop);
+                    if (in.stop.load() || g_sig_quit.load() || logits == nullptr) {
+                        cancelled = true;
+                        break;
+                    }
+                    cur_pos = seg_end;
+                    if (seg_end < r.ids.size()) {
+                        // Save intermediate restore point (shared start / last user turn / every 16K), persisted to disk if configured
+                        std::vector<int> pref(r.ids.begin(), r.ids.begin() + (ptrdiff_t) seg_end);
+                        push_snap(pref, pics_before(seg_end), persist_cut(seg_end));
+                    }
                 }
             }
         } catch (const ling::GpuFaultError& e) {
@@ -1592,7 +1624,7 @@ static void print_usage(FILE* f) {
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop] [--sampling host|gpu]\n"
                  "          [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
-                 "          [--restore-dir DIR [--restore-dir-max-mb N]] [--restore-ram-mib N]\n"
+                 "          [--restore-dir DIR [--restore-dir-max-mb N]] [--restore-ram-mib N] [--onepass-cuts]\n"
                  "(docs/LING.md: setting it up and its options)\n");
 }
 
@@ -1702,6 +1734,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-promo") opt.no_promo = true;
         else if (a == "--host-sparse") opt.host_sparse = true;
         else if (a == "--promote-async") opt.promote_async = std::max(0, std::min(64, std::atoi(val("--promote-async").c_str())));
+        else if (a == "--onepass-cuts") opt.onepass_cuts = true;
         else if (a == "--auto-sort-gpus") opt.auto_sort_gpus = true;
         else if (a == "--no-auto-sort-gpus") opt.auto_sort_gpus = false;
         else if (a == "--direct") opt.direct_io = true;
