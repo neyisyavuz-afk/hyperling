@@ -1706,6 +1706,40 @@ class LingCallTokens:
         text, self.held = self.held, ""
         return text
 
+    def repaired_ids(self, ids, token_bytes) -> list[int]:
+        """The answer's ids with the same repair push() makes to its text: the </arg_value> id put in front of the
+        newline(s) before an <arg_key> / </tool_call> id that ended an open value.  The server remembers an answer in
+        these ids for the next request's history (Service._note_written, MAYA_LING_AS_WRITTEN): that history renders
+        the repaired call, so the remembered tokens must be the repaired ones too - never the broken form, which
+        would put the leak back in front of the model.  A fresh state of its own; push()'s is not touched."""
+        if not self.ok:
+            return list(ids)
+        out, held, in_call, open_ = [], [], False, False
+        for t in ids:
+            if t == self.call:
+                in_call, open_ = True, False
+            elif t == self.val and in_call:
+                open_ = True
+            elif t == self.val_end:
+                open_ = False
+            elif open_ and (t == self.key or t == self.call_end):
+                open_ = False
+                if t == self.call_end:
+                    in_call = False
+                out += [self.val_end] + held + [t]
+                held = []
+                continue
+            elif t == self.call_end:
+                in_call = False
+            elif open_:
+                b = token_bytes(t)
+                if b and not b.strip(b"\n"):
+                    held.append(t)
+                    continue
+            out += held + [t]
+            held = []
+        return out + held
+
 
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back

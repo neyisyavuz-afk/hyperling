@@ -3012,6 +3012,41 @@ def ling_drop_empty() -> bool:
     return os.environ.get("MAYA_LING_EMPTY_ARGS", "") == "drop"
 
 
+def ling_as_written() -> str:
+    """MAYA_LING_AS_WRITTEN (Ling-3.2-air only, default off): "1" - the next request's history goes in the model's
+    own ids where its text is the remembered answer's byte for byte (Service._as_written_ling), "diag" - only the
+    per-request line of what that would have done (the prompt as rendered); else "" - as before."""
+    v = os.environ.get("MAYA_LING_AS_WRITTEN", "").strip().lower()
+    return "on" if v in ("1", "on") else "diag" if v == "diag" else ""
+
+
+class _TokenBytes(dict):
+    """id -> the token's bytes, each looked up once (Service._as_written_ling joins whole prompts of them)."""
+
+    def __init__(self, token_bytes):
+        super().__init__()
+        self.token_bytes = token_bytes
+
+    def __missing__(self, t):
+        b = self[t] = self.token_bytes(t)
+        return b
+
+
+def _common_prefix(a, b) -> int:
+    """The length of the longest common prefix of two sequences (lists, bytes), by halving slices."""
+    m = min(len(a), len(b))
+    if a[:m] == b[:m]:
+        return m
+    lo, hi = 0, m                   # a[:lo] == b[:lo], a[:hi] != b[:hi]
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
 class LingDetokenizer(Detokenizer):
     """Ling-3.2-air (its template only, Service.new_detok): the text as Detokenizer makes it, with the tool call's
     structure read from the token ids (frontend.LingCallTokens) - a value the model left without its </arg_value>
@@ -4809,10 +4844,16 @@ class Service:
 
     def _note_written(self, ids, produced, emb) -> None:
         """A finished answer's tokens as the engine read and wrote them (prompt + answer up to its end-of-turn token),
-        for _as_written: Qwen3.x templates, text prompts, answers that ended at a stop token.  The last 4 kept."""
-        if not getattr(self.template, "qwen", False) or emb or not produced or produced[-1] not in self.stop_ids or \
-                not hasattr(self.tok, "token_bytes"):
+        for _as_written: Qwen3.x templates (Ling-3.2-air's with MAYA_LING_AS_WRITTEN), text prompts, answers that
+        ended at a stop token.  The last 4 kept.  Ling: the answer in the ids of its repaired text (a value the model
+        left without its </arg_value> - LingCallTokens.repaired_ids), which the next history renders."""
+        ling = getattr(self.template, "ling", False) and bool(ling_as_written())
+        if not (getattr(self.template, "qwen", False) or ling) or emb or not produced or \
+                produced[-1] not in self.stop_ids or not hasattr(self.tok, "token_bytes"):
             return
+        if ling:
+            produced = LingCallTokens(getattr(self.tok, "special_tokens", None) or {}).repaired_ids(
+                produced, self.tok.token_bytes)
         seq = list(ids) + list(produced)
         kept = [w for w in (getattr(self, "_written", None) or []) if w[1] != seq]
         self._written = [(len(ids), seq)] + kept[:3]
@@ -4823,7 +4864,19 @@ class Service:
         left the session at the first such spot and the engine read the rest of the answer again (an ISO-8601 parser's
         thinking: 2,055 of 2,134 tokens).  Where the new prompt holds a remembered answer's text byte for byte (and
         the same special tokens), the engine's ids go in its place - the text the model reads is unchanged.  Qwen3.x
-        templates only (_note_written).  Anything unexpected: the prompt as rendered (never a failed request)."""
+        templates only (_note_written); Ling-3.2-air's with MAYA_LING_AS_WRITTEN (_as_written_ling).  Anything
+        unexpected: the prompt as rendered (never a failed request)."""
+        if getattr(self.template, "ling", False):
+            mode = ling_as_written()
+            if not mode:
+                return new
+            try:
+                out, said = self._as_written_ling(new)
+            except Exception as e:  # noqa: BLE001
+                print(f"[maya] as_written: the history's own ids were not used ({type(e).__name__}: {e})", flush=True)
+                return new
+            print(f"[maya] as_written{'' if mode == 'on' else ' (diag)'}: {said}", flush=True)
+            return out if mode == "on" else new
         try:
             return self._as_written_ids(new)
         except Exception as e:  # noqa: BLE001
@@ -4853,6 +4906,77 @@ class Service:
                 continue
             return seq + new[j:]
         return new
+
+    def _as_written_ling(self, new: list[int]) -> tuple[list[int], str]:
+        """Ling-3.2-air (MAYA_LING_AS_WRITTEN): _as_written by the TEXT of the whole remembered sequence, and what it
+        did in words (the server's line per request: hit / byte-diff at an offset of the answer / no memo).
+        A remembered sequence (prompt + answer, _note_written) whose bytes the new prompt starts with - ending at a
+        token boundary of it, and the same special ids at the same byte offsets - goes in as the engine's ids, the
+        rest of the prompt as rendered.  By text, not by an ids prefix up to the answer as Qwen's: the remembered
+        prompt is itself the one the engine read, with the earlier answers in the model's own ids, which the new
+        render tokenizes again - an ids prefix leaves it at the first of them, two or more turns back.  A textual
+        difference is never bridged (the prompt as rendered): the line says where it is, with 20 bytes around it."""
+        stats = getattr(self, "_aw_stats", None)
+        if stats is None:
+            stats = self._aw_stats = collections.Counter()
+        memos = getattr(self, "_written", None) or []
+        B = getattr(self, "_aw_bytes", None)
+        if B is None:
+            B = self._aw_bytes = _TokenBytes(self.tok.token_bytes)
+        sp = self._special_ids()
+
+        def text(ids):
+            return b"".join([B[t] for t in ids])
+
+        def specials(ids):
+            out, off = [], 0
+            for t in ids:
+                if t in sp:
+                    out.append((off, t))
+                off += len(B[t])
+            return out
+
+        def said(what):
+            stats[what] += 1
+            return f"[hit {stats['hit']} / byte-diff {stats['byte-diff']} / no memo {stats['no memo']}]"
+
+        diff = None
+        for plen, seq in memos:
+            k = _common_prefix(new, seq)
+            if k == len(seq):
+                return new, (f"hit - the previous answer as rendered ({len(seq) - plen} tokens, the same ids) "
+                             + said("hit"))
+            want = text(seq[k:])
+            lens = list(itertools.accumulate([len(B[t]) for t in new[k:]]))
+            j = bisect.bisect_left(lens, len(want))
+            end = k + j + 1 if j < len(lens) else len(new)
+            got = text(new[k:end])
+            at = _common_prefix(want, got)
+            if at == len(want) == len(got):
+                a, b = specials(seq[k:]), specials(new[k:end])
+                if a == b:
+                    first = (f"at answer token {k - plen}" if k >= plen else
+                             f"{plen - k} tokens before the answer, in an earlier turn")
+                    return list(seq) + new[end:], (
+                        f"hit - the previous answer in the model's own ids ({len(seq) - plen} tokens, rendered "
+                        f"{end - plen}; the first other id {first}) " + said("hit"))
+                n = min(len(a), len(b))
+                at = next((min(x[0], y[0]) for x, y in zip(a, b) if x != y), None)
+                if at is None:
+                    at = a[n][0] if len(a) > n else b[n][0]
+                why = "the same text, other special ids"
+            else:
+                why = "the prompt ends there" if at == len(got) and len(got) < len(want) else \
+                    "the answer's last token is split otherwise" if at == len(want) else "the text differs"
+            before = len(text(seq[k:plen])) if k < plen else -len(text(seq[plen:k]))
+            if at - before >= 0 and diff is None:   # (newest first: the turn just before this request)
+                ctx = lambda bs: bs[max(at - 20, 0):at + 20].decode("utf-8", "replace")   # noqa: E731
+                diff = (f"byte-diff at offset {at - before} of the previous answer's {len(want) - before} bytes "
+                        f"({why}): remembered {ctx(want)!r} / rendered {ctx(got)!r} ")
+        if diff is not None:
+            return new, diff + said("byte-diff")
+        return new, (f"no memo ({len(memos)} remembered, none of this conversation up to its answer) "
+                     if memos else "no memo ") + said("no memo")
 
     def _loop_guard_on(self, sampling) -> bool:
         """The loop guard for this request: its own "loop_guard" when it sends one, else the server's."""
@@ -7848,7 +7972,8 @@ class Server(ThreadingHTTPServer):
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
               "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
-              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_LING_EMPTY_ARGS") + RESPONSE_ENV_KEYS + \
+              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_LING_EMPTY_ARGS",
+              "MAYA_LING_AS_WRITTEN") + RESPONSE_ENV_KEYS + \
     tuple(maya_names.read_as(k) for k in ("MAYA_DS4_RESTORE_POINTS", "MAYA_DS4_RESTORE_TAIL"))
 
 
