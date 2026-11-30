@@ -1588,7 +1588,7 @@ static void print_usage(FILE* f) {
                  "maya-ling --gguf MODEL.gguf [--prompt-ids ids.txt | --prompt text [--tokenize-bin PATH]] [--serve]\n"
                  "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]]\n"
                  "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8]\n"
-                 "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm]\n"
+                 "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm] [--promote-async N]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop] [--sampling host|gpu]\n"
                  "          [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
                  "          [--cpu-threads N] [--mmproj PATH] [--image PATH | --mmi1 PATH] [--vision-dump-emb PATH]\n"
@@ -1699,6 +1699,7 @@ int main(int argc, char** argv) {
         else if (a == "--lane-parity") opt.lane_parity = true;
         else if (a == "--no-promo") opt.no_promo = true;
         else if (a == "--host-sparse") opt.host_sparse = true;
+        else if (a == "--promote-async") opt.promote_async = std::max(0, std::min(64, std::atoi(val("--promote-async").c_str())));
         else if (a == "--auto-sort-gpus") opt.auto_sort_gpus = true;
         else if (a == "--no-auto-sort-gpus") opt.auto_sort_gpus = false;
         else if (a == "--direct") opt.direct_io = true;
@@ -2077,6 +2078,9 @@ int main(int argc, char** argv) {
                          st.vram_hits, st.picks, 100.0 * (double) st.vram_hits / (double) st.picks, st.copied,
                          st.admitted, st.cpu_lane);
         }
+        if (model.opts().promote_async > 0)
+            std::fprintf(stderr, "promote-async: %llu started, %llu switched in between tokens, %llu dropped, %llu without a free buffer\n",
+                         st.promo_async_issued, st.promo_async_switched, st.promo_async_dropped, st.promo_async_no_buf);
         if (int ke = hy4::k::errors(); ke > 0)
             std::fprintf(stderr, "WARNING: %d kernel launch errors (%s)\n", ke, hy4::k::first_fault().c_str());
         if (lf != nullptr) std::fclose(lf);

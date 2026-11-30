@@ -7,12 +7,14 @@
 //   6. DirectGgufReader O_DIRECT + buffered + deterministic fallback + /dev/shm tmpfs
 //   7. GGUF fingerprint: same size + same first 64 KiB but different quant bytes / tensor table never collide
 //   8. Full-precision (F32 / F16 / BF16) dense matrices -> Q8_0 at load (ling_dense.hpp)
+//  9b. --promote-async switch logic (ling_promo.hpp)
 //   9. The prefill path's host memory: the drafter's catch-up pairs and the SSD tier's read stage (ling_prefill_mem.hpp)
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_prefill_mem.hpp"
+#include "ling_promo.hpp"
 #include "ling_restore.hpp"
 #include "ling_snapring.hpp"
 #include "ling_sys.hpp"
@@ -1185,6 +1187,199 @@ static void test_ram_budget_cgroup() {
     std::printf("PASS test_ram_budget_cgroup (MemAvailable, tightest limit, unknown)\n");
 }
 
+// --promote-async: a simulated partly resident layer. Each token: the routed experts are computed where the tables
+// say (VRAM or CPU lane); a promotion is decided as ffn_moe_decode does (the hottest lane expert over the coldest
+// resident one not picked) and started into a spare buffer; switches happen only at the next token's start.
+struct PromoSim {
+    int ne, nres;
+    std::vector<int> slot, owner;
+    std::vector<float> score;
+    ling::promo::SparePool pool;
+    std::vector<ling::promo::Pending> pend;   // one a layer (one layer here: index 0)
+    std::vector<int> ready_at;                // the token a buffer's copy is done (simulated time)
+    int switched = 0, dropped = 0, issued = 0, no_buf = 0;
+    PromoSim(int ne_, int nres_, int nbuf) : ne(ne_), nres(nres_) {
+        slot.assign((size_t) ne, -1);
+        owner.assign((size_t) nres, -1);
+        for (int sl = 0; sl < nres; ++sl) {
+            slot[(size_t) sl] = sl;
+            owner[(size_t) sl] = sl;
+        }
+        score.assign((size_t) ne, 0.0f);
+        pool.init(nbuf);
+        pend.assign(1, {});
+        ready_at.assign((size_t) nbuf, 0);
+    }
+    bool tables_ok() const {
+        int n = 0;
+        for (int e = 0; e < ne; ++e) {
+            const int sl = slot[(size_t) e];
+            if (sl < 0) continue;
+            ++n;
+            if (sl >= nres || owner[(size_t) sl] != e) return false;
+        }
+        return n == nres;
+    }
+    void boundary(int tok, bool wait) {
+        auto& p = pend[0];
+        if (!p.active()) return;
+        if (!wait && ready_at[(size_t) p.buf] > tok) return;   // (copy still running: keep it)
+        if (ling::promo::apply(slot, owner, p)) ++switched;
+        else ++dropped;
+        pool.release(p.buf);
+        p = {};
+    }
+    // returns the token's VRAM hits; `victim_stays` checks the pending victim is still resident during the token
+    int token(int tok, const std::vector<int>& ids, int copy_tokens, bool& victim_stays) {
+        int hits = 0;
+        auto& p = pend[0];
+        if (p.active() && !(slot[(size_t) p.v] == p.sl && owner[(size_t) p.sl] == p.v)) victim_stays = false;
+        std::vector<char> act((size_t) ne, 0);
+        for (int e : ids) {
+            hits += slot[(size_t) e] >= 0;
+            act[(size_t) e] = 1;
+        }
+        for (auto& v : score) v *= 0.98f;
+        for (int e : ids) score[(size_t) e] += 1.0f;
+        if (p.active()) return hits;
+        int best = -1, wv = -1, wsl = -1;
+        float bs = -1.0f, ws = 1e30f;
+        for (int e : ids)
+            if (slot[(size_t) e] < 0 && score[(size_t) e] > bs) {
+                bs = score[(size_t) e];
+                best = e;
+            }
+        for (int sl = 0; sl < nres; ++sl) {
+            const int v = owner[(size_t) sl];
+            if (v < 0 || act[(size_t) v]) continue;
+            if (score[(size_t) v] < ws) {
+                ws = score[(size_t) v];
+                wv = v;
+                wsl = sl;
+            }
+        }
+        if (best >= 0 && wv >= 0 && bs > ws) {
+            const int b = pool.acquire();
+            if (b < 0) {
+                ++no_buf;
+                return hits;
+            }
+            ready_at[(size_t) b] = tok + copy_tokens;
+            p = ling::promo::Pending{best, wv, wsl, b};
+            ++issued;
+        }
+        return hits;
+    }
+};
+
+static void test_promote_async_switch() {
+    using ling::promo::Pending;
+    // apply / still_valid
+    {
+        std::vector<int> slot = {0, 1, -1, -1}, owner = {0, 1};
+        const Pending ok{2, 1, 1, 0};
+        EXPECT(ling::promo::still_valid(slot, owner, ok), "promote-async: a fresh decision is valid");
+        EXPECT(ling::promo::apply(slot, owner, ok), "promote-async: a fresh decision applies");
+        EXPECT(slot[1] == -1 && slot[2] == 1 && owner[1] == 2 && slot[0] == 0 && owner[0] == 0,
+               "promote-async: the switch moves exactly the victim's slot to the expert");
+        // the tables changed meanwhile (e.g. a prompt re-planned them): dropped, nothing changes
+        const std::vector<int> s0 = slot, o0 = owner;
+        EXPECT(!ling::promo::apply(slot, owner, Pending{3, 1, 1, 0}), "promote-async: victim gone -> dropped");
+        EXPECT(!ling::promo::apply(slot, owner, Pending{2, 0, 0, 0}), "promote-async: expert already resident -> dropped");
+        EXPECT(!ling::promo::apply(slot, owner, Pending{3, 0, 1, 0}), "promote-async: victim in another slot -> dropped");
+        EXPECT(!ling::promo::apply(slot, owner, Pending{3, 0, 0, -1}), "promote-async: no buffer -> not active");
+        EXPECT(!ling::promo::apply(slot, owner, Pending{9, 0, 0, 0}), "promote-async: out of range -> dropped");
+        EXPECT(slot == s0 && owner == o0, "promote-async: a dropped switch leaves the tables as they were");
+    }
+    // the spare pool: LIFO, bounded, release of a foreign index ignored
+    {
+        ling::promo::SparePool pool;
+        pool.init(2);
+        const int a = pool.acquire(), b = pool.acquire(), c = pool.acquire();
+        EXPECT(a == 0 && b == 1 && c == -1, "promote-async: two buffers, then none (got %d %d %d)", a, b, c);
+        pool.release(7);
+        EXPECT(pool.n_free() == 0, "promote-async: a foreign buffer index is not taken back");
+        pool.release(b);
+        EXPECT(pool.acquire() == b, "promote-async: the last released buffer comes back first");
+        pool.init(0);
+        EXPECT(pool.acquire() == -1 && pool.size() == 0, "promote-async: no buffers when off");
+    }
+    // eligibility: (buffers, n_res, n_exp, pinned, sparse, mixed, parity, parity types)
+    {
+        using ling::promo::layer_eligible;
+        EXPECT(layer_eligible(2, 100, 512, true, false, false, false, false), "promote-async: a normal lane layer");
+        EXPECT(!layer_eligible(0, 100, 512, true, false, false, false, true), "promote-async: off by default");
+        EXPECT(!layer_eligible(2, 0, 512, true, false, false, false, true), "promote-async: no VRAM slot");
+        EXPECT(!layer_eligible(2, 512, 512, true, false, false, false, true), "promote-async: all resident");
+        EXPECT(!layer_eligible(2, 100, 512, false, false, false, false, true), "promote-async: not pinned");
+        EXPECT(!layer_eligible(2, 100, 512, true, true, false, false, true), "promote-async: host-sparse keeps its path");
+        EXPECT(!layer_eligible(2, 100, 512, true, false, true, false, true), "promote-async: mixed gate/up: GPU fetch");
+        EXPECT(!layer_eligible(2, 100, 512, true, false, false, true, false), "promote-async: parity without exact types");
+        EXPECT(layer_eligible(2, 100, 512, true, false, false, true, true), "promote-async: parity with exact types");
+    }
+    // simulated decode: tables always a bijection, the victim resident until the switch, a deterministic schedule
+    // under wait (repeatable) whatever the copies' timing, and promotions do raise the hit rate
+    {
+        auto routes = [](int n_tok, int ne, int nu, uint32_t seed) {
+            std::vector<std::vector<int>> r((size_t) n_tok);
+            uint32_t x = seed;
+            for (int t = 0; t < n_tok; ++t) {
+                std::vector<char> used((size_t) ne, 0);
+                while ((int) r[(size_t) t].size() < nu) {
+                    x = x * 1664525u + 1013904223u;
+                    // skewed: a hot set of experts 8..15 (none resident at the start)
+                    const int e = ((x >> 8) % 4 != 0) ? 8 + (int) ((x >> 12) % 8) : (int) ((x >> 12) % (uint32_t) ne);
+                    if (!used[(size_t) e]) {
+                        used[(size_t) e] = 1;
+                        r[(size_t) t].push_back(e);
+                    }
+                }
+            }
+            return r;
+        };
+        const int NE = 32, NR = 8, NU = 4, NT = 400;
+        const auto r = routes(NT, NE, NU, 12345u);
+        auto run = [&](int nbuf, bool wait, int copy_tokens, std::vector<std::vector<int>>* trace, int& hits_out,
+                       PromoSim** keep) {
+            PromoSim* sim = new PromoSim(NE, NR, nbuf);
+            bool stays = true, ok = true;
+            int hits = 0;
+            for (int t = 0; t < NT; ++t) {
+                sim->boundary(t, wait);
+                ok = ok && sim->tables_ok();
+                if (trace) trace->push_back(sim->slot);
+                const bool use = nbuf > 0;
+                if (use) hits += sim->token(t, r[(size_t) t], copy_tokens, stays);
+                else
+                    for (int e : r[(size_t) t]) hits += sim->slot[(size_t) e] >= 0;
+            }
+            EXPECT(ok, "promote-async: the slot / owner tables stay a bijection of n_res experts");
+            EXPECT(stays, "promote-async: a promotion's victim stays resident until its switch");
+            hits_out = hits;
+            *keep = sim;
+        };
+        std::vector<std::vector<int>> t_fast, t_slow;
+        int h_fast = 0, h_slow = 0, h_none = 0, h_nowait = 0;
+        PromoSim *a = nullptr, *b = nullptr, *c = nullptr, *d = nullptr;
+        run(2, true, 0, &t_fast, h_fast, &a);
+        run(2, true, 3, &t_slow, h_slow, &b);   // (slow copies: wait makes the switches land the same tokens)
+        run(0, true, 0, nullptr, h_none, &c);
+        run(2, false, 3, nullptr, h_nowait, &d);
+        EXPECT(t_fast == t_slow, "promote-async: with wait the slot tables a token do not depend on copy timing");
+        EXPECT(h_fast == h_slow, "promote-async: with wait the hits do not depend on copy timing");
+        EXPECT(a->issued > 0 && a->switched == a->issued && a->dropped == 0,
+               "promote-async: every started promotion is switched in (issued %d switched %d dropped %d)", a->issued,
+               a->switched, a->dropped);
+        EXPECT(h_fast > h_none, "promote-async: promotions raise the VRAM hits (%d vs %d static)", h_fast, h_none);
+        EXPECT(d->switched > 0 && d->switched <= d->issued, "promote-async: without wait slow copies switch later");
+        delete a;
+        delete b;
+        delete c;
+        delete d;
+    }
+}
+
+
 int main() {
     test_expert_slot_order_regression();
     test_ram_snapshot_restore_decision();
@@ -1197,6 +1392,7 @@ int main() {
     test_dense_to_q8_0();
     test_moe_tiles_bound_rows();
     test_drafting_values();
+    test_promote_async_switch();
     test_kv_reuse_plan();
     test_prefill_host_memory();
     test_mtp_pair_coverage_over_a_request();

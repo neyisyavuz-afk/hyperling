@@ -20,6 +20,7 @@
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
 #include "ling_kernels.cuh"
+#include "ling_promo.hpp"
 #include "ling_restore.hpp"
 #include "ling_sys.hpp"
 #include "ling_vision.hpp"
@@ -96,6 +97,10 @@ struct Options {
     bool no_promo = false;           // disable per-token async VRAM promotions (for isolated placement checks)
     bool host_sparse = false;        // --host-sparse: a RAM-tier layer keeps only its experts outside VRAM in RAM
                                      // (plus one spare slot); a VRAM expert that is evicted is copied back from VRAM
+    int promote_async = 0;           // --promote-async N: a CPU-lane promotion is copied into one of N spare VRAM
+                                     // buffers a GPU (the victim stays resident meanwhile) and switched in between
+                                     // tokens; also under --repeatable (bit-identical: only where an expert is read
+                                     // from changes). 0: off (the single-slot promotion as before)
     bool load_mtp = false;           // also load blk.<n_layers> MTP block
     bool repeatable = false;         // --repeatable only: same answers for 1 or N GPUs and any VRAM/CPU expert split (Q8_K lane parity, no fused cross-layer norm); a normal run can differ in the last digit between 1 and N GPUs
     bool lane_parity = false;        // CPU = GPU Q8_K per-256 rounding & exact warp-lane reduction
@@ -124,6 +129,10 @@ struct TierStats {
     unsigned long long ssd_fetch = 0;
     unsigned long long graph_captures = 0;
     unsigned long long launches_per_tok = 0;
+    unsigned long long promo_async_issued = 0;    // --promote-async: copies started into a spare buffer
+    unsigned long long promo_async_switched = 0;  //  switched in between tokens
+    unsigned long long promo_async_dropped = 0;   //  dropped (the tables had changed; VRAM untouched)
+    unsigned long long promo_async_no_buf = 0;    //  not started: every spare buffer of the GPU in flight
 };
 
 class Model {
@@ -303,6 +312,7 @@ private:
         int promo_pending_v = -1;
         int promo_pending_sl = -1;
         int promo_pending_hs = -1;           // (host_sparse) the promoted expert's host slot, freed when the copy is done
+        promo::Pending apromo;               // (--promote-async) the promotion in flight, switched in between tokens
         cudaEvent_t ev_promo = nullptr;
         // host_sparse: host_blobs holds host_cap slots; hslot[e] = the slot of expert e (-1: in VRAM only)
         bool sparse = false;
@@ -413,6 +423,12 @@ private:
         int* d_max_rows = nullptr;
         int* h_max_rows = nullptr;
         uint8_t* h_pf_stage[2] = {nullptr, nullptr};
+        // --promote-async: spare buffers (max_blob_ each), a copy's end (s_copy) and the buffer's last read (s)
+        uint8_t* pa_buf = nullptr;
+        int* h_pa_vals = nullptr;              // pinned [n][2]: the slot / owner values a switch copies to the device
+        std::vector<cudaEvent_t> pa_done, pa_free;
+        promo::SparePool pa_pool;
+        std::vector<Layer*> pa_pending;        // the layers with a promotion in flight, in issue order
         // CUDA graphs
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t graph_exec = nullptr;
@@ -472,6 +488,7 @@ private:
     unsigned long long graph_captures_ = 0;
     unsigned long long launches_per_tok_ = 0;
     int tok_promo_budget_ = 0;
+    unsigned long long pa_issued_ = 0, pa_switched_ = 0, pa_dropped_ = 0, pa_no_buf_ = 0;
     int promo_rr_ = 0;
     double last_warm_s_ = 0.0;
     double vram_res_frac_ = 1.0;
@@ -513,6 +530,10 @@ private:
     // all on stream st); and the host slot of a promoted expert back to the free list once its copy is done
     void sparse_swap(Gpu& gp, Layer& l, int e, int v, int sl, cudaStream_t st);
     void sparse_release(Layer& l, int e);
+    // --promote-async
+    bool promo_async_layer(const Layer& l) const;
+    bool promo_async_issue(Gpu& gp, Layer& l, int e, int v, int sl);
+    void promo_async_switch(bool wait);   // between tokens: switch in the finished copies (wait: all of them)
     void run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries, const float* x, int T, float* out);
     void peer_setup_verified();
     void start_warmup_async();
